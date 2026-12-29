@@ -95,7 +95,9 @@ describe("atelier-u2 visual scenario table and measure contract", () => {
         expect(harnessWindow.__ATELIER_U2_HARNESS__!.config).toEqual(env!.config);
         if (entry.view === "pr-detail") {
           expect(host.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
-          expect(host.querySelector('[data-slot="metric-band"]')).not.toBeNull();
+          expect(host.querySelector('[data-slot="record-toolbar"]')).not.toBeNull();
+          expect(host.querySelector('[data-slot="metric-band"]')).toBeNull();
+          expect(host.querySelector("aside")).toBeNull();
           expect(host.querySelector('[data-slot="severity-group"]')).not.toBeNull();
         } else if (entry.view === "home") {
           expect(host.querySelector('[data-slot="home-hero"]')).not.toBeNull();

@@ -574,11 +574,11 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                     if (danger === null) {
                       problems.push("workspace-danger-zone missing");
                     } else {
-                      if (danger.querySelector('button[data-variant="destructive-outline"]') === null) {
-                        problems.push("destructive-outline delete trigger missing");
+                      if (danger.querySelector('button[data-variant="destructive"]') === null) {
+                        problems.push("destructive delete trigger missing");
                       }
-                      if (danger.querySelector('button[data-variant="destructive"]') !== null) {
-                        problems.push("solid destructive button still on settings general page surface");
+                      if (danger.querySelector('button[data-variant="destructive-outline"]') !== null) {
+                        problems.push("legacy destructive-outline variant still rendered");
                       }
                     }
                   }
@@ -739,19 +739,14 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                     }
                   }
                 } else if (group === "insights-quality-calibration") {
-                  // Quality face: KPI subtitles never wrap orphan characters, categories localized.
-                  const contexts = Array.from(
-                    doc.querySelectorAll<HTMLElement>('[data-slot="insights-quality-kpi-context"]'),
+                  // Quality face: strictly 4 equal-height KPI cards, categories localized.
+                  const kpis = Array.from(
+                    doc.querySelectorAll<HTMLElement>('[data-slot="insights-quality-kpi"]'),
                   );
-                  if (contexts.length === 0) problems.push("quality KPI context subtitles missing");
-                  for (const ctx of contexts) {
-                    const parts = Array.from(ctx.querySelectorAll<HTMLElement>("span.whitespace-nowrap"));
-                    if (parts.length === 0) problems.push("quality KPI context parts missing nowrap spans");
-                    for (const part of parts) {
-                      if (getComputedStyle(part).whiteSpace !== "nowrap" || part.scrollWidth > part.clientWidth + 1) {
-                        problems.push(`quality KPI subtitle part clipped/wrapping: ${part.textContent}`);
-                      }
-                    }
+                  if (kpis.length !== 4) problems.push(`expected 4 quality KPI cards, got ${kpis.length}`);
+                  const heights = kpis.map((card) => card.getBoundingClientRect().height);
+                  if (heights.length > 1 && Math.max(...heights) - Math.min(...heights) > 1) {
+                    problems.push(`quality KPI cards unequal height: ${heights.join(",")}`);
                   }
                   if (exp.locale === "zh_CN") {
                     const catText = doc.querySelector('[data-slot="insights-quality-categories"]')?.textContent ?? "";
@@ -760,27 +755,23 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                     }
                   }
 
-                  // Trends face carries the live Scoring V2 Calibration summary on this same route.
-                  const trendsTab = doc.querySelector<HTMLButtonElement>('[data-section="trends"]');
-                  trendsTab?.click();
-                  const deadline = Date.now() + 8_000;
-                  while (
-                    Date.now() < deadline &&
-                    (doc.querySelector('[data-section="trends"]')?.getAttribute("aria-selected") !== "true" ||
-                      doc.querySelector('[data-slot="insights-calibration"]') === null)
-                  ) {
-                    await pause(50);
-                  }
-                  await pause(250);
+                  // Calibration sits in a sunken bar on the quality tab (not on trends).
                   const calibration = doc.querySelector('[data-slot="insights-calibration"]');
                   if (!calibration) {
-                    problems.push("insights-calibration summary missing on trends tab");
+                    problems.push("insights-calibration bar missing on quality tab");
                   } else {
                     const kpiCount = calibration.querySelectorAll('[data-slot="insights-calibration-kpi"]').length;
-                    if (kpiCount !== 3) problems.push(`expected 3 calibration KPIs, got ${kpiCount}`);
+                    if (kpiCount !== 1) problems.push(`expected 1 calibration KPI, got ${kpiCount}`);
                     if (!(calibration.textContent ?? "").includes("84.2")) {
                       problems.push("calibration avg score 84.2 missing");
                     }
+                    const details = calibration.querySelector<HTMLElement>('[data-slot="calibration-details"]');
+                    if (!details || details.hidden !== true) {
+                      problems.push("calibration details must be collapsed by default");
+                    }
+                    const toggle = calibration.querySelector<HTMLButtonElement>('[data-slot="calibration-details-toggle"]');
+                    toggle?.click();
+                    await pause(100);
                     const dims = calibration.querySelectorAll('[data-slot="calibration-dimension"]');
                     if (dims.length !== 4) problems.push(`expected 4 calibration dimensions, got ${dims.length}`);
                     const specValue = calibration
@@ -794,9 +785,22 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                       problems.push("Beta/Calibrated status pills missing on calibration summary");
                     }
                   }
+                  const trendsTab = doc.querySelector<HTMLButtonElement>('[data-section="trends"]');
+                  trendsTab?.click();
+                  const deadline = Date.now() + 8_000;
+                  while (
+                    Date.now() < deadline &&
+                    doc.querySelector('[data-section="trends"]')?.getAttribute("aria-selected") !== "true"
+                  ) {
+                    await pause(50);
+                  }
+                  await pause(250);
+                  if (doc.querySelector('[data-slot="insights-calibration"]') !== null) {
+                    problems.push("calibration must not render on the trends tab");
+                  }
                   const trendsOverflow = readOverflow().documentOverflow;
                   if (trendsOverflow !== 0) {
-                    problems.push(`documentOverflow=${trendsOverflow} on calibration trends view`);
+                    problems.push(`documentOverflow=${trendsOverflow} on trends view`);
                   }
                   const qualityTab = doc.querySelector<HTMLButtonElement>('[data-section="quality"]');
                   qualityTab?.click();

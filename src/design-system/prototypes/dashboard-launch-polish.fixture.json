@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "prototype": "src/design-system/prototypes/dashboard-launch-polish.html",
+  "prototypeRevision": "p1",
+  "theme": "Dawn Brass v0.8",
+  "singleScore": {
+    "range": [0, 100],
+    "defaultGate": 80,
+    "bannedSlots": [
+      "queue-confidence",
+      "score-confidence",
+      "review-confidence"
+    ],
+    "requiredSlots": [
+      "queue-score",
+      "review-score",
+      "score-gate-bar"
+    ]
+  },
+  "breadcrumb": {
+    "slot": "topbar-breadcrumb",
+    "hiddenRoutes": [
+      "/dashboard/:ws/prs",
+      "/dashboard/:ws/prs?section=findings",
+      "/dashboard/:ws/prs?section=reviews",
+      "/dashboard/:ws/prs?section=failures",
+      "/dashboard/:ws/insights",
+      "/dashboard/:ws/insights?section=trends",
+      "/dashboard/:ws/insights?section=quality",
+      "/dashboard/:ws/insights?section=usage",
+      "/dashboard/:ws/repos",
+      "/dashboard/:ws/bots",
+      "/dashboard/:ws/apps",
+      "/dashboard/:ws/settings",
+      "/dashboard/:ws/settings?tab=plan-usage",
+      "/dashboard/:ws/settings?tab=billing",
+      "/dashboard/:ws/settings?tab=review-policy",
+      "/dashboard/:ws/settings?tab=mcp",
+      "/dashboard/:ws/settings?tab=members",
+      "/dashboard/:ws/settings?tab=general"
+    ],
+    "allowedDetailRoutes": [
+      "pr-detail",
+      "repo-detail",
+      "bot-detail",
+      "app-detail"
+    ],
+    "opaqueIdPatterns": [
+      "^tgt_",
+      "^bot[-_]",
+      "^app_",
+      "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    ]
+  },
+  "cardGrammar": {
+    "containers": [".pn", ".mbd", ".kp", ".fc", ".dt"],
+    "requiredBorder": "1px solid var(--border-subtle)",
+    "requiredBackground": "var(--surface-card)",
+    "settingsRowDivider": "none",
+    "settingsRowForbiddenClasses": ["md:border-l"]
+  },
+  "insights": {
+    "tabs": ["trends", "quality", "usage"],
+    "tab1": {
+      "kpiCount": 3,
+      "chartCards": 2,
+      "chartBottomDeltaPx": 1,
+      "calibration": false
+    },
+    "tab2": {
+      "kpiCount": 4,
+      "kpiEqualHeight": true,
+      "kpiHeightDeltaPx": 1,
+      "hotspotColumns": ["repo", "file", "findings", "must_fix"],
+      "calibrationBar": true,
+      "calibrationCollapsed": true
+    },
+    "tab3": {
+      "kpiCount": 4,
+      "kpiEqualHeight": true,
+      "kpiHeightDeltaPx": 1
+    }
+  },
+  "scoreGateBar": {
+    "ticks": [0, 25, 50, 80, 100],
+    "gateTickPercent": 80,
+    "tickAlignmentTolerancePx": 2
+  },
+  "dangerButton": {
+    "variant": "destructive",
+    "forbiddenVariants": ["destructive-outline"]
+  },
+  "hiddenInvariants": {
+    "runtimeHarnessStrings": ["Runtime Harness", "Sandbox Runtime"],
+    "allowedOccurrences": 0
+  },
+  "redaction": {
+    "externalLinks": 0,
+    "cdn": 0,
+    "localProcessIds": 0
+  }
+}

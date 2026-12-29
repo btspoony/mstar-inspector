@@ -373,7 +373,7 @@ describe("installed face — manager", () => {
     });
   });
 
-  test("the chain has ONE control surface: a primary 添加机器人 Button in the section header, ↑↓✕ on the rows", async () => {
+  test("the chain has ONE control surface: a primary 添加机器人 Button in the section header, reorder/remove controls on the rows", async () => {
     await withMarkup(markup, (container) => {
       const section = container.querySelector('[data-slot="installed-chain"]');
       expect(section).not.toBeNull();
@@ -395,6 +395,27 @@ describe("installed face — manager", () => {
       expect(container.querySelector('[aria-label="Move Studio Reviewer earlier"]')).not.toBeNull();
       expect(container.querySelector('[aria-label="Move Docs Scanner later"]')).not.toBeNull();
       expect(container.querySelector('[aria-label="Remove Security Scanner from the chain"]')).not.toBeNull();
+    });
+  });
+
+  test("chain sits in a .pn card, uses Lucide reorder icons and destructive remove, and soft badges", async () => {
+    await withMarkup(markup, (container) => {
+      const section = container.querySelector('[data-slot="installed-chain"]');
+      expect(section?.getAttribute("class")).toContain("bg-(--surface-card)");
+      expect(section?.getAttribute("class")).toContain("border-(--border-subtle)");
+      expect(section?.textContent).not.toMatch(/[↑↓✕]/);
+      const moveUp = container.querySelector('[aria-label="Move Studio Reviewer earlier"]');
+      expect(moveUp?.querySelector("svg.lucide-arrow-up")).not.toBeNull();
+      const moveDown = container.querySelector('[aria-label="Move Docs Scanner later"]');
+      expect(moveDown?.querySelector("svg.lucide-arrow-down")).not.toBeNull();
+      const remove = container.querySelector('[aria-label="Remove Security Scanner from the chain"]');
+      expect(remove?.querySelector("svg.lucide-x")).not.toBeNull();
+      expect(remove?.getAttribute("class")).toContain("bg-(--button-danger-bg)");
+      const badges = [...container.querySelectorAll('[data-slot="status-badge"]')];
+      expect(badges.length).toBeGreaterThan(0);
+      for (const badge of badges) {
+        expect(badge.getAttribute("data-strength")).toBe("soft");
+      }
     });
   });
 

@@ -137,7 +137,7 @@ export function WorkspaceRerunBadgeRow({
             {t(locale, baseline ? "workspace.rerunBadgeStateDisabled" : "workspace.rerunBadgeStateEnabled")}
           </span>
           <span className="text-xs font-normal text-(--text-muted)">
-            {t(locale, "workspace.rerunBadgeSuppressLabel")}
+            {t(locale, baseline ? "workspace.rerunBadgeHiddenHint" : "workspace.rerunBadgeVisibleHint")}
           </span>
         </div>
       }

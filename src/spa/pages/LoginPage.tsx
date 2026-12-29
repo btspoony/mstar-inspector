@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { Moon, Sun } from "lucide-react";
 import { t } from "../../i18n";
 import styles from "../pages.module.css";
-import { Button, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@design-system";
+import { Button } from "@design-system";
 import { Logo } from "../components/AppSidebar";
 import { otherLocale } from "../shell";
 import { rememberLocaleChoice } from "../locale-sync";
@@ -18,9 +18,10 @@ export function GitHubMark({ className }: { className?: string }) {
 }
 
 /**
- * Login landing face (R-LOGIN copy + Dawn Brass v0.8 top-edge sheen).
+ * Login landing face (p1 `.lgn`): borderless centered Dawn Brass Hero, 40px
+ * brand lockup, gold-dot trust strip and bordered top-right tool buttons.
  * Keeps the GitHub POST form, the signed-in `/dashboard` redirect, and the
- * theme/locale switches intact; `login.heading` remains the document title.
+ * theme/locale switches intact.
  */
 export function LoginPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
@@ -37,22 +38,26 @@ export function LoginPage({ boot }: { boot: SpaBoot }) {
     persistTheme(next);
   }
 
+  const trustItems = t(locale, "login.trust")
+    .split("·")
+    .map((item) => item.trim());
+
   return (
     <div
-      className={`relative flex min-h-svh flex-col items-center justify-center px-6 py-16 text-(--text-primary) ${styles.dawnBrassHero}`}
+      className={`relative flex min-h-svh flex-col items-center justify-center px-5 py-12 text-center text-(--text-primary) ${styles.dawnBrassHero}`}
     >
       <div className="absolute top-4 right-4 flex items-center gap-2">
         <Button
           type="button"
-          variant="ghost"
-          size="sm"
+          variant="outline"
+          size="icon-sm"
           onClick={toggleTheme}
           aria-label={t(locale, "nav.themeToggleAria", {
             mode: t(locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"),
             target: t(locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark"),
           })}
         >
-          {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
+          {theme === "dark" ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
         </Button>
         <form
           className="m-0"
@@ -61,37 +66,49 @@ export function LoginPage({ boot }: { boot: SpaBoot }) {
           onSubmit={() => rememberLocaleChoice(otherLocale(locale))}
         >
           <input type="hidden" name="locale" value={otherLocale(locale)} />
-          <Button type="submit" variant="ghost" size="sm">
+          <Button type="submit" variant="outline" size="sm">
             {t(locale, "nav.language")}
           </Button>
         </form>
       </div>
-      <div className="mb-8 flex items-center gap-3">
-        <Logo />
-        <span className="text-base font-semibold tracking-tight text-(--text-primary)">{t(locale, "nav.brand")}</span>
+      <div className={`flex w-full max-w-md flex-col items-center ${styles.loginEnter}`}>
+        <div className="mb-5 flex items-center justify-center gap-2.5">
+          <span className="inline-flex shrink-0 [&_svg]:size-10">
+            <Logo />
+          </span>
+          <span className="text-base font-semibold tracking-tight text-(--text-primary)">
+            {t(locale, "nav.brand")}
+          </span>
+        </div>
+        <h1 className="mb-2.5 text-2xl font-semibold tracking-tight text-(--text-primary) sm:text-3xl">
+          {t(locale, "login.title")}
+        </h1>
+        <p className="mb-6 text-sm text-(--text-muted)">{t(locale, "login.description")}</p>
+        <form className="w-full max-w-64" method="post" action="/dashboard/login">
+          <Button type="submit" size="lg" className="h-10 w-full [&_svg]:size-4">
+            <GitHubMark />
+            {t(locale, "login.signIn")}
+          </Button>
+        </form>
+        <div className="mt-6 w-full border-t border-(--border-subtle) pt-4 text-center text-xs text-(--text-muted)">
+          {trustItems.map((item, index) => (
+            <Fragment key={item}>
+              {index > 0 ? (
+                <>
+                  {" "}
+                  <span aria-hidden="true" className="text-(--brand-mark-gold)">
+                    ·
+                  </span>{" "}
+                </>
+              ) : null}
+              <span>{item}</span>
+            </Fragment>
+          ))}
+        </div>
+        <p className="mt-3 text-xs leading-relaxed text-(--text-muted)">
+          {t(locale, "login.openAccess")}
+        </p>
       </div>
-      <Card
-        className={`w-full max-w-md border-(--border-default) bg-(--surface-card) ${styles.loginEnter}`}
-      >
-        <CardHeader className="gap-3">
-          <CardTitle className="text-(length:--typo-heading-32-size) leading-(--typo-heading-32-line) tracking-(--typo-heading-32-tracking)">
-            {t(locale, "login.title")}
-          </CardTitle>
-          <CardDescription className="text-(--text-muted)">{t(locale, "login.description")}</CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-5">
-          <form method="post" action="/dashboard/login">
-            <Button type="submit" size="lg" className="w-full">
-              <GitHubMark />
-              {t(locale, "login.signIn")}
-            </Button>
-          </form>
-          <p className="border-t border-(--border-subtle) pt-4 text-center text-xs leading-relaxed text-(--text-secondary)">
-            {t(locale, "login.trust")}
-          </p>
-          <p className="text-center text-xs leading-relaxed text-(--text-muted)">{t(locale, "login.openAccess")}</p>
-        </CardContent>
-      </Card>
     </div>
   );
 }

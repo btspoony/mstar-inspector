@@ -62,14 +62,20 @@ export const StackedBarChart = memo(function StackedBarChart({
   series,
   ariaLabel,
   formatValue,
+  formatTick,
+  allowDecimals,
   axisWidth = Y_AXIS_W,
 }: {
   buckets: readonly StackedBucket[];
   series: readonly StackedSeries[];
   ariaLabel: string;
-  /** Optional value formatting (e.g. USD decimals) for the axis ticks and tooltip. */
+  /** Optional value formatting for the tooltip and (when `formatTick` is omitted) axis ticks. */
   formatValue?: (value: number) => string;
-  /** Y-axis width in px — widen when formatted ticks ("$0.0000", 7-digit token counts) need the room. */
+  /** Compact Y-axis tick formatter (e.g. `20K` or `$0.25`) decoupled from exact tooltip values. */
+  formatTick?: (value: number) => string;
+  /** Defaults to true when `formatValue` is supplied without a custom `formatTick`. */
+  allowDecimals?: boolean;
+  /** Y-axis width in px. */
   axisWidth?: number;
 }) {
   const [containerRef, width] = useContainerWidth();
@@ -81,19 +87,12 @@ export const StackedBarChart = memo(function StackedBarChart({
     ...Object.fromEntries(series.map((s): [string, number] => [s.key, bucket.values[s.key] ?? 0])),
   }));
 
+  const topRadius: [number, number, number, number] = [4, 4, 0, 0];
+  const flatRadius: [number, number, number, number] = [0, 0, 0, 0];
+  const allowDecimalTicks = allowDecimals ?? (formatValue !== undefined && formatTick === undefined);
+
   return (
     <div ref={containerRef}>
-      <div className="chart-legend">
-        {series.map((s) => (
-          <span key={s.key} className="chart-legend-item">
-            <span
-              className={`chart-legend-swatch ${chartClasses(s.slot).swatch}`}
-              aria-hidden="true"
-            />
-            <span className="chart-legend-label">{s.label}</span>
-          </span>
-        ))}
-      </div>
       <RBarChart
         data={data}
         width={width}
@@ -110,13 +109,15 @@ export const StackedBarChart = memo(function StackedBarChart({
           dataKey="bucket_start"
           interval={stackedXAxisInterval(data.length, width, axisWidth, PAD_R)}
           tickFormatter={(bucket: string) => formatDateLabel(bucket)}
+          axisLine={false}
           tickLine={false}
           height={AXIS_H}
         />
         <YAxis
           width={axisWidth}
-          allowDecimals={formatValue !== undefined}
-          tickFormatter={formatValue}
+          allowDecimals={allowDecimalTicks}
+          tickFormatter={formatTick ?? formatValue}
+          axisLine={false}
           tickLine={false}
         />
         <Tooltip
@@ -131,18 +132,29 @@ export const StackedBarChart = memo(function StackedBarChart({
           labelStyle={{ color: "var(--text-primary)", fontWeight: 500 }}
           itemStyle={{ color: "var(--text-secondary)" }}
         />
-        {series.map((s) => (
+        {series.map((s, index) => (
           <RBar
             key={s.key}
             dataKey={s.key}
             name={s.label}
             className={chartClasses(s.slot).fill}
             stackId={STACK_ID}
-            radius={[4, 4, 0, 0]}
+            radius={index === series.length - 1 ? topRadius : flatRadius}
             isAnimationActive={false}
           />
         ))}
       </RBarChart>
+      <div className="chart-legend">
+        {series.map((s) => (
+          <span key={s.key} className="chart-legend-item">
+            <span
+              className={`chart-legend-swatch ${chartClasses(s.slot).swatch}`}
+              aria-hidden="true"
+            />
+            <span className="chart-legend-label">{s.label}</span>
+          </span>
+        ))}
+      </div>
     </div>
   );
 });

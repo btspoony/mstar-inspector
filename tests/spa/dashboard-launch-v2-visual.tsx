@@ -814,7 +814,7 @@ export function scenarioDomReady(config: LaunchV2Config): boolean {
       return (
         activePageTabText(doc) === t(locale, "workspace.tabConfiguration") &&
         panel !== null &&
-        panel.querySelector('[data-slot="workspace-danger-zone"] button[data-variant="destructive-outline"]') !==
+        panel.querySelector('[data-slot="workspace-danger-zone"] button[data-variant="destructive"]') !==
           null &&
         (panel.textContent ?? "").includes(WORKSPACE_NAME)
       );

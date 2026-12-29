@@ -235,7 +235,7 @@ describe("dashboard-ux-settings visual scenario table and measure contract", () 
           }
         } else if (entry.view === "bot-detail") {
           expect(doc.querySelector('[data-slot="bot-default-chain-value"]')?.textContent?.trim()).toBe(
-            t(locale, "botDetail.defaultChainReadonly", { models: "anthropic/claude-sonnet-4 → openai/gpt-5.2" }),
+            "anthropic/claude-sonnet-4 → openai/gpt-5.2",
           );
           expect(doc.querySelectorAll('[data-slot="providers-summary"]')).toHaveLength(2);
           expect(doc.querySelectorAll('[data-slot="providers-keys"]')).toHaveLength(0);

@@ -276,7 +276,7 @@ export function DeliveryStatusView({
       header: t(locale, "appDetail.delivery.columnOutcome"),
       cell: (row) => (
         <StatusBadge
-          strength="quiet"
+          strength="soft"
           tone={row.outcome === "rejected" ? "danger" : row.outcome === "ok" ? "success" : "neutral"}
         >
           {deliveryOutcomeLabel(row.outcome, locale)}
@@ -300,15 +300,19 @@ export function DeliveryStatusView({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-col gap-1">
-        <p className="text-sm text-(--text-muted)">{t(locale, "appDetail.delivery.copy")}</p>
-        <p className="text-sm text-(--text-muted) tabular-nums">
-          {t(locale, "settings.lastWebhook", {
-            time: formatRelativeTime(summary.last_webhook_at, locale),
-          })}
-        </p>
-      </div>
-      <div className="flex flex-wrap items-center gap-3 border-b border-(--border-subtle) pb-3">
+      <div className="flex flex-col gap-3 rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4">
+        <div className="flex flex-col gap-1">
+          <p className="text-sm font-medium text-(--text-primary)">
+            {t(locale, "appDetail.tabDelivery")}
+          </p>
+          <p className="text-xs text-(--text-muted)">{t(locale, "appDetail.delivery.copy")}</p>
+          <p className="text-xs text-(--text-muted) tabular-nums">
+            {t(locale, "settings.lastWebhook", {
+              time: formatRelativeTime(summary.last_webhook_at, locale),
+            })}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
         <Select
           value={filters.repo === "" ? ALL : filters.repo}
           onValueChange={(next) => onFilter({ repo: next === ALL ? "" : next })}
@@ -381,11 +385,12 @@ export function DeliveryStatusView({
             <RefreshCw aria-hidden="true" />
           </Button>
         ) : null}
-        {loading && !resolved ? (
-          <span role="status" className="text-sm text-(--text-muted)">
-            {t(locale, "common.loading")}
-          </span>
-        ) : null}
+          {loading && !resolved ? (
+            <span role="status" className="text-sm text-(--text-muted)">
+              {t(locale, "common.loading")}
+            </span>
+          ) : null}
+        </div>
       </div>
       {resolved ? (
         <LongListPagination

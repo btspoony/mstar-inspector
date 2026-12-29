@@ -56,15 +56,16 @@
  * <text> nodes, which an unguarded class declaration cannot override.
  */
 .chart-frame .recharts-cartesian-grid line { stroke: var(--border-subtle); stroke-dasharray: 3 3; }
-.chart-frame .recharts-cartesian-axis-line { stroke: var(--border-default); }
+.chart-frame .recharts-cartesian-axis-line { stroke: none; }
 .chart-frame .recharts-cartesian-axis-tick-value {
-  fill: var(--text-secondary) !important;
+  fill: var(--text-faint) !important;
   font-size: 10px;
+  font-family: var(--font-mono, monospace);
   font-variant-numeric: tabular-nums;
 }
 
-/* TrendChart legend row (HTML, above the svg — the HTML legend face). */
-.chart-legend { display: flex; align-items: center; gap: 24px; height: 24px; }
+/* Bottom legend row (HTML, below the svg — p1 `.lg` face, wraps on narrow cards). */
+.chart-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; min-height: 24px; margin-top: 6px; }
 .chart-legend-item { display: inline-flex; align-items: center; gap: 4px; }
-.chart-legend-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
-.chart-legend-label { color: var(--text-secondary); font-size: 11px; font-weight: 500; }
+.chart-legend-swatch { display: inline-block; width: 8px; height: 8px; border-radius: 2px; flex: 0 0 auto; }
+.chart-legend-label { color: var(--text-muted); font-size: 11px; font-weight: 500; }

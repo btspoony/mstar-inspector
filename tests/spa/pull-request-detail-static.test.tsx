@@ -22,7 +22,7 @@ import {
   PullRequestDetail as PullRequestDetailFace,
   PullRequestDetailView,
 } from "../../src/spa/pages/PullRequestDetail";
-import { defaultFamily, formatReviewDuration, recordId } from "../../src/spa/pages/pullRequestDetailModel";
+import { defaultFamily, formatReviewDuration, recordId, reviewAttribution } from "../../src/spa/pages/pullRequestDetailModel";
 import { withMarkup } from "./dom";
 import {
   DETAIL,
@@ -333,55 +333,44 @@ describe("pull request detail face (static SSR)", () => {
     });
   });
 
-  test("lightweight header carries meta row, pr-meta attribution and head-sha above actionbar and MetricBand", async () => {
-    await withMarkup(face(), (container) => {
+  test("p1 .ph header carries #N title, single-line meta and right actionbar, with no MetricBand or aside", async () => {
+    await withMarkup(face({}, { author_login: "mika", check_min_score: 75 }), (container) => {
       const header = container.querySelector("header")!;
       expect(header).not.toBeNull();
       const shaChip = header.querySelector('[data-slot="head-sha"]')!;
       const metaRow = shaChip.parentElement!;
-      expect(metaRow.querySelector("a")?.textContent).toContain("acme/web #133");
+      expect(metaRow.querySelector("a")?.textContent).toContain("acme/web");
       expect(metaRow.textContent).toContain(t("en", "pullRequests.state.merged"));
-      expect(metaRow.querySelector('[data-slot="pr-meta"]')?.textContent).toContain(
-        t("en", "pullRequests.latestReview"),
-      );
-      expect(header.querySelector("h2")?.textContent).toBe("Fix the login flow");
+      expect(metaRow.querySelector('[data-slot="pr-author"]')?.textContent).toBe("@mika");
+      expect(metaRow.querySelector('[data-slot="pr-updated"]')?.textContent).not.toBe("");
+      expect(metaRow.querySelector('[data-slot="pr-meta"]')).toBeNull();
+      expect(header.querySelector("h2")?.textContent).toBe("#133 Fix the login flow");
 
-      const actionbar = header.nextElementSibling!;
-      expect(actionbar.getAttribute("data-slot")).toBe("pr-detail-actionbar");
-      expect(actionbar.className).toContain("flex-col");
-      expect(actionbar.className).toContain("sm:flex-row");
+      const actionbar = header.querySelector('[data-slot="pr-detail-actionbar"]')!;
+      expect(actionbar).not.toBeNull();
       const copyAction = actionbar.querySelector<HTMLButtonElement>('[data-slot="copy-fix-prompt"]')!;
       expect(copyAction).not.toBeNull();
       expect(copyAction.getAttribute("aria-label")).toBe(t("en", "pullRequests.fixPrompt.label"));
-      expect(copyAction.className).toContain("w-full");
-      expect(copyAction.className).toContain("sm:w-auto");
-      expect(actionbar.nextElementSibling?.querySelector('[data-slot="score-gate-bar"], [data-slot="verdict-summary"]')).not.toBeNull();
-      const band = container.querySelector<HTMLElement>('[data-slot="metric-band"]');
-      expect(band).not.toBeNull();
-      expect(band!.className).toContain("grid-cols-2");
-      expect(band!.className).toContain("sm:grid-cols-4");
-      expect(actionbar.previousElementSibling).toBe(header);
+      expect(container.querySelector('[data-slot="metric-band"]')).toBeNull();
+      expect(container.querySelector("aside")).toBeNull();
+      expect(container.querySelector('[data-slot="score-gate-region"]')).not.toBeNull();
     });
     await withMarkup(face({ findings: page([]) }), (container) => {
       expect(container.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
       expect(container.querySelector('[data-slot="copy-fix-prompt"]')).toBeNull();
+      expect(container.querySelector('[data-slot="pr-author"]')).toBeNull();
     });
   });
 
-  test("metric band cells are centered with symmetric horizontal padding", async () => {
+  test("single-column record layout omits the metric band and right-hand rail", async () => {
     await withMarkup(face(), (container) => {
-      const band = container.querySelector('[data-slot="metric-band"]')!;
-      const cells = [...band.querySelectorAll('[data-slot="metric"]')];
-      expect(cells).toHaveLength(4);
-      for (const cell of cells) {
-        expect(cell.className).toContain("items-center");
-        expect(cell.className).toContain("text-center");
-        expect(cell.className).toContain("px-(--spacing-4)");
-        for (const banned of ["items-start", "text-left", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
-          expect(cell.className).not.toContain(banned);
-        }
-        expect(cell.querySelector('[data-slot="metric-value"]')?.className).toContain("whitespace-nowrap");
-      }
+      expect(container.querySelector('[data-slot="metric-band"]')).toBeNull();
+      expect(container.querySelectorAll('[data-slot="metric"]')).toHaveLength(0);
+      expect(container.querySelector("aside")).toBeNull();
+      const layout = container.querySelector<HTMLElement>('[data-slot="record-layout"]')!;
+      expect(layout.className).not.toContain("xl:flex-row");
+      expect(layout.querySelector('[data-slot="record-main"]')).not.toBeNull();
+      expect(layout.querySelector('[data-slot="record-list"]')).not.toBeNull();
     });
   });
 
@@ -419,13 +408,6 @@ describe("pull request detail face (static SSR)", () => {
       header: group.querySelector("h3")?.textContent ?? "",
       text: group.textContent ?? "",
     }));
-
-  const positions = (markup: string, needles: readonly string[]) =>
-    needles.map((needle) => {
-      const at = markup.indexOf(needle);
-      expect(at, needle).toBeGreaterThan(-1);
-      return at;
-    });
 
   const familyDots = (container: HTMLElement): Record<string, boolean> =>
     Object.fromEntries(
@@ -474,45 +456,29 @@ describe("pull request detail face (static SSR)", () => {
         rel: "noopener noreferrer",
         name: t("en", "pullRequests.openOnGithub", { owner: "acme", repo: "web", number: 133 }),
         glyph: true,
-        text: t("en", "pullRequests.prNumber", { owner: "acme", repo: "web", number: 133 }),
-      },
-      {
-        href: "https://github.com/acme/web",
-        target: "_blank",
-        rel: "noopener noreferrer",
-        name: t("en", "pullRequests.openRepoOnGithub", { owner: "acme", repo: "web" }),
-        glyph: true,
         text: "acme/web",
       },
     ]);
   });
 
-  test("the header names the PR's own facts; the band aggregates the head counts", async () => {
-    const markup = face();
+  test("the header meta names GitHub, head sha, author and time without aside facts", async () => {
+    const markup = face({}, { author_login: "dana" });
     const read = await withMarkup(markup, (container) => ({
       chips: [...container.querySelectorAll<HTMLElement>('[data-slot="head-sha"]')].map(
         (chip) => chip.textContent ?? "",
       ),
-      meta: container.querySelector('[data-slot="pr-meta"]')?.textContent ?? "",
-      metrics: [...container.querySelectorAll('[data-slot="metric"]')].map((metric) => [
-        metric.querySelector('[data-slot="metric-key"]')?.textContent ?? "",
-        metric.querySelector('[data-slot="metric-value"]')?.textContent ?? "",
-      ]),
+      updated: container.querySelector('[data-slot="pr-updated"]')?.textContent ?? "",
+      author: container.querySelector('[data-slot="pr-author"]')?.textContent ?? "",
     }));
     expect(markup).toContain("Fix the login flow");
-    expect(markup).toContain("acme/web #133");
+    expect(markup).toContain("acme/web");
     expect(markup).toContain(t("en", "pullRequests.state.merged"));
     expect(read.chips).toEqual(["aaa111b"]);
-    expect(markup).toContain(t("en", "pullRequests.headSha"));
-    expect(read.meta).toContain(t("en", "pullRequests.latestReview"));
-    expect(read.meta).toContain(
-      t("en", "pullRequests.reviewMeta", { model: "kimi-for-coding", provider: "openrouter" }),
-    );
-    for (const label of ["firstSeen", "lastSeen"] as const) {
-      expect(read.meta).not.toContain(t("en", `pullRequests.${label}`));
-      const rendered = markup.split(t("en", `pullRequests.${label}`)).length - 1;
-      expect(rendered, label).toBe(1);
-    }
+    expect(read.author).toBe("@dana");
+    expect(read.updated).not.toBe("");
+    expect(markup).not.toContain('data-slot="pr-meta"');
+    expect(markup).not.toContain(t("en", "pullRequests.firstSeen"));
+    expect(markup).not.toContain(t("en", "pullRequests.lastSeen"));
     expect(
       await withMarkup(
         face(
@@ -536,57 +502,15 @@ describe("pull request detail face (static SSR)", () => {
         (container) => container.querySelector('[data-slot="pr-meta"]') !== null,
       ),
     ).toBe(false);
-    expect(read.metrics[0]).toEqual([t("en", "pullRequests.columnVerdict"), "needs fixes"]);
-    expect(read.metrics[1]).toEqual([t("en", "pullRequests.reviews"), "2"]);
-    expect(read.metrics[2]).toEqual([t("en", "pullRequests.failures"), "1"]);
-    expect(read.metrics[3]).toEqual([
-      t("en", "pullRequests.findings"),
-      `3${t("en", "pullRequests.mustFixNote", { count: 1 })}`,
-    ]);
-    await withMarkup(face(), (container) => {
-      for (const node of container.querySelectorAll<HTMLElement>('[data-slot="metric-key"], [data-slot="metric-value"]')) {
-        expect(node.className).toContain("whitespace-nowrap");
-      }
-      const mustFixNote = container.querySelectorAll<HTMLElement>('[data-slot="metric-value"]')[3]?.querySelector("span");
-      expect(mustFixNote?.textContent).toBe(t("en", "pullRequests.mustFixNote", { count: 1 }));
-      expect(mustFixNote?.className).toContain("whitespace-nowrap");
-    });
   });
 
-  test("a review whose configured head IS the serving provider prints its name once", async () => {
+  test("a review whose configured head IS the serving provider prints its name once", () => {
     const same = "commandcode/deepseek/deepseek-v4.1-flash";
-    const meta = await withMarkup(
-      face(
-        {
-          reviews: page([
-            {
-              verdict: "ship it",
-              model: same,
-              provider: same,
-              reviewed_at: "2026-11-01 08:00:00",
-              head_sha: "aaa111b",
-              round: 1,
-              duration_ms: null,
-              severity_counts: {},
-            },
-          ]),
-        },
-        {},
-        { verdict: "ship it", reviewed_at: "2026-11-01 08:00:00", model: same, provider: same },
-      ),
-      (container) => container.querySelector('[data-slot="pr-meta"]')?.textContent ?? "",
-    );
-    expect(meta.split(same).length - 1).toBe(1);
-    expect(meta).toContain(t("en", "pullRequests.latestReview"));
-  });
-  test("the band wears the danger face for a non-shipping verdict and any failure", async () => {
-    const tones = await withMarkup(face(), (container) =>
-      [...container.querySelectorAll('[data-slot="metric-value"]')].map((value) => value.getAttribute("data-tone")),
-    );
-    expect(tones).toEqual(["danger", null, "danger", null]);
+    const attribution = reviewAttribution("en", { model: same, provider: same });
+    expect(attribution.split(same).length - 1).toBe(1);
   });
 
-  test("the band, the badge and the timeline paint a verdict with the same rule", async () => {
+  test("hero and review badges paint a verdict with the same semantic tone", async () => {
     const legacy = (verdict: string) =>
       face(
         {
@@ -610,27 +534,16 @@ describe("pull request detail face (static SSR)", () => {
       );
     const read = async (markup: string) =>
       withMarkup(markup, (container) => ({
-        band: container.querySelectorAll('[data-slot="metric-value"]')[0]?.getAttribute("data-tone") ?? null,
+        hero: container
+          .querySelector('[data-slot="verdict-summary"] [data-slot="status-badge"]')
+          ?.getAttribute("data-tone"),
         badge: container
           .querySelector('[role="tabpanel"] [data-slot="status-badge"]')
           ?.getAttribute("data-tone"),
-        timeline: container.querySelector('[data-slot="activity-entry"]')?.getAttribute("data-tone"),
       }));
-    expect(await read(legacy("approve"))).toEqual({
-      band: null,
-      badge: "success",
-      timeline: "success",
-    });
-    expect(await read(legacy("request_changes"))).toEqual({
-      band: "danger",
-      badge: "danger",
-      timeline: "danger",
-    });
-    expect(await read(legacy("looks fine"))).toEqual({
-      band: null,
-      badge: "neutral",
-      timeline: "neutral",
-    });
+    expect(await read(legacy("approve"))).toEqual({ hero: "success", badge: "success" });
+    expect(await read(legacy("request_changes"))).toEqual({ hero: "danger", badge: "danger" });
+    expect(await read(legacy("looks fine"))).toEqual({ hero: "neutral", badge: "neutral" });
   });
 
   test("a findings count opens the findings family, grouped by severity", async () => {
@@ -798,8 +711,8 @@ describe("pull request detail face (static SSR)", () => {
       { expanded: false, hidden: true },
     ]);
     expect(read.otherLabels).toEqual([
-      `${t("en", "pullRequests.expand")} — Drop the unsafe default · #1`,
-      `${t("en", "pullRequests.expand")} — #2`,
+      `${t("en", "pullRequests.showWhyFix")} — Drop the unsafe default · #1`,
+      `${t("en", "pullRequests.showWhyFix")} — #2`,
     ]);
 
     const legacyOnly = face({ findings: page(outOfSet) }, {}, DETAIL.latest_review, 0);
@@ -829,9 +742,9 @@ describe("pull request detail face (static SSR)", () => {
     expect(pairs.filter((pair) => pair.expanded)).toHaveLength(1);
     expect(pairs.filter((pair) => !pair.expanded)).toHaveLength(2);
     expect(labels).toEqual([
-      `${t("en", "pullRequests.collapse")} — Use a parameterized query · #1`,
-      `${t("en", "pullRequests.expand")} — Session cookie lacks HttpOnly · #1`,
-      `${t("en", "pullRequests.expand")} — Rename tmp to pending · #1`,
+      `${t("en", "pullRequests.hideDetails")} — Use a parameterized query · #1`,
+      `${t("en", "pullRequests.showWhyFix")} — Session cookie lacks HttpOnly · #1`,
+      `${t("en", "pullRequests.showWhyFix")} — Rename tmp to pending · #1`,
     ]);
   });
 
@@ -864,8 +777,8 @@ describe("pull request detail face (static SSR)", () => {
       ),
     );
     expect(labels).toEqual([
-      `${t("en", "pullRequests.collapse")} — Guard the write · #1`,
-      `${t("en", "pullRequests.collapse")} — Guard the write · #2`,
+      `${t("en", "pullRequests.hideDetails")} — Guard the write · #1`,
+      `${t("en", "pullRequests.hideDetails")} — Guard the write · #2`,
     ]);
     expect(new Set(labels).size).toBe(2);
   });
@@ -883,8 +796,8 @@ describe("pull request detail face (static SSR)", () => {
       ),
     );
     expect(findingLabels).toEqual([
-      `${t("en", "pullRequests.collapse")} — #1`,
-      `${t("en", "pullRequests.expand")} — #1`,
+      `${t("en", "pullRequests.hideDetails")} — #1`,
+      `${t("en", "pullRequests.showWhyFix")} — #1`,
     ]);
   });
 
@@ -910,17 +823,13 @@ describe("pull request detail face (static SSR)", () => {
     expect((await withMarkup(markup, familyTabs)).map((tab) => tab.selected)).toEqual([true, false, false]);
     expect(markup).toContain("The refresh cookie is set with secure only.");
     expect(
-      await withMarkup(
-        markup,
-        (container) =>
-          [...container.querySelectorAll('[data-slot="metric"]')].at(-1)?.querySelector(
-            '[data-slot="metric-value"]',
-          )?.textContent ?? "",
+      await withMarkup(markup, (container) =>
+        container.querySelectorAll('[role="tab"]')[0]?.textContent ?? "",
       ),
-    ).toBe("1");
+    ).toContain("1");
   });
 
-  test("an empty verdict reads as no verdict: announced dash, no pill, no dangling separator", async () => {
+  test("an empty verdict reads as no verdict in the summary strip and no badge in the review row", async () => {
     const empty = face(
       {
         findings: page([]),
@@ -941,31 +850,17 @@ describe("pull request detail face (static SSR)", () => {
       {},
       { verdict: "", reviewed_at: "2026-11-01 08:00:00" },
     );
-    const read = await withMarkup(empty, (container) => {
-      const verdict = container.querySelectorAll('[data-slot="metric-value"]')[0];
-      const entry = container.querySelector('[data-slot="activity-entry"]');
-      const [label, meta] = [...(entry?.querySelectorAll("span") ?? [])].filter(
-        (span) => !span.hasAttribute("aria-hidden"),
-      );
-      return {
-        verdictText: verdict?.textContent ?? "",
-        verdictTone: verdict?.getAttribute("data-tone") ?? null,
-        badges: container.querySelectorAll('[role="tabpanel"] [data-slot="status-badge"]').length,
-        head: reviewHead(container, 1),
-        label: label?.textContent ?? "",
-        meta: meta?.textContent ?? "",
-      };
-    });
-    expect(read.verdictText).toContain("—");
-    expect(read.verdictText).toContain(t("en", "pullRequests.noVerdict"));
-    expect(read.verdictTone).toBeNull();
+    const read = await withMarkup(empty, (container) => ({
+      summaryText: container.querySelector('[data-slot="verdict-summary"]')?.textContent ?? "",
+      badges: container.querySelectorAll('[role="tabpanel"] [data-slot="status-badge"]').length,
+      head: reviewHead(container, 1),
+      counts: container.querySelector('[data-slot="review-counts"]')?.textContent ?? null,
+    }));
+    expect(read.summaryText).toContain(t("en", "pullRequests.noVerdict"));
     expect(read.badges).toBe(0);
     expect(read.head).toContain("openrouter");
     expect(read.head).not.toContain(" · ");
-    expect(read.label).toBe(t("en", "pullRequests.timelineReviewNoVerdict"));
-    expect(read.label).not.toMatch(/·\s*$/);
-    expect(read.meta).toContain("openrouter");
-    expect(read.meta).not.toContain(" · ·");
+    expect(read.counts).toBeNull();
   });
 
   test("a clean detail opens on the reviews family: two-line rows, commit links and per-class counts", async () => {
@@ -1202,74 +1097,7 @@ describe("pull request detail face (static SSR)", () => {
     expect(emptySha).toContain(t("en", "pullRequests.noVerdict"));
   });
 
-  test("the aside timeline is capped and still ends on the PR's first sighting", async () => {
-    const history = page(
-      Array.from({ length: 12 }, (_, index) => ({
-        verdict: "needs fixes",
-        model: `model-${String(index).padStart(2, "0")}`,
-        provider: "",
-        reviewed_at: `2026-11-01 ${String(12 - index).padStart(2, "0")}:00:00`,
-        head_sha: `sha${index}`,
-        round: 12 - index,
-        duration_ms: null,
-        severity_counts: {},
-      })),
-    );
-    const markup = face(
-      { reviews: history },
-      {},
-      { verdict: "needs fixes", reviewed_at: history.items[0]?.reviewed_at ?? "" },
-    );
-    const marker = (index: number) => ` · model-${String(index).padStart(2, "0")}`;
-    const truncation = t("en", "pullRequests.timelineHidden", { count: 6 });
-    const order = positions(markup, [
-      ...[0, 1, 2, 3, 4, 5, 6].map(marker),
-      truncation,
-      t("en", "pullRequests.timelineFirstSeen"),
-    ]);
-    expect([...order].sort((a, b) => a - b)).toEqual(order);
-    for (const index of [7, 8, 9, 10, 11]) {
-      expect(markup, marker(index)).not.toContain(marker(index));
-    }
-    expect(
-      await withMarkup(markup, (container) => {
-        const rows = [...container.querySelectorAll('[data-slot="activity-entry"], [data-slot="timeline-truncated"]')].map(
-          (row) => row.getAttribute("data-slot"),
-        );
-        return {
-          count: rows.length,
-          last: rows.at(-1),
-          beforeAnchor: rows.at(-2),
-          text: container.querySelector('[data-slot="timeline-truncated"]')?.textContent ?? "",
-        };
-      }),
-    ).toEqual({ count: 9, last: "activity-entry", beforeAnchor: "timeline-truncated", text: truncation });
-  });
-
-  test("the truncation count names the PR's whole history, not the loaded page", async () => {
-    const reviews = page(
-      Array.from({ length: 3 }, (_, index) => ({
-        verdict: "needs fixes",
-        model: `model-${index}`,
-        provider: "",
-        reviewed_at: `2026-10-31 ${String(12 - index).padStart(2, "0")}:00:00`,
-        head_sha: `sha${index}`,
-        round: 3 - index,
-        duration_ms: null,
-        severity_counts: {},
-      })),
-      30,
-    );
-    const built = scene({ reviews, failures: page([], 5) });
-    const read = await withMarkup(render(built.detail, recordsOf(built.pages)), (container) => ({
-      entries: container.querySelectorAll('[data-slot="activity-entry"]').length,
-      text: container.querySelector('[data-slot="timeline-truncated"]')?.textContent ?? "",
-    }));
-    expect(read.entries).toBe(4);
-    expect(read.text).toBe(t("en", "pullRequests.timelineHidden", { count: 32 }));
-  });
-
-  test("a timeline that fits the cap renders no truncation row", async () => {
+  test("review history renders inside the Reviews tab and never in an aside timeline", async () => {
     const reviews = page(
       Array.from({ length: 6 }, (_, index) => ({
         verdict: "ship it",
@@ -1282,12 +1110,10 @@ describe("pull request detail face (static SSR)", () => {
         severity_counts: {},
       })),
     );
-    expect(
-      await withMarkup(face({ reviews, failures: page([]) }), (container) => ({
-        entries: container.querySelectorAll('[data-slot="activity-entry"]').length,
-        truncated: container.querySelector('[data-slot="timeline-truncated"]') !== null,
-      })),
-    ).toEqual({ entries: 7, truncated: false });
+    const markup = face({ reviews, failures: page([]) }, {}, DETAIL.latest_review);
+    expect(markup).not.toContain('data-slot="activity-entry"');
+    expect(markup).not.toContain('data-slot="timeline-truncated"');
+    expect(markup).not.toContain("<aside");
   });
 
   test("a failure's first line renders as escaped text and the remaining output stays in details", async () => {
@@ -1332,7 +1158,7 @@ describe("pull request detail face (static SSR)", () => {
     expect(trailing.text).toContain("boom");
   });
 
-  test("a failure with no recorded stage renders neither chip nor a dangling separator", async () => {
+  test("a failure with no recorded stage renders neither stage chip nor dangling separator", async () => {
     const read = await withMarkup(
       face({
         findings: page([]),
@@ -1340,20 +1166,48 @@ describe("pull request detail face (static SSR)", () => {
         failures: page([{ stage: "", error: "boom", message: null, error_code: null, track_id: null, created_at: "2026-10-31 23:00:00", token_total: null, cost_usd: null, rp: null }]),
       }),
       (container) => {
-        const entry = [...container.querySelectorAll<HTMLElement>('[data-slot="activity-entry"]')].find((row) =>
-          (row.textContent ?? "").startsWith(t("en", "pullRequests.timelineFailureNoStage")),
-        );
+        const row = container.querySelector<HTMLElement>('[role="tabpanel"] li[data-tone="danger"]');
         return {
-          entryFound: entry !== undefined,
+          rowText: row?.textContent ?? "",
           stageChip: container.querySelector('[role="tabpanel"] [data-slot="failure-stage"]') !== null,
-          labels: [...(entry?.querySelectorAll("span") ?? [])].map((span) => span.textContent ?? ""),
         };
       },
     );
-    expect(read.entryFound).toBe(true);
     expect(read.stageChip).toBe(false);
-    expect(read.labels).toContain(t("en", "pullRequests.timelineFailureNoStage"));
-    expect(read.labels.filter((label) => /^\s*·|·\s*$/.test(label))).toEqual([]);
+    expect(read.rowText).toContain("boom");
+    expect(read.rowText).not.toMatch(/^\s*·|·\s*$/);
+  });
+
+  test("the failures list renders inside a card container without left accent bars", async () => {
+    const read = await withMarkup(
+      face({
+        findings: page([]),
+        reviews: page([]),
+        failures: page([
+          { stage: "runner", error: "first boom", message: null, error_code: null, track_id: null, created_at: "2026-10-31 23:00:00", token_total: null, cost_usd: null, rp: null },
+          { stage: "runner", error: "second boom", message: null, error_code: null, track_id: null, created_at: "2026-10-31 23:10:00", token_total: null, cost_usd: null, rp: null },
+        ]),
+      }),
+      (container) => {
+        const card = container.querySelector<HTMLElement>('[data-slot="failures-list-container"]');
+        const rows = [...container.querySelectorAll<HTMLElement>('[role="tabpanel"] li[data-tone="danger"]')];
+        return {
+          cardClass: card?.className ?? "",
+          cardBg: card?.className ?? "",
+          cardBorder: card?.className ?? "",
+          rows: rows.map((row) => row.className),
+        };
+      },
+    );
+    expect(read.cardClass).toContain("rounded-(--radius-control)");
+    expect(read.cardBg).toContain("bg-(--surface-card)");
+    expect(read.cardBorder).toContain("border border-(--border-subtle)");
+    expect(read.rows).toHaveLength(2);
+    for (const rowClass of read.rows) {
+      expect(rowClass).not.toContain("border-l-2");
+      expect(rowClass).toContain("border-b border-(--border-subtle)");
+      expect(rowClass).toContain("last:border-b-0");
+    }
   });
 
   test("a classified failure's first line carries its summary, code and shortened track id", async () => {
@@ -1456,16 +1310,17 @@ describe("pull request detail face (static SSR)", () => {
     });
     expect(recordId("base", "f 1")).not.toBe(recordId("base", "f-1"));
     const read = await withMarkup(markup, (container) => {
-      const bodyOf = (id: string) =>
-        [...container.querySelectorAll<HTMLElement>("p[id]")].find((body) => body.id === id) ?? null;
-      return [...container.querySelectorAll<HTMLElement>('[role="tabpanel"] button[aria-controls]')].map((control) => {
+      const bodies = [...container.querySelectorAll<HTMLElement>('[data-slot="finding-detail"]')];
+      const bodyOf = (id: string) => bodies.find((body) => body.id === id) ?? null;
+      return [...container.querySelectorAll<HTMLElement>('[data-slot="finding"] button[aria-controls]')].map((control) => {
         const id = control.getAttribute("aria-controls") ?? "";
-        return { id, body: bodyOf(id)?.textContent ?? null };
+        return { id, text: bodyOf(id)?.textContent ?? "" };
       });
     });
     expect(read).toHaveLength(2);
     expect(new Set(read.map(({ id }) => id)).size).toBe(2);
-    expect(read.map(({ body }) => body)).toEqual(["First record.", "Second record."]);
+    expect(read[0]?.text).toContain("First record.");
+    expect(read[1]?.text).toContain("Second record.");
   });
 
   test("the pager reports the loaded range over the section total and respects the bounds", async () => {
@@ -1673,52 +1528,125 @@ describe("pull request detail face (static SSR)", () => {
     });
   });
 
-  test("the aside carries the PR facts and one merged timeline, newest first", () => {
-    const markup = face();
-    for (const label of ["factRepo", "factNumber", "factState", "factHead"] as const) {
-      expect(markup).toContain(t("en", `pullRequests.${label}`));
-    }
-    expect(markup).toContain(t("en", "pullRequests.asideActivity"));
-    const order = positions(markup, [
-      t("en", "pullRequests.timelineReview", { verdict: "needs fixes" }),
-      t("en", "pullRequests.timelineFailure", { stage: "sandbox" }),
-      t("en", "pullRequests.timelineFirstSeen"),
-    ]);
-    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  test("renders standalone .fc cards with severity .bg pills, rich code blocks and no nested details or backtick leaks", async () => {
+    const items = [
+      {
+        ...FINDINGS[0]!,
+        severity: "may-fix",
+        body: "Wrap `claimAtomic()` in a transaction.\n```ts\nconst ok = await claimAtomic(id);\n```",
+        fix: "Use `ON CONFLICT DO NOTHING` before insert.",
+      },
+      { ...FINDINGS[2]!, severity: "nit", title: "Nit term check" },
+    ];
+    const markup = face({ findings: page(items) });
+    await withMarkup(markup, (container) => {
+      const cards = [...container.querySelectorAll<HTMLElement>('[data-slot="finding"]')];
+      expect(cards).toHaveLength(2);
+      for (const card of cards) {
+        expect(card.className).toContain("rounded-(--radius-control)");
+        expect(card.className).toContain("bg-(--surface-card)");
+        expect(card.className).not.toContain("border-l-2");
+        expect(card.querySelectorAll("details")).toHaveLength(0);
+      }
+      const mayPill = cards[0]!.querySelector('[data-slot="finding-severity"]')!;
+      expect(mayPill.className).toContain("bg-(--tone-accent-bg)");
+      expect(mayPill.className).toContain("border-(--tone-accent-border)");
+      const nitPill = cards[1]!.querySelector('[data-slot="finding-severity"]')!;
+      expect(nitPill.textContent).toBe(t("en", "pullRequests.severityNit"));
+
+      const detail = cards[0]!.querySelector('[data-slot="finding-detail"]')!;
+      expect(detail.querySelector('[data-slot="finding-code"]')?.textContent).toBe(
+        "const ok = await claimAtomic(id);",
+      );
+      const inlineCodes = [...detail.querySelectorAll("code")].map((node) => node.textContent);
+      expect(inlineCodes).toContain("claimAtomic()");
+      expect(inlineCodes).toContain("ON CONFLICT DO NOTHING");
+      expect(detail.textContent).not.toContain("```");
+      expect(cards[0]!.querySelector('[data-slot="finding-detail"] details')).toBeNull();
+
+      // Expand link text and ZH unified severity terms.
+      expect(cards[1]!.querySelector('button[aria-expanded]')?.textContent).toBe(
+        t("en", "pullRequests.showWhyFix"),
+      );
+    });
+    const zh = renderToStaticMarkup(
+      createElement(PullRequestDetailView, {
+        locale: "zh_CN",
+        detail: scene({ findings: page(items) }).detail,
+        records: recordsOf(scene({ findings: page(items) }).pages),
+        onEnsureSection: () => {},
+        onLoadPage: () => {},
+      }),
+    );
+    expect(zh).toContain("可选改进");
+    expect(zh).toContain("细微提示");
   });
 
-  test("the reading order runs toolbar, record list, then aside", async () => {
+  test("renders resolved findings defensively with Resolved in R{round} pill and disabled unchecked checkbox", async () => {
+    const items = [
+      {
+        ...FINDINGS[0]!,
+        state: "addressed" as const,
+        last_seen_round: 2,
+        resolution_summary: "Verified atomic claim in R2.",
+      },
+      { ...FINDINGS[1]!, state: "dismissed" as const, last_seen_round: 2 },
+      FINDINGS[2]!,
+    ];
+    const markup = face({ findings: page(items) });
+    await withMarkup(markup, (container) => {
+      const resolvedCards = [...container.querySelectorAll<HTMLElement>('[data-resolved="true"]')];
+      expect(resolvedCards).toHaveLength(2);
+      expect(resolvedCards[0]!.querySelector('[data-slot="finding-severity"]')?.textContent).toBe(
+        "Resolved in R2",
+      );
+      const boxes = resolvedCards.map(
+        (card) => card.querySelector<HTMLInputElement>('[data-slot="finding-select"]')!,
+      );
+      expect(boxes.map((box) => [box.checked, box.disabled])).toEqual([
+        [false, true],
+        [false, true],
+      ]);
+      expect(resolvedCards[0]!.textContent).toContain("Verified atomic claim in R2.");
+      // Toolbar M / K counts only selectable open findings (K = 1 open nit).
+      expect(container.querySelector('[data-slot="findings-selection-bar"]')?.textContent).toContain(
+        t("en", "pullRequests.selectedRatio", { selected: 1, total: 1 }),
+      );
+    });
+  });
+
+  test("the reading order runs header, score gate, toolbar, then record list without an aside", async () => {
     const layout = await withMarkup(face(), (container) => {
+      const header = container.querySelector("header");
+      const scoreRegion = container.querySelector('[data-slot="score-gate-region"]');
+      const toolbar = container.querySelector('[data-slot="record-toolbar"]');
       const tabsList = container.querySelector(`[aria-label="${t("en", "pullRequests.recordsLabel")}"]`);
       const recordMain = container.querySelector('[data-slot="record-main"]');
       const recordList = container.querySelector('[data-slot="record-list"]');
-      const asideFacts = container.querySelector(`[aria-label="${t("en", "pullRequests.asideFacts")}"]`);
-      const listAfterToolbar =
-        tabsList !== null &&
-        recordList !== null &&
-        (tabsList.compareDocumentPosition(recordList) & 4) !== 0;
-      const asideAfterList =
-        recordList !== null &&
-        asideFacts !== null &&
-        (recordList.compareDocumentPosition(asideFacts) & 4) !== 0;
+      const follows = (a: Element | null, b: Element | null) =>
+        a !== null && b !== null && (a.compareDocumentPosition(b) & 4) !== 0;
       return {
         toolbarLabelled: tabsList !== null,
         recordMainExists: recordMain !== null,
         recordListExists: recordList !== null,
-        asideLabelled: asideFacts !== null,
-        inDocumentOrder: listAfterToolbar && asideAfterList,
-        asideOutsideMain: recordMain !== null && asideFacts !== null && !recordMain.contains(asideFacts),
-        asideOutsideList: recordList !== null && asideFacts !== null && !recordList.contains(asideFacts),
+        inDocumentOrder:
+          follows(header, scoreRegion) &&
+          follows(scoreRegion, toolbar) &&
+          follows(toolbar, recordList) &&
+          follows(tabsList, recordList),
+        noAside: container.querySelector("aside") === null,
+        toolbarInMain: recordMain !== null && toolbar !== null && recordMain.contains(toolbar),
+        listInMain: recordMain !== null && recordList !== null && recordMain.contains(recordList),
       };
     });
     expect(layout).toEqual({
       toolbarLabelled: true,
       recordMainExists: true,
       recordListExists: true,
-      asideLabelled: true,
       inDocumentOrder: true,
-      asideOutsideMain: true,
-      asideOutsideList: true,
+      noAside: true,
+      toolbarInMain: true,
+      listInMain: true,
     });
   });
 });

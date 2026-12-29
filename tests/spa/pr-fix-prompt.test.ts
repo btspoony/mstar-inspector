@@ -6,26 +6,9 @@ import {
 
 const PR = { owner: "acme", repo: "web", number: 133, headSha: "abc1234def5678" };
 
-function longestBacktickRun(text: string): number {
-  let maxRun = 0;
-  let run = 0;
-  for (const ch of text) {
-    if (ch === "`") {
-      run += 1;
-      if (run > maxRun) maxRun = run;
-    } else run = 0;
-  }
-  return maxRun;
-}
-
-function expectValidFence(prompt: string): string {
-  const lines = prompt.split("\n");
-  const fence = lines[0] ?? "";
-  expect(fence).toMatch(/^`{3,}$/);
-  expect(lines[lines.length - 1]).toBe(fence);
-  const inner = lines.slice(1, -1).join("\n");
-  expect(longestBacktickRun(inner)).toBeLessThan(fence.length);
-  return inner;
+function expectPlainPrompt(prompt: string): string {
+  expect(prompt.startsWith("```")).toBe(false);
+  return prompt;
 }
 
 function hasLoneSurrogate(text: string): boolean {
@@ -55,7 +38,7 @@ describe("buildPrFixPrompt", () => {
       ],
     });
     expect(prompt).not.toBeNull();
-    const inner = expectValidFence(prompt!);
+    const inner = expectPlainPrompt(prompt!);
     const order = [
       inner.indexOf("First must"),
       inner.indexOf("Second must"),
@@ -82,12 +65,13 @@ describe("buildPrFixPrompt", () => {
       ],
     });
     expect(prompt).not.toBeNull();
-    const inner = expectValidFence(prompt!);
+    const inner = expectPlainPrompt(prompt!);
     expect(inner.indexOf("Snake class")).toBeLessThan(inner.indexOf("Nit alias"));
     expect(inner).toContain("(security)");
   });
 
-  test("computes a dynamic fence above nested backtick runs", () => {
+  test("renders nested code fences verbatim without an outer hard-wrapped fence", () => {
+    const body = "Nested:\n````\n```ts\nconst x = 1;\n```\n````";
     const prompt = buildPrFixPrompt({
       pr: PR,
       findings: [
@@ -96,14 +80,14 @@ describe("buildPrFixPrompt", () => {
           title: "Escape fenced block",
           file_path: "src/a.ts",
           line: 1,
-          body: "Nested:\n````\n```ts\nconst x = 1;\n```\n````",
+          body,
         },
       ],
     });
     expect(prompt).not.toBeNull();
-    const fence = prompt!.split("\n")[0]!;
-    expect(fence.length).toBe(5);
-    expectValidFence(prompt!);
+    expect(prompt!.startsWith("Fix prompt for acme/web#133")).toBe(true);
+    expect(prompt).toContain(body);
+    expectPlainPrompt(prompt!);
   });
 
   test("returns null when there are zero actionable findings", () => {
@@ -117,7 +101,7 @@ describe("buildPrFixPrompt", () => {
     expect(buildPrFixPrompt({ pr: PR, maxChars: 0, findings: [{ severity: "must-fix", title: "x" }] })).toBeNull();
   });
 
-  test("maxChars drops tail items or trims body while keeping fence valid and pairs intact", () => {
+  test("maxChars drops tail items or trims body while keeping plain output and pairs intact", () => {
     const many = Array.from({ length: 8 }, (_, i) => ({
       severity: i === 0 ? "must-fix" : "should-fix",
       title: `Finding ${i}`,
@@ -131,7 +115,7 @@ describe("buildPrFixPrompt", () => {
     const bounded = buildPrFixPrompt({ pr: PR, maxChars: 1800, findings: many });
     expect(bounded).not.toBeNull();
     expect(bounded!.length).toBeLessThanOrEqual(1800);
-    const inner = expectValidFence(bounded!);
+    const inner = expectPlainPrompt(bounded!);
     expect(inner).toContain("Finding 0");
     expect(inner).not.toContain("Finding 7");
     expect(inner).toContain(PR_FIX_PROMPT_VERIFICATION_INSTRUCTION);
@@ -144,7 +128,7 @@ describe("buildPrFixPrompt", () => {
     });
     expect(single).not.toBeNull();
     expect(single!.length).toBeLessThanOrEqual(520);
-    expectValidFence(single!);
+    expectPlainPrompt(single!);
     expect(hasLoneSurrogate(single!)).toBe(false);
   });
 
@@ -180,7 +164,7 @@ describe("buildPrFixPrompt", () => {
       "should-fix": ["May alpha", "Nit gamma"],
     } as const;
     const scopes = ["all", "must-fix", "should-fix"] as const;
-    const formats = ["markdown", "checklist", "json"] as const;
+    const formats = ["markdown", "cursor", "codex", "checklist", "json"] as const;
 
     for (const scope of scopes) {
       for (const format of formats) {
@@ -190,8 +174,8 @@ describe("buildPrFixPrompt", () => {
           const expected = scopeTitles[scope];
           const excluded = excludedByScope[scope];
 
-          if (format === "markdown") {
-            const inner = expectValidFence(prompt!);
+          if (format === "markdown" || format === "cursor" || format === "codex") {
+            const inner = expectPlainPrompt(prompt!);
             expect(inner).toContain("acme/web#133");
             expect(inner).toContain(PR_FIX_PROMPT_VERIFICATION_INSTRUCTION);
             for (const title of expected) expect(inner).toContain(title);
@@ -222,7 +206,7 @@ describe("buildPrFixPrompt", () => {
             for (const item of items) {
               const keys = Object.keys(item);
               expect(keys.sort()).toEqual(
-                ["body", "category", "file_path", "line_end", "line_start", "merge_class", "title"].sort(),
+                ["body", "category", "file_path", "fix", "line_end", "line_start", "merge_class", "title"].sort(),
               );
             }
             expect(items[0]).toMatchObject({ merge_class: "must-fix", file_path: "src/a.ts", line_start: 10, body: "must body detail" });
@@ -305,5 +289,28 @@ describe("buildPrFixPrompt", () => {
         expect(buildPrFixPrompt({ pr: PR, findings: [shouldAndNit[1]!, shouldAndNit[2]!], scope: "should-fix", format })).toBeNull();
       }
     });
+  });
+
+  test("includes finding.fix in markdown/cursor/codex and pretty-printed JSON output", () => {
+    const findings = [
+      {
+        severity: "must-fix",
+        title: "Atomic claim",
+        file_path: "src/db.ts",
+        line: 9,
+        body: "Race condition.",
+        fix: "Use `INSERT ... ON CONFLICT DO NOTHING`.",
+      },
+    ];
+    for (const format of ["markdown", "cursor", "codex"] as const) {
+      const prompt = buildPrFixPrompt({ pr: PR, findings, format })!;
+      expectPlainPrompt(prompt);
+      expect(prompt).toContain("Fix: Use `INSERT ... ON CONFLICT DO NOTHING`.");
+      expect(prompt).toContain(PR_FIX_PROMPT_VERIFICATION_INSTRUCTION);
+    }
+    const json = buildPrFixPrompt({ pr: PR, findings, format: "json" })!;
+    expect(json).toContain('\n  "pr": 133,\n');
+    expect(json).toContain('\n      "fix": "Use `INSERT ... ON CONFLICT DO NOTHING`."');
+    expect(JSON.parse(json).findings[0].fix).toBe("Use `INSERT ... ON CONFLICT DO NOTHING`.");
   });
 });

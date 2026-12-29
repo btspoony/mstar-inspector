@@ -81,11 +81,12 @@ function findingsFetch(
 }
 
 async function chooseOption(win: Window, label: string, optionText: string): Promise<void> {
-  await press(win, docOf(win).querySelector(`[role="combobox"][aria-label="${label}"]`));
-  const option = [...docOf(win).querySelectorAll('[role="option"]')].find(
-    (row) => row.textContent === optionText,
+  const group = docOf(win).querySelector(`[role="group"][aria-label="${label}"]`);
+  expect(group, `seg group ${label} rendered`).not.toBeNull();
+  const option = [...(group?.querySelectorAll("button") ?? [])].find(
+    (button) => button.textContent?.trim() === optionText,
   );
-  expect(option, `option ${optionText} rendered`).toBeDefined();
+  expect(option, `seg option ${optionText} rendered`).toBeDefined();
   await press(win, option);
   await flush();
 }
@@ -211,6 +212,7 @@ describe("FixPromptDrawer contract", () => {
     try {
       const scopeLabel = t("en", "pullRequests.fixPrompt.scopeLabel");
       const formatLabel = t("en", "pullRequests.fixPrompt.formatLabel");
+      expect(drawerOf(win)?.querySelector('[role="combobox"]')).toBeNull();
       await chooseOption(
         win,
         scopeLabel,
@@ -609,6 +611,57 @@ describe("FixPromptDrawer contract", () => {
       expect(textareaOf(win)?.value).toBe("");
       expect(copyPromptButton(win)?.disabled).toBe(true);
       expect(selectAllButton(win)?.disabled).toBe(true);
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("p1 seg layout shows selected count, Cursor/Codex/JSON formats, surface-shell and Close/Copy footer", async () => {
+    const openedWith: boolean[] = [];
+    const chosen = [
+      findingRow({ finding_id: "a", severity: "must-fix", fix: "Apply `atomicWrite()` first." }),
+      findingRow({ finding_id: "b", severity: "should-fix" }),
+    ];
+    const { win, unmount } = await mountView(
+      createElement(FixPromptDrawer, {
+        open: true,
+        onOpenChange: (next) => openedWith.push(next),
+        locale: "en",
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        selectedFindings: chosen,
+      }),
+      { fetch: findingsFetch(MIXED, []) },
+    );
+    try {
+      await flush();
+      const drawer = drawerOf(win)!;
+      expect(drawer.className).toContain("bg-(--surface-shell)");
+      expect(drawer.className).toContain("sm:max-w-md");
+      expect(drawer.querySelector('[data-slot="sheet-title"]')?.textContent).toBe("Copy Fix Prompt (2)");
+      const formatSeg = drawer.querySelector('[data-slot="fix-prompt-format-seg"]')!;
+      expect([...formatSeg.querySelectorAll("button")].slice(0, 4).map((b) => b.textContent)).toEqual([
+        "Markdown",
+        "Cursor",
+        "Codex",
+        "JSON",
+      ]);
+      expect(drawer.querySelectorAll('[data-slot="fix-prompt-scope-seg"] button')).toHaveLength(3);
+
+      await press(win, formatSeg.querySelector('button[data-value="cursor"]'));
+      await flush();
+      expect(textareaOf(win)?.value).toContain("@web Fix acme/web#133");
+      expect(textareaOf(win)?.value).toContain("Fix: Apply `atomicWrite()` first.");
+
+      await press(win, formatSeg.querySelector('button[data-value="codex"]'));
+      await flush();
+      expect(textareaOf(win)?.value).toContain("Patch acme/web#133");
+
+      const footerButtons = [...drawer.querySelectorAll('[data-slot="sheet-footer"] button')];
+      const copyBtn = footerButtons.find((b) => b.textContent?.trim() === t("en", "pullRequests.fixPrompt.copyAction"))!;
+      expect(copyBtn.querySelector("svg")).not.toBeNull();
+      const closeBtn = footerButtons.find((b) => b.textContent?.trim() === "Close")!;
+      await press(win, closeBtn);
+      expect(openedWith).toEqual([false]);
     } finally {
       await unmount();
     }

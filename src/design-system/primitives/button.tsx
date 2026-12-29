@@ -16,8 +16,6 @@ const buttonVariants = cva(
           "border border-(--button-danger-border) bg-(--button-danger-bg) text-(--button-danger-fg) hover:border-(--tone-danger-fg) active:border-(--tone-danger-fg) focus-visible:ring-(--tone-danger-fg)/30 disabled:border-(--button-disabled-border)",
         outline:
           "border border-(--border-default) bg-background hover:border-(--border-strong) hover:bg-accent hover:text-accent-foreground active:border-(--border-strong) active:bg-accent active:text-accent-foreground",
-        "destructive-outline":
-          "border border-(--button-danger-border) bg-transparent text-(--button-danger-fg) hover:border-(--tone-danger-fg) hover:bg-(--button-danger-bg) active:bg-(--button-danger-bg) focus-visible:border-(--button-danger-border) focus-visible:ring-(--tone-danger-fg)/30 disabled:border-(--button-disabled-border)",
         secondary:
           "bg-secondary text-secondary-foreground hover:bg-secondary-hover active:bg-secondary-hover",
         ghost:

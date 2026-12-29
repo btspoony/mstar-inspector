@@ -208,7 +208,7 @@ function renderListPage(cell: PreviewCell): ReactElement {
                     <ListRow
                       identity={member.login}
                       status={
-                        <StatusBadge tone="neutral" strength="quiet">
+                        <StatusBadge tone="neutral" strength="soft">
                           {t(LOCALE, member.roleKey)}
                         </StatusBadge>
                       }
@@ -300,7 +300,7 @@ function renderSettingsRowPage(cell: PreviewCell): ReactElement {
                   {t(LOCALE, "workspace.deleteDescription")}
                 </p>
               </div>
-              <Button type="button" variant="destructive-outline" size="sm">
+              <Button type="button" variant="destructive" size="sm">
                 {t(LOCALE, "workspace.deleteButton")}
               </Button>
             </div>
@@ -730,7 +730,7 @@ function UsageBreakdownCard({
               <span className="text-sm font-medium text-(--text-primary)">
                 {t(LOCALE, "workspace.planUsageSharedLabel")}
               </span>
-              <StatusBadge tone={model.shared.available ? "success" : "neutral"} strength="quiet">
+              <StatusBadge tone={model.shared.available ? "success" : "neutral"} strength="soft">
                 {t(LOCALE, sharedCopy.statusKey)}
               </StatusBadge>
               <span className="ml-auto flex items-baseline gap-(--spacing-3) tabular-nums">
@@ -1092,7 +1092,7 @@ function renderEntityDetailPage(cell: PreviewCell): ReactElement {
                   {
                     header: "Status",
                     cell: (row) => (
-                      <StatusBadge tone={row.tone} strength="quiet">
+                      <StatusBadge tone={row.tone} strength="soft">
                         {row.status}
                       </StatusBadge>
                     ),

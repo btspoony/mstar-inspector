@@ -661,13 +661,10 @@ function SaasPlanUsage({
         <section
           data-slot="plan-usage-estimate"
           aria-label={t(locale, "workspace.planUsageEstimateHeading")}
-          className="flex flex-col gap-(--spacing-4) rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4"
+          className="flex flex-col gap-(--spacing-4) rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4 [&_td]:text-right [&_td]:tabular-nums [&_th]:text-right [&_th]:tabular-nums [&_td:first-child]:text-left [&_th:first-child]:text-left"
         >
           {advantageMultiple !== null ? (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-sm font-semibold text-foreground">
-                {t(locale, "workspace.planUsageEstimateHeading")}
-              </span>
+            <div className="flex flex-wrap items-center justify-end gap-2">
               <span
                 data-slot="plan-usage-byok-advantage"
                 className="inline-flex items-center rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) px-2 py-0.5 text-xs font-medium text-(--tone-accent-fg)"
@@ -680,9 +677,6 @@ function SaasPlanUsage({
         </section>
       ) : null}
       <UsageBreakdownCard locale={locale} usage={usage} view={view} />
-      <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
-        {t(locale, "workspace.planUsageCompactNote")}
-      </p>
     </div>
   );
 }
@@ -818,11 +812,12 @@ function AllowanceCard({
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={totalPercent}
-            className="flex h-(--spacing-2) w-full overflow-hidden rounded-(--radius-pill) bg-(--surface-inset)"
+            className="flex h-1.5 w-full overflow-hidden rounded-(--radius-pill) bg-(--surface-recessed)"
           >
             {allowance.usedFraction > 0 ? (
               <span
-                className="h-full bg-(--tone-accent-fg)"
+                data-slot="plan-usage-progress-fill"
+                className="h-full bg-(--brand-mark-gold)"
                 style={{ width: `${Math.round(allowance.usedFraction * 100)}%` }}
               />
             ) : null}

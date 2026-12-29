@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   formatCategoryLabel,
+  formatFixCycleMs,
   formatMicrosAsCredits,
   formatRate,
   parseQualityMetrics,
@@ -292,6 +293,15 @@ describe("quality formatting helpers", () => {
     expect(verdictLine(summary, "zh_CN")).toBe("可合并 24 · 需修复 18 · 阻断 3 · 未完成 1");
     expect(verdictLine(summary, "en")).toBe("ship it 24 · needs fixes 18 · blocked 3 · incomplete 1");
     expect(formatVerdictLabel("zh_CN", "needs fixes")).toBe("需修复");
+  });
+
+  test("formatFixCycleMs renders compact seconds, minutes and hours and em dash for null", () => {
+    expect(formatFixCycleMs(45_000)).toBe("45s");
+    expect(formatFixCycleMs(84_000)).toBe("1m");
+    expect(formatFixCycleMs(5_040_000)).toBe("1.4h");
+    expect(formatFixCycleMs(7_200_000)).toBe("2h");
+    expect(formatFixCycleMs(null)).toBe("—");
+    expect(formatFixCycleMs(undefined)).toBe("—");
   });
 
   test("topUnverifiableReasons sorts by count desc then reason asc and honours the limit", () => {

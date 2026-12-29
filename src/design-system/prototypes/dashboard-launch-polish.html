@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Morning Star Inspector — Dawn Brass p1 prototype</title>
+<style>
+:root{
+--surface-recessed:#08101c;--surface-page:#0b1524;--surface-shell:#111d2f;--surface-card:#111d2f;--surface-raised:#17263b;--surface-inset:#1e2e45;--surface-overlay:#20324b;
+--border-subtle:#1f3046;--border-default:#2e3f57;--border-strong:#3d5270;
+--text-primary:#f5f1e8;--text-secondary:#c9ced8;--text-muted:#a3aec0;--text-faint:#8f9db3;
+--accent-solid:#ede5d3;--accent-solid-hover:#f5efe2;--on-brand:#0b1524;
+--accent-fg:#bdb6ee;--accent-bg:rgba(189,182,238,0.12);--accent-border:rgba(189,182,238,0.38);
+--success-fg:#6fddb4;--success-bg:rgba(111,221,180,0.12);--success-border:#1e6b57;
+--warn-fg:#ffb86a;--warn-bg:rgba(255,184,106,0.12);--warn-border:#7a5320;
+--danger-fg:#ff8f9c;--danger-bg:rgba(255,143,156,0.12);--danger-border:#7a3a45;
+--focus-ring:#ada3f5;--brand-gold:#ebcb84;
+--chart-1:#b8b1eb;--chart-2:#52cfa3;--chart-3:#ebb065;--chart-4:#f07b8a;--chart-5:#7aa2f7;--chart-6:#b794f4;
+--pbg:#070e19;--pop:0 14px 34px rgba(2,6,14,.52),0 0 0 1px var(--border-default);
+--ga:rgba(189,182,238,.11);--gb:rgba(235,203,132,.06);
+--fs:"Outfit",ui-sans-serif,-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+--fm:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+:root[data-theme="light"]{
+--surface-recessed:#eae4d8;--surface-page:#f6f3ec;--surface-shell:#efeae0;--surface-card:#fffdf8;--surface-raised:#fffdf8;--surface-inset:#e3ddd0;--surface-overlay:#ece7dc;
+--border-subtle:#ddd6c7;--border-default:#ccc4b3;--border-strong:#b3aa96;
+--text-primary:#13233a;--text-secondary:#34445a;--text-muted:#4a5463;--text-faint:#5b6575;
+--accent-solid:#13233a;--accent-solid-hover:#1e3450;--on-brand:#faf7f0;
+--accent-fg:#474889;--accent-bg:rgba(71,72,137,0.09);--accent-border:rgba(71,72,137,0.32);
+--success-fg:#00654a;--success-bg:rgba(0,101,74,0.10);--success-border:#9adbc4;
+--warn-fg:#764e00;--warn-bg:rgba(118,78,0,0.10);--warn-border:#e7c58a;
+--danger-fg:#a82239;--danger-bg:rgba(168,34,57,0.09);--danger-border:#e3a6b0;
+--focus-ring:#4f4fa8;--brand-gold:#946a1c;
+--chart-1:#474889;--chart-2:#0f7256;--chart-3:#9a5b08;--chart-4:#b92b43;--chart-5:#2e5fa8;--chart-6:#6d4fa8;
+--pbg:#e6dfd1;--pop:0 12px 28px rgba(19,35,58,.14),0 0 0 1px var(--border-default);
+--ga:rgba(71,72,137,.09);--gb:rgba(148,106,28,.06);
+}
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--pbg);color:var(--text-primary);font:13px/1.5 var(--fs);-webkit-font-smoothing:antialiased;overflow-x:hidden}
+button,input,select{font:inherit;color:inherit}button{background:0;border:0;padding:0;cursor:pointer}
+:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.mono,code,pre{font-family:var(--fm)}.tn{font-variant-numeric:tabular-nums}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.bt{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.mu{color:var(--text-muted)}.fn{color:var(--text-faint)}.xs{font-size:11px}.sm{font-size:12px}.ok{color:var(--success-fg)}.wa{color:var(--warn-fg)}.ba{color:var(--danger-fg)}.ac{color:var(--accent-fg)}.gd{color:var(--brand-gold)}
+.sb{width:214px;flex:0 0 214px;background:var(--surface-shell);border-right:1px solid var(--border-subtle);display:flex;flex-direction:column}
+.br{height:48px;padding:0 13px;display:flex;align-items:center;gap:9px;border-bottom:1px solid var(--border-subtle)}
+.nv{flex:1 1 auto;padding:12px 8px}.ng{margin-bottom:14px}.ngt{font-size:10px;font-weight:600;color:var(--text-faint);text-transform:uppercase;letter-spacing:.06em;padding:0 8px 5px}
+.ni{width:100%;display:flex;align-items:center;gap:9px;padding:7px 9px;border-radius:6px;color:var(--text-secondary);font-size:13px;margin-bottom:2px;position:relative;text-align:left}
+.ni.on{background:var(--surface-raised);color:var(--text-primary);font-weight:550;box-shadow:inset 0 0 0 1px var(--border-default)}
+.ni.on::before{content:"";position:absolute;left:-8px;top:7px;bottom:7px;width:2px;background:var(--brand-gold)}
+.nbd{margin-left:auto;font:11px var(--fm);color:var(--text-muted)}
+.sh{display:flex;min-height:100vh;background:var(--surface-page)}
+.mc{flex:1 1 auto;min-width:0;display:flex;flex-direction:column}
+.tb{height:48px;flex:0 0 48px;background:var(--surface-shell);border-bottom:1px solid var(--border-subtle);display:flex;align-items:center;gap:8px;padding:0 15px}
+.wsb{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:6px;border:1px solid var(--border-subtle);background:var(--surface-card);font-size:12.5px;font-weight:550;white-space:nowrap}
+.wsp{font-size:10px;font-weight:600;color:var(--accent-fg);background:var(--accent-bg);border:1px solid var(--accent-border);padding:1px 5px;border-radius:4px}
+.ct{flex:1 1 auto;padding:18px 24px 36px}.wp{max-width:1080px;margin:0 auto;width:100%}
+.ph{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:15px;flex-wrap:wrap}
+.pt{margin:0;font-size:20px;font-weight:600;letter-spacing:-.02em}.pds{margin:2px 0 0;font-size:12.5px;color:var(--text-muted)}
+.tbar{display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid var(--border-subtle);margin-bottom:15px;flex-wrap:wrap}
+.ts{display:flex;align-items:center;gap:2px}.tbt{padding:8px 12px;font-size:13px;color:var(--text-muted);border-bottom:2px solid transparent;margin-bottom:-1px}.tbt.on{color:var(--text-primary);border-bottom-color:var(--accent-fg);font-weight:550}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 11px;border-radius:6px;border:1px solid var(--border-default);background:var(--surface-raised);color:var(--text-primary);font-size:12.5px;font-weight:500;white-space:nowrap}
+.bp{background:var(--accent-solid);color:var(--on-brand);border-color:var(--accent-solid)}
+.bdg-btn{background:var(--danger-bg);color:var(--danger-fg);border-color:var(--danger-border)}
+.bsm{height:26px;padding:0 8px;font-size:11.5px}
+.pn{background:var(--surface-card);border:1px solid var(--border-subtle);border-radius:9px}.pad{padding:14px}
+.wl{background:var(--surface-recessed);border:1px solid var(--border-subtle);border-radius:7px;padding:10px 12px}.st{font-size:12.5px;font-weight:600;margin:0 0 9px}
+.bg{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:500;border:1px solid var(--border-default);background:var(--surface-inset);color:var(--text-secondary);white-space:nowrap}
+.bg.ok{color:var(--success-fg);background:var(--success-bg);border-color:var(--success-border)}.bg.warn{color:var(--warn-fg);background:var(--warn-bg);border-color:var(--warn-border)}.bg.bad{color:var(--danger-fg);background:var(--danger-bg);border-color:var(--danger-border)}.bg.acc{color:var(--accent-fg);background:var(--accent-bg);border-color:var(--accent-border)}
+.sc{min-width:36px;height:25px;padding:0 7px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;font:700 12.5px var(--fm);border:1px solid transparent}
+.sc.ok{color:var(--success-fg);background:var(--success-bg);border-color:var(--success-border)}.sc.warn{color:var(--warn-fg);background:var(--warn-bg);border-color:var(--warn-border)}.sc.bad{color:var(--danger-fg);background:var(--danger-bg);border-color:var(--danger-border)}
+.fp{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:6px;border:1px solid var(--border-subtle);color:var(--text-muted);font-size:12px;white-space:nowrap}.fp.on{background:var(--surface-raised);color:var(--text-primary);border-color:var(--border-strong);font-weight:550}
+.tgh{display:flex;align-items:center;gap:7px;padding:0 2px 6px;font-size:11.5px;font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:.04em}
+.prr{width:100%;display:flex;align-items:center;gap:12px;padding:11px 14px;border-bottom:1px solid var(--border-subtle);text-align:left}.prr:last-child{border:0}
+.dot{width:6px;height:6px;border-radius:999px;display:inline-block}
+.gt{border:1px solid var(--border-default);border-radius:11px;padding:17px 19px;margin-bottom:14px;background:radial-gradient(600px 150px at 16% 0%,var(--ga),transparent 72%),radial-gradient(380px 120px at 88% 0%,var(--gb),transparent 70%),var(--surface-card)}
+.gsc{font-size:38px;line-height:1;font-weight:700;letter-spacing:-.04em;font-variant-numeric:tabular-nums}.gsc.ok{color:var(--success-fg)}.gsc.warn{color:var(--warn-fg)}
+.gtw{position:relative;padding-top:16px;margin-top:12px}.gtk{height:10px;border-radius:999px;background:var(--surface-recessed);border:1px solid var(--border-subtle);position:relative}.gfl{height:100%;border-radius:999px}.gfl.ok{background:var(--chart-2)}.gfl.warn{background:var(--chart-3)}
+.gmk{position:absolute;left:80%;top:-7px;bottom:-7px;width:2px;background:var(--text-primary)}.gml{position:absolute;left:80%;top:0;transform:translateX(-50%);font:600 10px var(--fm);color:var(--text-secondary);white-space:nowrap}
+.gsl{position:relative;height:14px;font:10px var(--fm);color:var(--text-faint);margin-top:8px}
+.gst{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.sct{width:100%;display:flex;align-items:center;justify-content:space-between;padding:10px 14px;font-size:12.5px;font-weight:550;border-bottom:1px solid transparent}.sct.on{border-bottom-color:var(--border-subtle)}
+.dms{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding:13px 14px}.dm{background:var(--surface-recessed);border:1px solid var(--border-subtle);border-radius:7px;padding:10px}
+.fc{border:1px solid var(--border-subtle);border-radius:8px;background:var(--surface-card);margin-bottom:9px;overflow:hidden}.fc.s{border-color:var(--accent-border)}
+.fr{display:flex;align-items:flex-start;gap:10px;padding:11px 14px}.fd{padding:11px 14px 13px 38px;border-top:1px solid var(--border-subtle);background:var(--surface-recessed)}
+.cdp{margin:0;padding:9px 11px;border-radius:6px;background:var(--surface-page);border:1px solid var(--border-subtle);font:11.5px/1.5 var(--fm);overflow-x:auto;color:var(--text-secondary)}
+.kps{display:grid;gap:12px;margin-bottom:14px}.kps.c3{grid-template-columns:repeat(3,minmax(0,1fr))}.kps.c4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.kp{background:var(--surface-card);border:1px solid var(--border-subtle);border-radius:9px;padding:13px 14px;text-align:center}.kpv{font-size:23px;font-weight:650;letter-spacing:-.025em;font-variant-numeric:tabular-nums;margin-top:4px}
+.g2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}
+.tw{overflow-x:auto}table.dt{width:100%;border-collapse:collapse;font-size:12.5px}.dt th{text-align:left;font-size:11px;font-weight:600;color:var(--text-faint);padding:8px 12px;border-bottom:1px solid var(--border-subtle)}.dt td{padding:9px 12px;border-bottom:1px solid var(--border-subtle);color:var(--text-secondary)}.dt tr:last-child td{border:0}.dt .num{text-align:right;font-family:var(--fm);font-variant-numeric:tabular-nums}
+.cal{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:12px 15px;background:var(--surface-recessed);border:1px solid var(--border-subtle);border-radius:8px;margin-top:14px}
+.srw{display:grid;grid-template-columns:minmax(165px,230px) 1fr auto;align-items:start;gap:14px;padding:13px 4px;border-bottom:1px solid var(--border-subtle)}
+.mbd{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid var(--border-subtle);border-radius:9px;background:var(--surface-card);margin-bottom:15px;overflow:hidden}.mcl{padding:11px 14px;border-right:1px solid var(--border-subtle)}.mcl:last-child{border:0}
+.kv{display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border-subtle);font-size:12.5px;gap:8px}.kv:last-child{border:0}
+.ci{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--surface-recessed);margin-bottom:6px}
+.zr{max-width:670px;margin:28px auto;text-align:center;padding:32px 24px;border:1px solid var(--border-subtle);border-radius:12px;background:radial-gradient(480px 160px at 50% 0%,var(--ga),transparent 72%),var(--surface-card)}
+.bk{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-muted);margin-bottom:8px}
+.slst{border-top:1px solid var(--border-subtle)}
+</style>
+</head>
+<body>
+<div class="sh">
+  <aside class="sb" aria-label="Primary navigation">
+    <div class="br"><strong>Morning Star</strong><span class="fn xs">INSPECTOR</span></div>
+    <nav class="nv">
+      <div class="ng"><div class="ngt">Review</div>
+        <a class="ni on" href="#pr-queue">PR Queue <span class="nbd">5</span></a>
+        <a class="ni" href="#insights">Quality Insights</a>
+      </div>
+      <div class="ng"><div class="ngt">Configure</div>
+        <a class="ni" href="#repositories">Repositories <span class="nbd">3</span></a>
+        <a class="ni" href="#bots">Bots</a>
+        <a class="ni" href="#apps">Apps</a>
+        <a class="ni" href="#settings">Settings</a>
+      </div>
+    </nav>
+  </aside>
+  <div class="mc">
+    <header class="tb">
+      <span class="wsb">Atelier Synth <span class="wsp">Pro</span></span>
+    </header>
+    <main class="ct">
+      <div class="wp">
+
+        <section id="pr-queue" aria-label="PR Queue">
+          <div class="ph"><div><h1 class="pt">PR Queue</h1><p class="pds">Grouped by gate status and round.</p></div></div>
+          <div class="bt" style="margin-bottom:14px">
+            <div class="row" style="gap:4px">
+              <button class="fp on">All <span class="mono xs fn">6</span></button>
+              <button class="fp">Active <span class="mono xs fn">5</span></button>
+              <button class="fp">Reviewing <span class="mono xs fn">1</span></button>
+              <button class="fp">Needs attention <span class="mono xs fn">2</span></button>
+              <button class="fp">Ready <span class="mono xs fn">2</span></button>
+              <button class="fp">Closed <span class="mono xs fn">1</span></button>
+            </div>
+          </div>
+          <div style="margin-bottom:16px">
+            <div class="tgh">Needs attention <span class="mono fn">2</span></div>
+            <div class="pn" style="overflow:hidden">
+              <div class="prr">
+                <div style="flex:1 1 auto;min-width:0">
+                  <div class="row" style="gap:6px"><span class="mono sm fn">#419</span><strong>Enforce tenant SSO callback skew window</strong></div>
+                  <div class="row sm fn" style="gap:4px"><span>atelier/synth-web</span><span>·</span><span class="mono">a4c9f12</span><span>·</span><span>@ken</span><span>·</span><span>24m ago</span></div>
+                </div>
+                <div class="row" style="gap:6px">
+                  <span class="bg bad">Blocked</span>
+                  <span class="bg">R3</span>
+                  <span class="sc bad">58</span>
+                </div>
+              </div>
+              <div class="prr">
+                <div style="flex:1 1 auto;min-width:0">
+                  <div class="row" style="gap:6px"><span class="mono sm fn">#415</span><strong>Prorate seat-tier refund deltas</strong></div>
+                  <div class="row sm fn" style="gap:4px"><span>atelier/synth-billing</span><span>·</span><span class="mono">7b2d901</span><span>·</span><span>@dana</span><span>·</span><span>2h ago</span></div>
+                </div>
+                <div class="row" style="gap:6px">
+                  <span class="bg warn">Needs fixes</span>
+                  <span class="bg">R2</span>
+                  <span class="sc ok">81</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="pr-detail" aria-label="PR Detail">
+          <a class="bk" href="#pr-queue">Back to PR Queue</a>
+          <div class="ph">
+            <div><h1 class="pt"><span class="mono fn" style="font-size:14px">#418</span> Checkout idempotency persistence &amp; lock</h1>
+              <p class="pds">atelier/synth-web · a4c9f12 · @dana · claude-sonnet-4-5 · anthropic</p></div>
+            <div class="row"><button class="btn">Re-run review</button><button class="btn bp">Copy fix prompt (2)</button></div>
+          </div>
+          <div class="gt">
+            <div class="bt">
+              <div class="row" style="align-items:baseline;gap:10px">
+                <span class="gsc ok">94</span><span class="mono fn" style="font-size:15px">/ 100</span>
+                <span class="bg ok">Above gate 80</span><span class="bg ok">Ship it</span>
+              </div>
+            </div>
+            <div class="gtw">
+              <span class="gml">Gate 80</span>
+              <div class="gtk"><div class="gfl ok" style="width:94%"></div><span class="gmk"></span></div>
+              <div class="gsl">
+                <span class="gst" style="left:0">0</span><span class="gst" style="left:25%">25</span>
+                <span class="gst" style="left:50%">50</span><span class="gst" style="left:80%">80</span>
+                <span class="gst" style="left:100%">100</span>
+              </div>
+            </div>
+          </div>
+          <div class="pn" style="margin-bottom:14px">
+            <button class="sct on"><span>Scoring V2 4-Dimension Scorecard</span><span class="fn">▾</span></button>
+            <div class="dms">
+              <div class="dm"><div class="bt"><span class="sm">Correctness</span><span class="mono xs fn">45%</span></div><div class="mono" style="font-size:15px;font-weight:650">95</div></div>
+              <div class="dm"><div class="bt"><span class="sm">Security &amp; contracts</span><span class="mono xs fn">25%</span></div><div class="mono" style="font-size:15px;font-weight:650">96</div></div>
+              <div class="dm"><div class="bt"><span class="sm">Spec alignment</span><span class="mono xs fn">15%</span></div><div class="mono" style="font-size:15px;font-weight:650">88</div></div>
+              <div class="dm"><div class="bt"><span class="sm">Verification &amp; hygiene</span><span class="mono xs fn">15%</span></div><div class="mono" style="font-size:15px;font-weight:650">92</div></div>
+            </div>
+          </div>
+          <div class="tbar">
+            <div class="ts"><button class="tbt on">Findings 2</button><button class="tbt">Reviews 2</button><button class="tbt">Failures 0</button></div>
+          </div>
+          <div class="pn" style="margin-bottom:14px">
+            <div class="swr"><div><div class="mono sm">R2 · 2026-12-28</div><div class="xs mu">claude-sonnet-4-5 · anthropic</div></div><div></div><div class="row"><span class="sc ok">94</span></div></div>
+            <div class="swr"><div><div class="mono sm">R1 · 2026-12-27</div><div class="xs mu">claude-sonnet-4-5 · anthropic</div></div><div></div><div class="row"><span class="sc warn">54</span></div></div>
+          </div>
+          <div class="fc s">
+            <div class="fr">
+              <input type="checkbox" checked aria-label="Select finding">
+              <div style="flex:1;min-width:0">
+                <div class="row" style="gap:6px"><span class="bg acc">May fix</span><span class="mono xs">src/checkout/idempotency.ts:169</span></div>
+                <div style="font-weight:550">Emit metric on stale lease recovery</div>
+                <button class="bk xs">Hide details</button>
+                <div class="fd">
+                  <div class="xs mu">WHY</div><p class="sm">Reclaim spikes signal gateway stalls.</p>
+                  <div class="xs mu">FIX</div><p class="sm">Call metrics.inc('checkout.lease_reclaimed').</p>
+                  <pre class="cdp">+ metrics.inc('checkout.lease_reclaimed');</pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="insights" aria-label="Quality Insights">
+          <div class="ph"><div><h1 class="pt">Quality Insights</h1><p class="pds">Throughput, hotspots, and model costs.</p></div></div>
+          <div class="tbar">
+            <div class="ts">
+              <button class="tbt on" data-section="trends">Review trends</button>
+              <button class="tbt" data-section="quality">Quality &amp; hotspots</button>
+              <button class="tbt" data-section="usage">Usage &amp; cost</button>
+            </div>
+          </div>
+          <div class="g2">
+            <div class="pn pad">
+              <div class="bt" style="margin-bottom:7px"><strong>Findings by severity</strong></div>
+              <svg viewBox="0 0 460 184" width="460" height="184" role="img" aria-label="Findings by severity">
+                <rect x="40" y="120" width="18" height="40" fill="var(--chart-4)"></rect>
+                <rect x="80" y="96" width="18" height="64" fill="var(--chart-3)"></rect>
+                <rect x="120" y="72" width="18" height="88" fill="var(--chart-6)"></rect>
+                <rect x="160" y="112" width="18" height="48" fill="var(--chart-5)"></rect>
+              </svg>
+              <div class="lg"><span><span class="lsw" style="background:var(--chart-4)"></span>Must fix</span><span><span class="lsw" style="background:var(--chart-3)"></span>Should fix</span><span><span class="lsw" style="background:var(--chart-6)"></span>May fix</span><span><span class="lsw" style="background:var(--chart-5)"></span>Nit</span></div>
+            </div>
+            <div class="pn pad">
+              <div class="bt" style="margin-bottom:7px"><strong>Reviews by verdict</strong></div>
+              <svg viewBox="0 0 460 184" width="460" height="184" role="img" aria-label="Reviews by verdict">
+                <rect x="40" y="88" width="18" height="72" fill="var(--chart-2)"></rect>
+                <rect x="80" y="120" width="18" height="40" fill="var(--chart-3)"></rect>
+                <rect x="120" y="136" width="18" height="24" fill="var(--chart-4)"></rect>
+              </svg>
+              <div class="lg"><span><span class="lsw" style="background:var(--chart-2)"></span>Ship it</span><span><span class="lsw" style="background:var(--chart-3)"></span>Needs fixes</span><span><span class="lsw" style="background:var(--chart-4)"></span>Blocked</span></div>
+            </div>
+          </div>
+          <div class="kps c3">
+            <div class="kp"><div class="sm mu">Reviews</div><div class="kpv">42</div></div>
+            <div class="kp"><div class="sm mu">Findings</div><div class="kpv">90</div></div>
+            <div class="kp"><div class="sm mu">Must fix</div><div class="kpv ba">18</div></div>
+          </div>
+          <div class="kps c4">
+            <div class="kp"><div class="sm mu">Median fix cycle</div><div class="kpv">1.4h</div></div>
+            <div class="kp"><div class="sm mu">First-pass rate</div><div class="kpv">64%</div></div>
+            <div class="kp"><div class="sm mu">Re-verify closure</div><div class="kpv ok">92%</div></div>
+            <div class="kp"><div class="sm mu">Unverified runs</div><div class="kpv wa">8</div></div>
+          </div>
+          <div class="g2">
+            <div class="pn pad"><h3 class="st">Top categories</h3><div class="kv"><span>Correctness</span><span class="mono">38</span></div><div class="kv"><span>Security</span><span class="mono">24</span></div></div>
+            <div class="pn pad"><h3 class="st">Verification failure reasons</h3><div class="kv"><span>Sandbox unavailable</span><span class="mono">5</span></div></div>
+          </div>
+          <div class="pn tw">
+            <table class="dt"><thead><tr><th>Repo</th><th>Hotspot file</th><th>Findings</th><th class="num">Must fix</th></tr></thead>
+              <tbody><tr><td class="mono">atelier/synth-web</td><td class="mono">src/checkout/idempotency.ts</td><td class="num">12</td><td class="num">4</td></tr></tbody></table>
+          </div>
+          <div class="cal">
+            <div><div class="sm mu">Avg delivery score</div><div class="kpv">86</div></div>
+            <div><div class="sm mu">Calibration</div><div>Beta · 42</div></div>
+            <div><div class="sm mu">Capped reviews</div><div class="mono">3</div></div>
+          </div>
+          <div class="pn tw" style="margin-top:14px">
+            <table class="dt"><thead><tr><th>Provider / model</th><th class="num">Reviews</th><th class="num">Tokens</th><th class="num">Cost (USD)</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">Anthropic / claude-sonnet-4-5</td><td class="num">26</td><td class="num">462,000</td><td class="num">$3.84</td></tr>
+                <tr><td class="mono">OpenAI / gpt-5.1-codex</td><td class="num">11</td><td class="num">198,000</td><td class="num">$1.48</td></tr>
+              </tbody></table>
+          </div>
+        </section>
+
+        <section id="settings" aria-label="Workspace Settings">
+          <div class="ph"><div><h1 class="pt">Workspace Settings</h1><p class="pds">Manage plan, policies, MCP, and members.</p></div></div>
+          <div class="slst">
+            <div class="srw"><div><div style="font-weight:550">Workspace name</div><div class="xs mu">Shown in switcher &amp; comments.</div></div><div class="in">Atelier Synth</div><div class="row"><button class="btn bsm">Save</button></div></div>
+            <div class="srw"><div><span class="ba">Delete workspace</span></div><div></div><div class="row"><button class="btn bdg-btn bsm">Delete workspace</button></div></div>
+          </div>
+          <div class="mbd"><div class="mcl"><div class="xs mu">Multiplier</div><strong class="mono">×1</strong></div><div class="mcl"><div class="xs mu">Used this month</div><strong>1.24 Credits</strong></div><div class="mcl"><div class="xs mu">Mounted on</div><strong class="mono">1</strong></div></div>
+          <div class="ci"><span class="mono xs">primary · claude-sonnet-4-5</span><button class="btn bsm bdg-btn">Remove</button></div>
+        </section>
+
+      </div>
+    </main>
+  </div>
+</div>
+</body>
+</html>

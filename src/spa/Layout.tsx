@@ -11,7 +11,7 @@ import { SupportNotice } from "./components/SupportNotice";
 import { TopUpCreditsModal } from "./components/TopUpCreditsModal";
 import type { FlashKind } from "./flash";
 import { PageNotice } from "./pages/PageNotice";
-import { botNameLabelOf, parsePullRequestList, scopedPullRequestsUrl, targetRepoLabelOf } from "./pages/data";
+import { botNameLabelOf, parsePullRequestList, parseTargets, scopedPullRequestsUrl, targetRepoLabelOf } from "./pages/data";
 import { documentFaceOf, pageDocumentTitle } from "./document-title";
 import { matchSpaRoute, workspaceRefOf } from "./routes";
 import { cachedApiJson } from "./query-cache";
@@ -57,8 +57,6 @@ function LoginChrome({ children }: { children: ReactNode }) {
 function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   const sidebar = buildSidebarModel(boot, pathname);
   const routeMatch = matchSpaRoute(pathname);
-  const page = routeMatch?.page ?? null;
-  const proseFace = boot.needsWorkspace === true || boot.supportOnly === true;
   const memberships = useLiveMemberships(boot);
   const switcher = buildWorkspaceSwitcherModel({ ...boot, memberships }, pathname);
   const navbar = buildNavbarModel(boot);
@@ -68,12 +66,14 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [search, setSearch] = useState(() => (typeof window === "undefined" ? "" : window.location.search));
   const [reviewingCount, setReviewingCount] = useState(0);
+  const [reposCount, setReposCount] = useState(0);
   const openedPathname = useRef(pathname);
   const localeFormRef = useRef<HTMLFormElement>(null);
   const [pushedLabels, setPushedLabels] = useState<{
     repos: Record<string, string>;
     bots: Record<string, string>;
-  }>({ repos: {}, bots: {} });
+    apps: Record<string, string>;
+  }>({ repos: {}, bots: {}, apps: {} });
 
   const workspaceRef = workspaceRefOf(pathname);
   const membership = workspaceMembershipForRef(
@@ -83,7 +83,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   const canManage = membership?.role === "owner" || membership?.role === "admin";
   const base = apiBase(pathname);
   const listUrl = scopedPullRequestsUrl(base, { kind: "workspace" });
-  let entityLabels: { repoLabel?: string | null; botLabel?: string | null } = {};
+  let entityLabels: { repoLabel?: string | null; botLabel?: string | null; appLabel?: string | null } = {};
   if (routeMatch?.page === "repos" && routeMatch.targetId !== undefined) {
     const targetId = routeMatch.targetId;
     entityLabels = {
@@ -99,6 +99,8 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
         pushedLabels.bots[botId] ??
         botNameLabelOf(cachedApiJson<unknown>(`${base}/api/review-bots`).snapshot, botId),
     };
+  } else if (routeMatch?.page === "app-detail") {
+    entityLabels = { appLabel: pushedLabels.apps[routeMatch.appId] ?? null };
   }
   const breadcrumb = buildBreadcrumbModel(boot.locale, pathname, search, entityLabels);
   const collapseLabel = t(
@@ -130,6 +132,10 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
           detail.botId !== undefined && detail.botLabel
             ? { ...prev.bots, [detail.botId]: detail.botLabel }
             : prev.bots,
+        apps:
+          detail.appId !== undefined && detail.appLabel
+            ? { ...prev.apps, [detail.appId]: detail.appLabel }
+            : prev.apps,
       }));
     };
     window.addEventListener(BREADCRUMB_LABELS_EVENT, onLabels);
@@ -156,6 +162,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
 
   useEffect(() => {
     setReviewingCount(0);
+    setReposCount(0);
     if (!canManage) return;
     let active = true;
     let stamp = 0;
@@ -185,6 +192,23 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
       window.removeEventListener("popstate", onRefresh);
     };
   }, [canManage, listUrl]);
+
+  useEffect(() => {
+    setReposCount(0);
+    if (boot.needsWorkspace === true || boot.supportOnly === true) return;
+    let active = true;
+    void fetch(`${apiBase()}/api/targets`, { credentials: "same-origin" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (!active) return;
+        const rows = parseTargets(data);
+        if (rows !== null) setReposCount(rows.length);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [boot.needsWorkspace, boot.supportOnly, workspaceRef]);
 
   function onNavOpenChange(open: boolean): void {
     if (open) openedPathname.current = window.location.pathname;
@@ -227,7 +251,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
       <Sheet open={navOpen} onOpenChange={onNavOpenChange}>
         <SidebarProvider
           defaultOpen
-          style={{ "--sidebar-width": "220px" } as CSSProperties}
+          style={{ "--sidebar-width": "214px" } as CSSProperties}
           className="h-svh overflow-hidden print:h-auto print:overflow-visible"
         >
           <a
@@ -236,9 +260,9 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
           >
             {t(boot.locale, "nav.skipToContent")}
           </a>
-          <AppSidebar model={{ ...sidebar, reviewingCount }} collapsed={sidebarCollapsed} />
+          <AppSidebar model={{ ...sidebar, reviewingCount, reposCount }} collapsed={sidebarCollapsed} />
           <AppSidebarSheet
-            model={{ ...sidebar, reviewingCount }}
+            model={{ ...sidebar, reviewingCount, reposCount }}
             onNavigate={() => setNavOpen(false)}
             onCloseAutoFocus={(event) => {
               if (openedPathname.current === window.location.pathname) return;
@@ -253,7 +277,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
             tabIndex={-1}
             className="h-svh overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset print:h-auto print:overflow-visible"
           >
-            <header className="flex h-11 shrink-0 items-center justify-between gap-1 border-b border-(--border-subtle) bg-(--surface-shell) px-2 sm:gap-2 sm:px-4">
+            <header className="flex h-12 shrink-0 items-center justify-between gap-1 border-b border-(--border-subtle) bg-(--surface-shell) px-2 sm:gap-2 sm:px-4">
               <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
                 <SheetTrigger asChild>
                   <Button
@@ -324,11 +348,11 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                   <span
                     data-slot="reviewing-pulse"
                     title={t(boot.locale, "nav.reviewingCount", { count: reviewingCount })}
-                    className="inline-flex max-w-24 shrink-0 items-center gap-1 text-xs text-(--tone-accent-fg) sm:max-w-none sm:gap-1.5"
+                    className="inline-flex h-7 max-w-24 shrink-0 items-center gap-1.5 rounded-(--radius-pill) border border-(--tone-warn-border) bg-(--tone-warn-bg) px-2 text-(length:--typo-label-12-size) font-medium text-(--tone-warn-fg) sm:max-w-none"
                   >
                     <span
                       aria-hidden="true"
-                      className="size-1.5 shrink-0 animate-pulse rounded-full bg-(--tone-accent-solid) motion-reduce:animate-none"
+                      className="size-1.5 shrink-0 animate-pulse rounded-full bg-(--tone-warn-fg) motion-reduce:animate-none"
                     />
                     <span className="hidden truncate tabular-nums sm:inline">
                       {t(boot.locale, "nav.reviewingCount", { count: reviewingCount })}
@@ -342,24 +366,43 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                   onThemeChange={applyTheme}
                   onSwitchLocale={switchLocale}
                 />
-                <Button type="button" variant="ghost" size="sm" className="px-1.5 has-[>svg]:px-1.5 sm:px-3 sm:has-[>svg]:px-2.5" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
+                <Button type="button" variant="ghost" size="icon-sm" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
                   {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
                 </Button>
-                <form
-                  ref={localeFormRef}
-                  className="m-0"
-                  method="post"
-                  action="/dashboard/locale"
-                  onSubmit={() => rememberLocaleChoice(navbar.languageTarget)}
-                >
-                  <input type="hidden" name="locale" value={navbar.languageTarget} />
-                  <Button type="submit" variant="ghost" size="sm" className="px-1.5 text-xs sm:px-3 sm:text-sm">
-                    {navbar.languageLabel}
-                  </Button>
-                </form>
                 {boot.login ? (
-                  <AccountMenu locale={boot.locale} login={boot.login} name={boot.name} />
-                ) : null}
+                  <>
+                    <AccountMenu
+                      locale={boot.locale}
+                      login={boot.login}
+                      name={boot.name}
+                      languageLabel={navbar.languageLabel}
+                      languageTarget={navbar.languageTarget}
+                    />
+                    {/* Always-mounted so the command palette can submit a locale switch while the menu is closed. */}
+                    <form
+                      ref={localeFormRef}
+                      className="hidden"
+                      method="post"
+                      action="/dashboard/locale"
+                      onSubmit={() => rememberLocaleChoice(navbar.languageTarget)}
+                      aria-hidden="true"
+                    >
+                      <input type="hidden" name="locale" value={navbar.languageTarget} />
+                    </form>
+                  </>
+                ) : (
+                  <form
+                    className="m-0"
+                    method="post"
+                    action="/dashboard/locale"
+                    onSubmit={() => rememberLocaleChoice(navbar.languageTarget)}
+                  >
+                    <input type="hidden" name="locale" value={navbar.languageTarget} />
+                    <Button type="submit" variant="ghost" size="sm" className="px-1.5 text-xs sm:px-3 sm:text-sm">
+                      {navbar.languageLabel}
+                    </Button>
+                  </form>
+                )}
               </div>
             </header>
             <MobileTopUpStrip />
@@ -367,7 +410,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
               <div
                 id="content"
                 tabIndex={-1}
-                className={`mx-auto w-full outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset ${!proseFace && (page === "repos" || page === "apps" || page === "members" || page === "bots" || page === "prs" || page === "insights") ? "max-w-[1200px]" : "max-w-[960px]"}`}
+                className="mx-auto w-full max-w-[1080px] outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset"
               >
                 <SupportNotice boot={boot} pathname={pathname} />
                 {flashNotice ? (

@@ -1,11 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Copy } from "lucide-react";
 import {
   Button,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
   Sheet,
   SheetContent,
   SheetDescription,
@@ -26,6 +22,7 @@ import {
 } from "../pages/data";
 import {
   buildPrFixPrompt,
+  countPrFixPromptFindings,
   findingSelectKey,
   type PrFixPromptFormat,
   type PrFixPromptScope,
@@ -49,6 +46,50 @@ export type FixPromptDrawerProps = {
 };
 
 type CopyOutcome = "copied" | "failed" | "selected";
+
+function SegControl<T extends string>({
+  label,
+  slot,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  slot: string;
+  value: T;
+  options: readonly { value: T; label: string }[];
+  onChange: (value: T) => void;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label={label}
+      data-slot={slot}
+      className="inline-flex max-w-full flex-wrap overflow-hidden rounded-(--radius-control) border border-(--border-default) bg-(--surface-recessed)"
+    >
+      {options.map((option) => {
+        const active = option.value === value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            data-value={option.value}
+            aria-pressed={active}
+            onClick={() => onChange(option.value)}
+            className={cn(
+              "border-r border-(--border-subtle) px-2.5 py-1.5 text-xs whitespace-nowrap transition-colors last:border-r-0",
+              active
+                ? "bg-(--surface-raised) font-medium text-(--text-primary)"
+                : "text-(--text-muted) hover:text-(--text-primary)",
+            )}
+          >
+            {option.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 export function FixPromptDrawer({
   open,
@@ -134,6 +175,8 @@ export function FixPromptDrawer({
     };
   }, [open, retryNonce, pr.owner, pr.repo, pr.number, scopeKey, selectedFindings, selectionOverrides]);
 
+  const includeNit =
+    (selectedFindings !== undefined || selectionOverrides !== undefined) && fixScope === "all";
   const prompt = useMemo(
     () =>
       status === "ready"
@@ -141,11 +184,18 @@ export function FixPromptDrawer({
             pr: { owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.headSha ?? undefined },
             findings,
             scope: fixScope,
-            includeNit: (selectedFindings !== undefined || selectionOverrides !== undefined) && fixScope === "all",
+            includeNit,
             format: fixFormat,
           })
         : null,
-    [status, findings, fixScope, fixFormat, selectedFindings, selectionOverrides, pr.owner, pr.repo, pr.number, pr.headSha],
+    [status, findings, fixScope, includeNit, fixFormat, pr.owner, pr.repo, pr.number, pr.headSha],
+  );
+  const promptCount = useMemo(
+    () =>
+      status === "ready"
+        ? countPrFixPromptFindings(findings, fixScope, includeNit)
+        : findings.length,
+    [status, findings, fixScope, includeNit],
   );
 
   const announceOutcome = (outcome: CopyOutcome): void => {
@@ -191,55 +241,64 @@ export function FixPromptDrawer({
     }
   };
 
+  const formatOptions: ReadonlyArray<{ value: PrFixPromptFormat; label: string }> = [
+    { value: "markdown", label: t(locale, "pullRequests.fixPrompt.formatMarkdown") },
+    { value: "cursor", label: t(locale, "pullRequests.fixPrompt.formatCursor") },
+    { value: "codex", label: t(locale, "pullRequests.fixPrompt.formatCodex") },
+    { value: "json", label: t(locale, "pullRequests.fixPrompt.formatJson") },
+    { value: "checklist", label: t(locale, "pullRequests.fixPrompt.formatChecklist") },
+  ];
+  const scopeOptions: ReadonlyArray<{ value: PrFixPromptScope; label: string }> = [
+    { value: "all", label: t(locale, "pullRequests.fixPrompt.scopeAll") },
+    { value: "must-fix", label: t(locale, "pullRequests.fixPrompt.scopeMustFix") },
+    { value: "should-fix", label: t(locale, "pullRequests.fixPrompt.scopeShouldFix") },
+  ];
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" data-slot="fix-prompt-drawer" className="w-full gap-0 sm:max-w-xl">
+      <SheetContent
+        side="right"
+        data-slot="fix-prompt-drawer"
+        className="w-full gap-0 bg-(--surface-shell) sm:max-w-md"
+      >
         <SheetHeader className="border-b border-(--border-subtle) pr-10">
-          <SheetTitle>{t(locale, "pullRequests.fixPrompt.drawerTitle", { number: pr.number })}</SheetTitle>
-          <SheetDescription>{t(locale, "pullRequests.fixPrompt.drawerDescription")}</SheetDescription>
+          <SheetTitle className="text-sm font-semibold text-(--text-primary)">
+            {t(locale, "pullRequests.fixPrompt.drawerTitleCount", { count: promptCount })}
+          </SheetTitle>
+          <SheetDescription className="text-xs text-(--text-muted)">
+            {t(locale, "pullRequests.fixPrompt.drawerDescription")}
+          </SheetDescription>
         </SheetHeader>
-        <div className="flex min-h-0 flex-1 flex-col gap-(--spacing-4) overflow-y-auto p-4">
-          <div className="flex flex-wrap items-center gap-(--spacing-3)">
-            <Select
-              value={fixScope}
-              onValueChange={(next) => {
-                setFixScope(next === "must-fix" || next === "should-fix" ? next : "all");
-                resetFeedback();
-              }}
-            >
-              <SelectTrigger
-                size="sm"
-                className="min-w-40"
-                aria-label={t(locale, "pullRequests.fixPrompt.scopeLabel")}
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">{t(locale, "pullRequests.fixPrompt.scopeAll")}</SelectItem>
-                <SelectItem value="must-fix">{t(locale, "pullRequests.fixPrompt.scopeMustFix")}</SelectItem>
-                <SelectItem value="should-fix">{t(locale, "pullRequests.fixPrompt.scopeShouldFix")}</SelectItem>
-              </SelectContent>
-            </Select>
-            <Select
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs text-(--text-muted)">
+              {t(locale, "pullRequests.fixPrompt.formatLabel")}
+            </span>
+            <SegControl
+              label={t(locale, "pullRequests.fixPrompt.formatLabel")}
+              slot="fix-prompt-format-seg"
               value={fixFormat}
-              onValueChange={(next) => {
-                setFixFormat(next === "checklist" || next === "json" ? next : "markdown");
+              options={formatOptions}
+              onChange={(next) => {
+                setFixFormat(next);
                 resetFeedback();
               }}
-            >
-              <SelectTrigger
-                size="sm"
-                className="min-w-40"
-                aria-label={t(locale, "pullRequests.fixPrompt.formatLabel")}
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="markdown">{t(locale, "pullRequests.fixPrompt.formatMarkdown")}</SelectItem>
-                <SelectItem value="checklist">{t(locale, "pullRequests.fixPrompt.formatChecklist")}</SelectItem>
-                <SelectItem value="json">{t(locale, "pullRequests.fixPrompt.formatJson")}</SelectItem>
-              </SelectContent>
-            </Select>
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs text-(--text-muted)">
+              {t(locale, "pullRequests.fixPrompt.scopeLabel")}
+            </span>
+            <SegControl
+              label={t(locale, "pullRequests.fixPrompt.scopeLabel")}
+              slot="fix-prompt-scope-seg"
+              value={fixScope}
+              options={scopeOptions}
+              onChange={(next) => {
+                setFixScope(next);
+                resetFeedback();
+              }}
+            />
           </div>
           {status === "loading" ? (
             <p role="status" className="text-sm text-(--text-muted)">
@@ -250,7 +309,7 @@ export function FixPromptDrawer({
             <div
               data-slot="fix-prompt-error"
               role="alert"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-(--border-subtle) bg-(--surface-inset) p-3 text-sm text-(--text-primary)"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-3 text-sm text-(--text-primary)"
             >
               <span>{t(locale, "pullRequests.fixPrompt.loadFailed")}</span>
               <Button
@@ -267,7 +326,7 @@ export function FixPromptDrawer({
             <div
               data-slot="fix-prompt-empty"
               role="status"
-              className="rounded-md border border-(--border-subtle) bg-(--surface-inset) p-3 text-sm text-(--text-muted)"
+              className="rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-3 text-sm text-(--text-muted)"
             >
               {t(locale, "pullRequests.fixPrompt.emptyScope")}
             </div>
@@ -278,10 +337,10 @@ export function FixPromptDrawer({
             value={prompt ?? ""}
             data-slot="fix-prompt-textarea"
             aria-label={t(locale, "pullRequests.fixPrompt.previewLabel")}
-            className="min-h-72 w-full flex-1 resize-none rounded-md border border-(--border-subtle) bg-(--surface-inset) p-3 font-mono text-xs leading-relaxed text-(--text-primary)"
+            className="min-h-64 w-full flex-1 resize-none rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-3 font-mono text-xs leading-relaxed text-(--text-secondary)"
           />
         </div>
-        <SheetFooter className="border-t border-(--border-subtle)">
+        <SheetFooter className="border-t border-(--border-subtle) bg-(--surface-shell)">
           {copyOutcome === null ? null : (
             <span
               data-slot="fix-prompt-feedback"
@@ -304,16 +363,26 @@ export function FixPromptDrawer({
                   : t(locale, "pullRequests.fixPrompt.selectAllHint")}
             </span>
           )}
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={status !== "ready" || prompt === null}
-              onClick={selectAll}
-            >
-              {t(locale, "pullRequests.fixPrompt.selectAllAction")}
-            </Button>
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => onOpenChange(false)}
+              >
+                {t(locale, "pullRequests.fixPrompt.closeAction")}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={status !== "ready" || prompt === null}
+                onClick={selectAll}
+              >
+                {t(locale, "pullRequests.fixPrompt.selectAllAction")}
+              </Button>
+            </div>
             <Button
               type="button"
               variant="default"
@@ -321,6 +390,7 @@ export function FixPromptDrawer({
               disabled={status !== "ready" || prompt === null}
               onClick={() => void copyPrompt()}
             >
+              <Copy aria-hidden="true" />
               {t(locale, "pullRequests.fixPrompt.copyAction")}
             </Button>
           </div>

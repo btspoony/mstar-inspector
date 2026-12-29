@@ -38,7 +38,7 @@ const renderBar = (review: PullRequestLatestReview | null, locale: "en" | "zh_CN
   renderToStaticMarkup(createElement(ScoreGateBar, { locale, review }));
 
 describe("ScoreGateBar (AC-5)", () => {
-  test("renders score, surface-recessed track, 80 gate marker and optional confidence/dimension scorecard", async () => {
+  test("renders single-score gate bar, exact absolute ticks, dual sheen and standalone 4D scorecard", async () => {
     const markup = renderBar({
       ...BASE_REVIEW,
       score: 54,
@@ -48,22 +48,109 @@ describe("ScoreGateBar (AC-5)", () => {
       dimensions: DIMENSIONS_OBJECT,
     });
     await withMarkup(markup, (container) => {
-      expect(container.querySelector('[data-slot="score-gate-value"]')?.textContent).toBe("54");
+      const bar = container.querySelector<HTMLElement>('[data-slot="score-gate-bar"]')!;
+      expect(bar.querySelector('[data-slot="score-gate-value"]')?.textContent).toBe("54");
       expect(container.querySelector('[data-slot="verdict-summary"]')).toBeNull();
       const track = container.querySelector('[data-slot="score-gate-track"]')!;
       expect(track.className).toContain("bg-(--surface-recessed)");
       expect(track.getAttribute("aria-valuenow")).toBe("54");
-      const fill = container.querySelector<HTMLElement>('[data-slot="score-gate-fill"]')!;
+      const fill = bar.querySelector<HTMLElement>('[data-slot="score-gate-fill"]')!;
       expect(fill.getAttribute("style")).toMatch(/width:\s*54%/);
-      const floor = container.querySelector<HTMLElement>('[data-slot="score-gate-floor"]')!;
+      const floor = bar.querySelector<HTMLElement>('[data-slot="score-gate-floor"]')!;
       expect(floor.getAttribute("style")).toMatch(/left:\s*80%/);
-      expect(container.querySelector('[data-slot="score-confidence"]')?.textContent).toContain("78%");
-      expect(container.querySelector('[data-slot="score-calibration"]')?.textContent).toBe("Beta");
-      expect(container.querySelectorAll('[data-slot="score-dimension"]')).toHaveLength(4);
-      const naCard = container.querySelector('[data-dimension="spec_alignment"]')!;
+
+      // Top bar is single-score only: no parallel confidence/calibration pills.
+      expect(container.querySelector('[data-slot="score-confidence"]')).toBeNull();
+      expect(container.querySelector('[data-slot="score-calibration"]')).toBeNull();
+
+      // Ticks are absolutely positioned at their true percentages; 80 matches the 80 line.
+      const ticks = [...bar.querySelectorAll<HTMLElement>('[data-slot="score-gate-tick"]')];
+      expect(ticks.map((tick) => tick.textContent)).toEqual(["0", "25", "50", "80", "100"]);
+      for (const tick of ticks) {
+        expect(tick.className).toContain("absolute");
+        expect(tick.style.left).toBe(`${tick.textContent}%`);
+      }
+      const tick80 = ticks.find((tick) => tick.textContent === "80")!;
+      expect(tick80.style.left).toBe(floor.style.left);
+      expect(tick80.className).toContain("-translate-x-1/2");
+
+      // Dawn Brass dual radial sheen is token-based only.
+      const bgImage = bar.getAttribute("style") ?? "";
+      expect(bgImage.split("radial-gradient").length - 1).toBe(2);
+      expect(bgImage).toContain("var(--");
+      expect(bgImage).not.toContain("#");
+
+      // Scorecard is its own .pn panel directly below .gt, with meta at the bottom.
+      const scorecard = bar.nextElementSibling as HTMLElement;
+      expect(scorecard?.getAttribute("data-slot")).toBe("score-dimensions");
+      expect(scorecard.querySelectorAll('[data-slot="score-dimension"]')).toHaveLength(4);
+      const naCard = scorecard.querySelector('[data-dimension="spec_alignment"]')!;
       expect(naCard.textContent).toContain("Not applicable (N/A)");
+      expect(scorecard.querySelector('[data-slot="score-dimensions-meta"]')?.textContent).toContain("78%");
+      expect(scorecard.querySelector('[data-slot="score-dimensions-meta"]')?.textContent).toContain("Beta");
       expect(container.textContent).not.toContain("R1 ↔ R2");
     });
+  });
+
+  test("supports dynamic gate threshold, localizes factors and parses string/JSON caps into bottom meta", async () => {
+    const review: PullRequestLatestReview = {
+      ...BASE_REVIEW,
+      score: 75,
+      confidence_pct: 88,
+      confidence_tier: "high",
+      calibration_status: "calibrated",
+      caps: '["quick-depth","high-risk-unverified"]',
+      dimensions: {
+        correctness: {
+          score: 82,
+          weight: 45,
+          factors: ["must-fix-finding", { code: "ci-failing" }, { label: "Custom factor note" }],
+        },
+      },
+    };
+    const markup = renderToStaticMarkup(
+      createElement(ScoreGateBar, { locale: "en", review, gateMinScore: 70 }),
+    );
+    await withMarkup(markup, (container) => {
+      const bar = container.querySelector<HTMLElement>('[data-slot="score-gate-bar"]')!;
+      expect(bar.textContent).toContain("Above gate 70");
+      expect(bar.querySelector<HTMLElement>('[data-slot="score-gate-floor"]')?.style.left).toBe("70%");
+      expect(bar.querySelector('[data-slot="score-gate-floor-label"]')?.textContent).toBe("Gate 70");
+      expect(container.querySelector('[data-slot="score-dimension"]')?.textContent).toContain("Must-fix findings");
+      expect(container.querySelector('[data-slot="score-dimension"]')?.textContent).toContain("CI failing");
+      expect(container.querySelector('[data-slot="score-dimension"]')?.textContent).toContain("Custom factor note");
+      const caps = container.querySelector('[data-slot="score-meta-caps"]')?.textContent ?? "";
+      expect(caps).toContain(t("en", "pullRequests.capLabels.quickDepth"));
+      expect(caps).toContain(t("en", "pullRequests.capLabels.highRiskUnverified"));
+      expect(caps).not.toContain("quick-depth");
+      expect(container.querySelector('[data-slot="score-dimension-fill"]')?.className).toContain("bg-(--chart-2)");
+    });
+    const below = renderToStaticMarkup(
+      createElement(ScoreGateBar, { locale: "zh_CN", review: { ...review, score: 60 }, gateMinScore: 70 }),
+    );
+    await withMarkup(below, (container) => {
+      expect(container.querySelector('[data-slot="score-gate-bar"]')?.textContent).toContain("低于门禁 70");
+    });
+  });
+
+  test("reads check_min_score and wire caps from detail in the mounted detail view", async () => {
+    const review = {
+      ...DETAIL.latest_review!,
+      score: 78,
+      caps: '["truncated-scopes"]',
+      dimensions: DIMENSIONS_OBJECT,
+    } as NonNullable<typeof DETAIL.latest_review>;
+    const s = scene({}, { check_min_score: 70 }, review);
+    const { container, unmount } = await mountDetailView(s);
+    try {
+      expect(container.querySelector<HTMLElement>('[data-slot="score-gate-floor"]')?.style.left).toBe("70%");
+      expect(container.querySelector('[data-slot="score-gate-bar"]')?.textContent).toContain("Above gate 70");
+      expect(container.querySelector('[data-slot="score-meta-caps"]')?.textContent).toContain(
+        t("en", "pullRequests.capLabels.truncatedScopes"),
+      );
+    } finally {
+      await unmount();
+    }
   });
 
   test("preserves score 0 as non-null and localizes Chinese labels without raw verdicts", async () => {
@@ -158,7 +245,7 @@ describe("PR detail optional Scoring V2 field parsing (AC-5)", () => {
     expect(review.confidence_pct).toBe(0);
     expect(review.confidence_tier).toBe("low");
     expect(review.calibration_status).toBe("calibrated");
-    expect(review.dimensions?.correctness).toEqual({ score: 42, weight: 45, applicable: true });
+    expect(review.dimensions?.correctness).toEqual({ score: 42, weight: 45, applicable: true, factors: ["atomicity"] });
     expect(review.dimensions?.spec_alignment).toEqual({ score: null, weight: 15, applicable: false });
   });
 
@@ -206,12 +293,13 @@ describe("PR detail optional Scoring V2 field parsing (AC-5)", () => {
 });
 
 describe("PR detail hero polish — R-FUNC parity (AC-5)", () => {
-  test("normal mode compacts rerun into the top action bar next to Copy Fix Prompt without the giant box", async () => {
-    const { container, unmount } = await mountDetailView(
+  test("normal mode compacts rerun and copy side by side in the .ph header without billing text or aside/metric band", async () => {
+    const { container, win, unmount } = await mountDetailView(
       scene({}, {}, { ...DETAIL.latest_review, score: 54, confidence_pct: 78, confidence_tier: "high" }),
     );
     try {
-      const bar = container.querySelector('[data-slot="pr-detail-actionbar"]')!;
+      const header = container.querySelector("header")!;
+      const bar = header.querySelector('[data-slot="pr-detail-actionbar"]')!;
       const rerun = bar.querySelector('[data-slot="pr-rerun-action"]')!;
       const copy = bar.querySelector('[data-slot="copy-fix-prompt"]')!;
       expect(rerun).not.toBeNull();
@@ -220,15 +308,20 @@ describe("PR detail hero polish — R-FUNC parity (AC-5)", () => {
       expect(panel).not.toBeNull();
       expect(panel.className).not.toContain("bg-(--surface-card)");
       expect(panel.className).not.toContain("p-4");
-      expect(panel.textContent).toContain(t("en", "pullRequests.rerunBillingDisclosure"));
+      expect(container.textContent).not.toContain(t("en", "pullRequests.rerunBillingDisclosure"));
       expect(container.querySelector('[data-slot="rerun-confirmation-banner"]')).toBeNull();
       expect(container.querySelector('[data-slot="score-gate-bar"]')).not.toBeNull();
-      // Existing tabs and right-hand meta/activity rail intact.
-      expect([...container.querySelectorAll('[role="tab"]')].map((el) => el.textContent?.replace(/\s+/g, " ").trim())).toHaveLength(3);
-      const aside = container.querySelector("aside")!;
-      expect(aside.textContent).toContain(t("en", "pullRequests.asideFacts"));
-      expect(aside.textContent).toContain(t("en", "pullRequests.asideActivity"));
+      expect(container.querySelectorAll('[data-slot="score-confidence"]')).toHaveLength(0);
+      expect(container.querySelectorAll('[data-slot="score-calibration"]')).toHaveLength(0);
+      expect([...container.querySelectorAll('[role="tab"]')]).toHaveLength(3);
+      expect(container.querySelector("aside")).toBeNull();
+      expect(container.querySelector('[data-slot="metric-band"]')).toBeNull();
       expect(container.textContent).not.toContain("R1 ↔ R2");
+
+      await press(win, rerun.querySelector("button"));
+      expect(container.querySelector('[data-slot="rerun-confirm-inline"]')?.textContent).toContain(
+        t("en", "pullRequests.rerunBillingDisclosure"),
+      );
     } finally {
       await unmount();
     }
@@ -258,18 +351,26 @@ describe("PR detail hero polish — R-FUNC parity (AC-5)", () => {
       expect(location.textContent).toBe("src/db.ts:42");
       expect(location.className).toContain("font-mono");
       expect(firstCard.querySelector<HTMLInputElement>('[data-slot="finding-select"]')?.checked).toBe(true);
+      expect(firstCard.querySelector<HTMLInputElement>('[data-slot="finding-select"]')?.className).toContain(
+        "accent-(--tone-accent-fg)",
+      );
+      expect(firstCard.querySelector<HTMLElement>('[data-slot="finding"]') ?? firstCard).not.toBeNull();
+      expect(firstCard.className).not.toContain("border-l-2");
       const fold = firstCard.querySelector<HTMLElement>('[data-slot="finding-actions"] button[aria-controls]')!;
+      expect(fold.textContent).toBe(t("en", "pullRequests.hideDetails"));
       const detailId = fold.getAttribute("aria-controls")!;
       const detailWell = win.document.getElementById(detailId) as HTMLElement | null;
       expect(detailWell?.hidden).toBe(false);
+      expect(detailWell?.className).toContain("bg-(--surface-recessed)");
+      expect(detailWell?.textContent).toContain(t("en", "pullRequests.whyLabel"));
       const fixWell = firstCard.querySelector<HTMLElement>('[data-slot="finding-fix"]')!;
       expect(fixWell).not.toBeNull();
-      expect(fixWell.tagName.toLowerCase()).toBe("details");
-      expect(fixWell.className).toContain("bg-(--surface-recessed)");
+      expect(fixWell.tagName.toLowerCase()).toBe("div");
       expect(fixWell.textContent).toContain("ON CONFLICT DO NOTHING");
+      expect(fixWell.querySelectorAll("details")).toHaveLength(0);
       await press(win, fold);
       expect(detailWell?.hidden).toBe(true);
-      expect(fixWell.hidden).toBe(true);
+      expect(fold.textContent).toBe(t("en", "pullRequests.showWhyFix"));
 
       // Real FixPromptDrawer opens from the action bar.
       const copyBtn = container.querySelector<HTMLButtonElement>('[data-slot="copy-fix-prompt"]')!;

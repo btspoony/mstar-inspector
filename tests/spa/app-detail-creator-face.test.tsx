@@ -329,12 +329,11 @@ describe("creator face — the share block is one framed section", () => {
           return {
             name: control?.textContent ?? null,
             checked: control?.getAttribute("aria-checked") ?? null,
-            // Filled destructive stays reserved for the confirmation dialog;
-            // when shared, the toggle itself uses destructive-outline.
+            // When shared, the toggle itself uses the single destructive variant.
             destructiveFilled: all.filter(
               (node) => node.getAttribute("data-variant") === "destructive",
             ).length,
-            destructiveOutline: control?.getAttribute("data-variant") === "destructive-outline",
+            destructiveSwitch: control?.getAttribute("data-variant") === "destructive",
             secondary: control?.getAttribute("data-variant") === "secondary",
           };
         },
@@ -343,20 +342,20 @@ describe("creator face — the share block is one framed section", () => {
       name: t("en", "apps.shareAppSwitch"),
       checked: "false",
       destructiveFilled: 0,
-      destructiveOutline: false,
+      destructiveSwitch: false,
       secondary: true,
     });
     expect(await read("shared")).toEqual({
       name: t("en", "apps.shareAppStop"),
       checked: "true",
-      destructiveFilled: 0,
-      destructiveOutline: true,
+      destructiveFilled: 1,
+      destructiveSwitch: true,
       secondary: false,
     });
     expect(await read("shared", "zh_CN")).toMatchObject({
       name: t("zh_CN", "apps.shareAppStop"),
       checked: "true",
-      destructiveOutline: true,
+      destructiveSwitch: true,
     });
   });
 

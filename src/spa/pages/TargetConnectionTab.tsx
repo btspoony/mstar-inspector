@@ -65,8 +65,11 @@ export function TargetConnectionTab({
     }
   }
   return (
-    <div className="flex flex-col">
-      <FlowSection title={t(locale, "targets.connection.boundApp")}>
+    <div className="flex flex-col gap-4">
+      <FlowSection
+        title={t(locale, "targets.connection.boundApp")}
+        className="rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4 first:pt-4 last:pb-4"
+      >
         <AppInstallIdentity
           locale={locale}
           name={target.app_name ?? "—"}
@@ -79,15 +82,21 @@ export function TargetConnectionTab({
           )}
         </AppInstallIdentity>
       </FlowSection>
-      <FlowSection title={t(locale, "targets.connection.dangerTitle")}>
-        <p className="text-sm text-(--text-muted)">{t(locale, "targets.connection.dangerBody")}</p>
+      <section
+        data-slot="target-danger-zone"
+        className="flex flex-wrap items-center justify-between gap-4 rounded-(--radius-container) border border-(--tone-danger-border) bg-(--surface-card) p-4"
+      >
+        <div className="flex min-w-0 flex-col gap-1">
+          <h2 className="text-sm font-semibold text-(--tone-danger-fg)">
+            {t(locale, "targets.connection.dangerTitle")}
+          </h2>
+          <p className="text-xs text-(--text-muted)">{t(locale, "targets.connection.dangerBody")}</p>
+        </div>
         {canManage ? (
           <>
-            <div>
-              <Button variant="destructive" disabled={busy} onClick={() => setConfirming(true)}>
-                {t(locale, "targets.connection.removeAction")}
-              </Button>
-            </div>
+            <Button variant="destructive" disabled={busy} onClick={() => setConfirming(true)}>
+              {t(locale, "targets.connection.removeAction")}
+            </Button>
             <Dialog
               open={confirming}
               onOpenChange={(open) => {
@@ -117,7 +126,7 @@ export function TargetConnectionTab({
             {t(locale, "targets.connection.memberReadOnly")}
           </p>
         )}
-      </FlowSection>
+      </section>
     </div>
   );
 }

@@ -574,7 +574,7 @@ const SURFACES: readonly Surface[] = [
   },
   {
     name: "App detail — insights",
-    marker: t("en", "insights.heading"),
+    marker: t("en", "insights.findingsBySeverity"),
     render: () => renderLight(createElement(InsightsRecordsView, { locale: "en", data: INSIGHTS })),
   },
   {

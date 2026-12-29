@@ -29,12 +29,12 @@ const feedbackNode = (doc: Document) =>
   doc.querySelector<HTMLElement>('[data-slot="fix-prompt-feedback"]');
 
 const scopeSelector = (doc: Document) =>
-  doc.querySelector<HTMLButtonElement>(
-    `[role="combobox"][aria-label="${t("en", "pullRequests.fixPrompt.scopeLabel")}"]`,
+  doc.querySelector<HTMLElement>(
+    `[role="group"][aria-label="${t("en", "pullRequests.fixPrompt.scopeLabel")}"]`,
   );
 const formatSelector = (doc: Document) =>
-  doc.querySelector<HTMLButtonElement>(
-    `[role="combobox"][aria-label="${t("en", "pullRequests.fixPrompt.formatLabel")}"]`,
+  doc.querySelector<HTMLElement>(
+    `[role="group"][aria-label="${t("en", "pullRequests.fixPrompt.formatLabel")}"]`,
   );
 
 function drawerCopyButton(doc: Document): HTMLButtonElement | undefined {
@@ -71,9 +71,9 @@ async function chooseOption(
   label: string,
   optionText: string,
 ): Promise<void> {
-  await press(win, docOf(win).querySelector(`[role="combobox"][aria-label="${label}"]`));
-  const option = [...docOf(win).querySelectorAll('[role="option"]')].find(
-    (row) => row.textContent === optionText,
+  const group = docOf(win).querySelector(`[role="group"][aria-label="${label}"]`);
+  const option = [...(group?.querySelectorAll("button") ?? [])].find(
+    (row) => row.textContent?.trim() === optionText,
   );
   expect(option).toBeDefined();
   await press(win, option as unknown as Element);
@@ -460,12 +460,12 @@ describe("PR detail Copy Fix Prompt action", () => {
       expect(formatSelector(doc)?.textContent).toContain(t("en", "pullRequests.fixPrompt.formatMarkdown"));
 
       const textarea = doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
-      expect(textarea?.value.startsWith("```")).toBe(true);
+      expect(textarea?.value.startsWith("```")).toBe(false);
       await press(win, drawerCopyButton(doc));
       await flush();
 
       expect(written).toHaveLength(1);
-      expect(written[0]!.startsWith("```")).toBe(true);
+      expect(written[0]!.startsWith("```")).toBe(false);
       expect(written[0]).toBe(textarea?.value ?? "");
       expect(written[0]).toContain("[must-fix]");
       expect(written[0]).toContain(FINDINGS[0]!.title);

@@ -453,10 +453,10 @@ describe("StackedBarChart generic values + value formatting", () => {
     expect(html).toContain("$0.00");
   });
 
-  /** The rendered YAxis line's layout width — the pin that fails if the axis returns to 28px. */
+  /** Plot area left offset = YAxis layout width when outer margin.left is 0 (no solid axis line is drawn). */
   const yAxisWidth = (html: string): number => {
-    const match = /recharts-yAxis yAxis"><line width="(\d+)"/.exec(html);
-    if (!match) throw new Error("YAxis line not found");
+    const match = /<clipPath[^>]*>\s*<rect x="(\d+)"/.exec(html);
+    if (!match) throw new Error("Plot clipPath rect not found");
     return Number(match[1]);
   };
 
@@ -491,6 +491,50 @@ describe("StackedBarChart generic values + value formatting", () => {
       createElement(StackedBarChart, { buckets: tokenBuckets, series: tokenSeries, ariaLabel: "Tokens" }),
     );
     expect(html).not.toContain("$");
+  });
+
+  test("p1 chrome: no solid Y-axis line, faint token ticks, bottom wrapping legend after svg, formatTick decoupled", async () => {
+    const html = await mount(
+      createElement(StackedBarChart, {
+        buckets: tokenBuckets,
+        series: tokenSeries,
+        ariaLabel: "Tokens",
+        formatTick: (value: number) => `${Math.round(value / 1000)}K`,
+        formatValue: (value: number) => value.toLocaleString("en-US"),
+      }),
+    );
+    expect(html).not.toMatch(/recharts-yAxis[^>]*>\s*<line/);
+    expect(CHARTS_CSS).toContain("fill: var(--text-faint) !important");
+    expect(html).toContain("0K");
+    const svgEnd = html.indexOf("</svg>");
+    const legendAt = html.indexOf("chart-legend");
+    expect(svgEnd).toBeGreaterThan(0);
+    expect(legendAt).toBeGreaterThan(svgEnd);
+  });
+
+  test("stacked bars round only the top segment while lower segments stay square", async () => {
+    const html = await mount(
+      createElement(StackedBarChart, {
+        buckets: [
+          {
+            bucket_start: "2026-08-17",
+            granularity: "day",
+            values: { a: 40, b: 60 },
+          },
+        ],
+        series: [
+          { key: "a", label: "A", slot: 4 },
+          { key: "b", label: "B", slot: 3 },
+        ],
+        ariaLabel: "Stack",
+      }),
+    );
+    const lower = new RegExp(`<path [^>]*class="recharts-rectangle ${chartClasses(4).fill}"[^>]*>`).exec(html)?.[0] ?? "";
+    const top = new RegExp(`<path [^>]*class="recharts-rectangle ${chartClasses(3).fill}"[^>]*>`).exec(html)?.[0] ?? "";
+    expect(lower).not.toBe("");
+    expect(top).not.toBe("");
+    expect(lower).not.toMatch(/A 4,4/);
+    expect(top).toMatch(/A 4,4/);
   });
 });
 

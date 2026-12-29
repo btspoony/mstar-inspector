@@ -29,14 +29,17 @@ const rowTags = (html: string) => [...html.matchAll(/<tr[^>]*>/g)].map((m) => m[
 const PRIMITIVE_STEP = /--(?:background|gray|gray-alpha|brand|blue|red|amber|green|purple)-[0-9a-z]+/;
 
 describe("DataTable", () => {
-  test("the shell wraps one table with a header band and no palette steps", () => {
+  test("the shell wraps one table in a bordered .pn card with a header band and no palette steps", () => {
     const html = render({ columns, rows, rowKey: (row) => row.slug });
     expect(html).toStartWith("<div ");
     expect(html.match(/<table/g)).toHaveLength(1);
     expect(html).toMatch(/<thead[^>]*>.*>App<\/th>/);
     expect(html).not.toMatch(PRIMITIVE_STEP);
     const shell = html.slice(0, html.indexOf(">"));
-    expect(shell).not.toMatch(/(?:\s|^)(?:border|rounded)(?:-|\s|$)/);
+    expect(shell).toContain("rounded-(--radius-control)");
+    expect(shell).toContain("border");
+    expect(shell).toContain("border-(--border-subtle)");
+    expect(shell).toContain("bg-(--surface-card)");
   });
 
   test("every body row renders its cells, under one header row", () => {

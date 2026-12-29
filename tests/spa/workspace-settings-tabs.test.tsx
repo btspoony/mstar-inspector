@@ -468,17 +468,21 @@ describe("workspace settings tabs", () => {
         expect(page.container.querySelectorAll('[data-slot="list-row"]').length).toBe(1);
 
         const invitesCalls = calls.filter((url) => url.endsWith("/api/members/invites"));
-        const inviteInput = page.container.querySelector("#member-invite-login");
+        const inviteTrigger = page.container.querySelector('[data-slot="members-invite-trigger"]');
         const hasRowAction = [...page.container.querySelectorAll("button")].some(
           (button) => button.getAttribute("aria-label") === actionLabel,
         );
+        expect(page.container.querySelector('[data-slot="seat-chip"]')).not.toBeNull();
         if (role === "member") {
           expect(invitesCalls).toEqual([]);
-          expect(inviteInput).toBeNull();
+          expect(inviteTrigger).toBeNull();
+          expect(page.win.document.querySelector("#member-invite-login")).toBeNull();
           expect(hasRowAction).toBe(false);
         } else {
           expect(invitesCalls.length).toBeGreaterThan(0);
-          expect(inviteInput).not.toBeNull();
+          expect(inviteTrigger).not.toBeNull();
+          await click(page.win, inviteTrigger);
+          expect(page.win.document.querySelector("#member-invite-login")).not.toBeNull();
           expect(hasRowAction).toBe(true);
         }
       } finally {
@@ -576,7 +580,7 @@ describe("workspace settings tabs", () => {
     }
   });
 
-  test("SaaS Pro and self-hosted ?tab=mcp render the MCP panel directly without MCP token prefetch", async () => {
+  test("SaaS Pro and self-hosted ?tab=mcp render the MCP panel and auto-load tokens on open", async () => {
     for (const bootPatch of [
       { memberships: [membership({ plan: "Pro", planId: "pro" })] },
       { deploymentMode: "self-hosted" as const },
@@ -593,7 +597,7 @@ describe("workspace settings tabs", () => {
           expect(section.className).not.toContain("bg-(--surface-card)");
           expect(section.className).not.toContain("p-4");
         }
-        expect(calls.filter((url) => url.includes("mcp-tokens"))).toEqual([]);
+        expect(calls.filter((url) => url.includes("mcp-tokens") && url.endsWith("mcp-tokens"))).toHaveLength(1);
       } finally {
         await page.close();
       }

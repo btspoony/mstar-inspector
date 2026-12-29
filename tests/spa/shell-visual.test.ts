@@ -138,10 +138,10 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(sidebar).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
-  test("active nav carries a 2px accent left bar on semantic tokens without touching hover /40 or motion rules", () => {
+  test("active nav carries a 2px Dawn Brass left bar on brand tokens without touching hover /40 or motion rules", () => {
     expect(sidebar).toContain("data-[active=true]:before:w-0.5");
-    expect(sidebar).toContain("data-[active=true]:before:bg-(--tone-accent-fg)");
-    expect(sidebar).not.toMatch(/before:bg-\(--brand-/);
+    expect(sidebar).toContain("data-[active=true]:before:bg-(--brand-mark-gold)");
+    expect(sidebar).not.toContain("data-[active=true]:before:bg-(--tone-accent-fg)");
   });
 
   test("desktop sidebar collapse state switches width and label visibility on the motion-token clock", () => {
@@ -162,8 +162,8 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(expandedHtml).toContain('data-collapsed="false"');
     expect(collapsedHtml).toContain('data-collapsed="true"');
     const sidebarTag = (html: string) => html.match(/<div[^>]*data-slot="sidebar"[^>]*>/)?.[0] ?? "";
-    expect(sidebarTag(expandedHtml)).toContain("w-56");
-    expect(sidebarTag(collapsedHtml)).not.toContain("w-56");
+    expect(sidebarTag(expandedHtml)).toContain("w-(--sidebar-width)");
+    expect(sidebarTag(collapsedHtml)).not.toContain("w-(--sidebar-width)");
     expect(sidebarTag(collapsedHtml)).toContain("w-14");
     for (const tag of [sidebarTag(expandedHtml), sidebarTag(collapsedHtml)]) {
       expect(tag).toContain("transition-[width]");
@@ -193,14 +193,14 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(withCount).toContain("justify-center");
     expect(renderCollapsed(0)).not.toContain("data-slot=\"nav-reviewing-count\"");
   });
-  test("navbar is a 44px quiet shell bar on hairline and shell surface tokens, zero raw hex", () => {
+  test("navbar is a 48px quiet shell bar on hairline and shell surface tokens, zero raw hex", () => {
     const headerTag = layout.match(/<header[^>]*>/)?.[0] ?? "";
-    expect(headerTag).toContain("h-11");
+    expect(headerTag).toContain("h-12");
     expect(headerTag).not.toContain("h-14");
     expect(headerTag).toContain("bg-(--surface-shell)");
     expect(headerTag).toContain("border-b border-(--border-subtle)");
     expect(layout).toMatch(/<header[^>]*bg-\(--[a-z0-9-]+\)/);
-    expect(layout).toContain('"--sidebar-width": "220px"');
+    expect(layout).toContain('"--sidebar-width": "214px"');
     expect(layout).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 });

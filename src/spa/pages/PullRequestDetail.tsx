@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, ChevronRight, Copy, ExternalLink } from "lucide-react";
+import { ArrowLeft, Copy, ExternalLink, RotateCcw } from "lucide-react";
 import { MUST_FIX_SEVERITY } from "../../contracts/finding-severity";
 import { QUOTA_BOT_SKIP_REASON, QUOTA_STAGE } from "../../contracts/failure-stages";
 import { t } from "../../i18n";
@@ -27,17 +27,14 @@ import { apiBase } from "../workspace-base";
 import { FixPromptDrawer } from "../components/FixPromptDrawer";
 import { LongListPagination } from "../components/LongListPagination";
 import { ScoreGateBar } from "../components/ScoreGateBar";
-import type { Metric } from "../components/MetricBand";
 import { ErrorState } from "../components/state/ErrorState";
 import { useOptionalWorkspaceBilling } from "../workspace-billing";
 import { PageNotice, type NoticeKind } from "./PageNotice";
 import { ReviewingBadge } from "./ReviewingBadge";
 import {
   formatCredits,
-  formatVerdictLabel,
   githubCommitUrl,
   githubPullRequestUrl,
-  githubRepoUrl,
   parseFindingFeedback,
   parseFindingFeedbackList,
   parsePromoteFeedbackResult,
@@ -68,16 +65,14 @@ import {
   COPY_OUTCOME_MS,
   copyOutcomeLabel,
   defaultFamily,
-  foldLabel,
   formatReviewDuration,
   recordId,
   reviewAttribution,
   reviewClassCounts,
   SEVERITY_FILTER_OPTIONS,
   severityGroups,
-  timelineRows,
   verdictTone,
-  type ActivityTone,
+  parseFindingBlocks,
   type RecordFamily,
   type SeverityTone,
 } from "./pullRequestDetailModel";
@@ -544,6 +539,7 @@ export function PullRequestDetail({
       typeof window !== "undefined" &&
       new URLSearchParams(window.location.search).get("rerun") === "1",
   );
+  const [rerunConfirmOpen, setRerunConfirmOpen] = useState(false);
   const [commentTrigger, setCommentTrigger] = useState<boolean>(() => {
     const login = readBoot().login;
     return login !== null && login.toLowerCase() === prRef.owner.toLowerCase();
@@ -584,9 +580,10 @@ export function PullRequestDetail({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onBack]);
   const current = currentDetailRead(read, prKey);
-  const [findings, loadFindings, ensureFindings] = useRecordSection("findings", (page) =>
-    scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", page),
-  );
+  const [findings, loadFindings, ensureFindings] = useRecordSection("findings", (page) => {
+    const url = scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", page);
+    return `${url}&include_resolved=1`;
+  });
   const [reviews, loadReviews, ensureReviews] = useRecordSection("reviews", (page) =>
     scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "reviews", page),
   );
@@ -826,6 +823,7 @@ export function PullRequestDetail({
           );
         }
         setRerunPrompt(false);
+        setRerunConfirmOpen(false);
         invalidateApiPrefix(rerunDetailUrl);
         setNonce((value) => value + 1);
         setRerunNotice({ kind: "success", message: t(locale, "pullRequests.rerunStarting") });
@@ -854,11 +852,12 @@ export function PullRequestDetail({
   const headSha = current !== null && current.kind === "ok" ? current.data.pull_request.head_sha : "";
   const rerunNoticeNode =
     rerunNotice === null ? null : <PageNotice kind={rerunNotice.kind} message={rerunNotice.message} />;
-  // Normal mode is a bare action-bar button (no card box); `?rerun=1` keeps the full-width confirmation/refusal banner.
+  // Normal mode keeps a single compact Rerun button in the header; the billing
+  // disclosure moves into the confirmation prompt after clicking Rerun.
   const rerunPanel = rerunPrompt ? (
     <section
       data-slot="pr-rerun-panel"
-      className="flex flex-col gap-3 rounded-lg border border-(--border-subtle) bg-(--surface-card) p-4"
+      className="flex flex-col gap-3 rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4"
     >
       {canManage === false ? (
         <div data-slot="rerun-refusal-banner" className="flex flex-col gap-2">
@@ -888,7 +887,7 @@ export function PullRequestDetail({
               </code>
             </p>
           )}
-          <p className="text-xs leading-relaxed text-(--text-muted)">
+          <p className="m-0 text-xs leading-relaxed text-(--text-muted)">
             {t(locale, "pullRequests.rerunBillingDisclosure")}
           </p>
           <div>
@@ -907,33 +906,69 @@ export function PullRequestDetail({
       {rerunNoticeNode}
     </section>
   ) : (
-    <div data-slot="pr-rerun-panel" className="flex min-w-0 flex-col gap-1.5">
+    <div data-slot="pr-rerun-panel" className="flex min-w-0 items-center">
       <div data-slot="pr-rerun-action" className="flex items-center gap-2">
         <Button
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => void runRerun()}
+          aria-expanded={rerunConfirmOpen}
+          onClick={() => setRerunConfirmOpen((open) => !open)}
           disabled={rerunBusy}
-          status={rerunBusy ? "loading" : undefined}
         >
-          {t(locale, "pullRequests.rerunAction")}
+          <RotateCcw aria-hidden="true" />
+          {rerunBusy ? t(locale, "pullRequests.rerunStarting") : t(locale, "pullRequests.rerunAction")}
         </Button>
       </div>
-      <p className="m-0 max-w-2xl text-xs leading-relaxed text-(--text-muted)">
-        {t(locale, "pullRequests.rerunBillingDisclosure")}
-      </p>
+    </div>
+  );
+  const normalRerunBanners = rerunPrompt ? undefined : (
+    <div className="mt-3 flex flex-col gap-2.5">
+      {rerunConfirmOpen ? (
+        <section
+          data-slot="rerun-confirm-inline"
+          className="flex flex-col gap-3 rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) px-4 py-3.5"
+        >
+          <p className="m-0 text-xs leading-relaxed text-(--text-muted)">
+            {t(locale, "pullRequests.rerunBillingDisclosure")}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => void runRerun()}
+              disabled={rerunBusy}
+              status={rerunBusy ? "loading" : undefined}
+            >
+              {t(locale, "pullRequests.rerunConfirmButton")}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={rerunBusy}
+              onClick={() => setRerunConfirmOpen(false)}
+            >
+              {t(locale, "common.cancel")}
+            </Button>
+          </div>
+        </section>
+      ) : null}
       {rerunNoticeNode}
     </div>
   );
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-4">
       {notice === null ? null : <PageNotice kind="error" message={notice} />}
-      <Button type="button" variant="ghost" size="sm" className="self-start" onClick={onBack}>
-        <ArrowLeft aria-hidden="true" />
+      <button
+        type="button"
+        onClick={onBack}
+        className="inline-flex items-center gap-1.5 self-start text-xs text-(--text-muted) hover:text-(--text-primary)"
+      >
+        <ArrowLeft aria-hidden="true" className="size-3.5" />
         {t(locale, "pullRequests.backToList")}
-      </Button>
-      {current !== null && current.kind === "ok" ? null : rerunPanel}
+      </button>
+      {current !== null && current.kind === "ok" ? null : rerunPrompt ? rerunPanel : null}
       <div aria-busy={current === null || current.kind === "loading"}>
         {current !== null && current.kind === "ok" ? (
           <PullRequestDetailView
@@ -953,7 +988,7 @@ export function PullRequestDetail({
             onPromoteFeedback={promoteFeedback}
             feedbackNotice={feedbackNotice}
             actionSlot={rerunPrompt ? undefined : rerunPanel}
-            bannerSlot={rerunPrompt ? rerunPanel : undefined}
+            bannerSlot={rerunPrompt ? rerunPanel : normalRerunBanners}
           />
         ) : current !== null && current.kind === "error" ? (
           <ErrorState locale={locale} onRetry={retry} />
@@ -973,24 +1008,57 @@ export function PullRequestDetail({
   );
 }
 
-const SEVERITY_RULE: Record<SeverityTone, string> = {
-  danger: "border-l-(--tone-danger-fg)",
-  warn: "border-l-(--tone-warn-fg)",
-  neutral: "border-l-(--border-strong)",
+const SEVERITY_PILL: Record<SeverityTone, string> = {
+  danger:
+    "inline-flex shrink-0 items-center rounded-full border border-(--tone-danger-border) bg-(--tone-danger-bg) px-2 py-0.5 text-xs font-medium text-(--tone-danger-fg)",
+  warn:
+    "inline-flex shrink-0 items-center rounded-full border border-(--tone-warn-border) bg-(--tone-warn-bg) px-2 py-0.5 text-xs font-medium text-(--tone-warn-fg)",
+  accent:
+    "inline-flex shrink-0 items-center rounded-full border border-(--tone-accent-border) bg-(--tone-accent-bg) px-2 py-0.5 text-xs font-medium text-(--tone-accent-fg)",
+  neutral:
+    "inline-flex shrink-0 items-center rounded-full border border-(--border-default) bg-(--surface-inset) px-2 py-0.5 text-xs font-medium text-(--text-secondary)",
 };
-const SEVERITY_META_TEXT: Record<SeverityTone, string> = {
-  danger: "text-(--tone-danger-fg)",
-  warn: "text-(--tone-warn-fg)",
-  neutral: "text-(--text-secondary)",
-};
-const TIMELINE_DOT: Record<ActivityTone, string> = {
-  danger: "bg-(--tone-danger-fg)",
-  warn: "bg-(--tone-warn-fg)",
-  success: "bg-(--tone-success-fg)",
-  neutral: "bg-(--border-strong)",
-};
+const RESOLVED_PILL =
+  "inline-flex shrink-0 items-center rounded-full border border-(--tone-success-border) bg-(--tone-success-bg) px-2 py-0.5 text-xs font-medium text-(--tone-success-fg)";
 const ROUND_CHIP =
   "font-mono text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)";
+
+function FindingRichText({ text }: { text: string }) {
+  const blocks = useMemo(() => parseFindingBlocks(text), [text]);
+  return (
+    <div className="flex flex-col gap-2">
+      {blocks.map((block, index) =>
+        block.kind === "code" ? (
+          <pre
+            key={index}
+            data-slot="finding-code"
+            className="m-0 overflow-x-auto rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-page) p-2.5 font-mono text-xs leading-relaxed text-(--text-secondary)"
+          >
+            <code>{block.code}</code>
+          </pre>
+        ) : (
+          <p
+            key={index}
+            className="m-0 whitespace-pre-wrap break-words text-sm leading-relaxed text-(--text-secondary)"
+          >
+            {block.segments.map((segment, segIndex) =>
+              segment.kind === "code" ? (
+                <code
+                  key={segIndex}
+                  className="rounded border border-(--border-subtle) bg-(--surface-inset) px-1 py-0.5 font-mono text-xs text-(--text-primary)"
+                >
+                  {segment.value}
+                </code>
+              ) : (
+                <Fragment key={segIndex}>{segment.value}</Fragment>
+              ),
+            )}
+          </p>
+        ),
+      )}
+    </div>
+  );
+}
 /**
  * The detail face — pure `t()` + data rendering, no window/router access.
  *
@@ -1057,13 +1125,16 @@ export function PullRequestDetailView({
   const seenFindingsRef = useRef(new Map<string, PullRequestFinding>());
   useMemo(() => {
     (findingsItems ?? []).forEach((finding) => {
+      if (finding.state === "addressed" || finding.state === "dismissed") return;
       seenFindingsRef.current.set(findingSelectKey(finding), finding);
     });
   }, [findingsItems]);
   const selectedFindings = useMemo(
     () =>
       [...seenFindingsRef.current].flatMap(([key, finding]) =>
-        selectionOverrides[key] === false ? [] : [finding],
+        selectionOverrides[key] === false || finding.state === "addressed" || finding.state === "dismissed"
+          ? []
+          : [finding],
       ),
     [selectionOverrides, findingsItems],
   );
@@ -1082,8 +1153,6 @@ export function PullRequestDetailView({
           severity: severityOption === undefined ? activeSeverity : t(locale, severityOption.labelKey),
         });
   const latestReview = detail.latest_review;
-  const latestVerdict = latestReview?.verdict ?? "";
-  const latestAttribution = latestReview === null ? "" : reviewAttribution(locale, latestReview);
   const [copyOutcome, setCopyOutcome] = useState<Readonly<Record<string, "copied" | "failed">>>({});
   const copyTimers = useRef<Record<string, ReturnType<typeof setTimeout> | undefined>>({});
   const mounted = useRef(false);
@@ -1113,210 +1182,111 @@ export function PullRequestDetailView({
     setFamily(next);
     onEnsureSection(next);
   };
-  const metrics: Metric[] = [
-    {
-      key: t(locale, "pullRequests.columnVerdict"),
-      value:
-        latestVerdict === "" ? (
-          <>
-            <span aria-hidden="true">—</span>
-            <span className="sr-only">{t(locale, "pullRequests.noVerdict")}</span>
-          </>
-        ) : (
-          formatVerdictLabel(locale, latestVerdict)
-        ),
-      tone: verdictTone(latestVerdict) === "danger" ? "danger" : undefined,
-    },
-    { key: t(locale, "pullRequests.reviews"), value: counts.reviews },
-    {
-      key: t(locale, "pullRequests.failures"),
-      value: counts.failures,
-      tone: counts.failures > 0 ? "danger" : undefined,
-    },
-    {
-      key: t(locale, "pullRequests.findings"),
-      value: (
-        <>
-          {counts.findings}
-          {counts.must_fix > 0 ? (
-            <span className="ml-1 whitespace-nowrap text-(length:--typo-label-12-size) font-normal text-(--text-muted)">
-              {t(locale, "pullRequests.mustFixNote", { count: counts.must_fix })}
-            </span>
-          ) : null}
-        </>
-      ),
-    },
-  ];
-  const facts: { label: string; value: ReactNode }[] = [
-    {
-      label: t(locale, "pullRequests.factRepo"),
-      value: (
-        <a
-          href={githubRepoUrl(pr.owner, pr.repo)}
-          target="_blank"
-          rel="noopener noreferrer"
-          aria-label={t(locale, "pullRequests.openRepoOnGithub", { owner: pr.owner, repo: pr.repo })}
-          className="inline-flex items-center gap-1 underline-offset-2 hover:underline"
-        >
-          {`${pr.owner}/${pr.repo}`}
-          <ExternalLink aria-hidden="true" className="size-3" />
-        </a>
-      ),
-    },
-    { label: t(locale, "pullRequests.factNumber"), value: `#${pr.number}` },
-    { label: t(locale, "pullRequests.factState"), value: pill.label },
-    ...(pr.head_sha === ""
-      ? []
-      : [
-          {
-            label: t(locale, "pullRequests.factHead"),
-            value: <code className="font-mono">{pr.head_sha.slice(0, 7)}</code>,
-          },
-        ]),
-    {
-      label: t(locale, "pullRequests.firstSeen"),
-      value: (
-        <span title={pr.first_seen_at} className="tabular-nums">
-          {formatRelativeTime(pr.first_seen_at, locale)}
-        </span>
-      ),
-    },
-    {
-      label: t(locale, "pullRequests.lastSeen"),
-      value: (
-        <span title={pr.last_seen_at} className="tabular-nums">
-          {formatRelativeTime(pr.last_seen_at, locale)}
-        </span>
-      ),
-    },
-  ];
-  const reviewsNewest = records.reviews.newest;
-  const failuresNewest = records.failures.newest;
-  const timeline = timelineRows(
-    locale,
-    pr,
-    reviewsNewest?.items ?? [],
-    failuresNewest?.items ?? [],
-    {
-      ...counts,
-      reviews: reviewsNewest === null ? 0 : counts.reviews,
-      failures: failuresNewest === null ? 0 : counts.failures,
-    },
+  const authorLogin =
+    typeof pr.author_login === "string" && pr.author_login.trim() !== "" ? pr.author_login.trim() : null;
+  const allPageFindings = findingsPage?.items ?? [];
+  const selectablePageFindings = allPageFindings.filter(
+    (finding) => finding.state !== "addressed" && finding.state !== "dismissed",
   );
+  const pageSelectedCount = selectablePageFindings.filter(
+    (finding) => selectionOverrides[findingSelectKey(finding)] ?? true,
+  ).length;
+  const applyPageSelection = (nextSelected: boolean): void => {
+    setSelectionOverrides((previous) => {
+      const next = { ...previous };
+      for (const item of selectablePageFindings) {
+        next[findingSelectKey(item)] = nextSelected;
+      }
+      return next;
+    });
+  };
   return (
     <div className="flex flex-col">
       {feedbackNotice == null ? null : <PageNotice kind={feedbackNotice.kind} message={feedbackNotice.message} />}
-      <header className="flex flex-col gap-3 border-b border-(--border-subtle) pb-4">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-sm">
-          <a
-            href={githubPullRequestUrl(pr.owner, pr.repo, pr.number)}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label={t(locale, "pullRequests.openOnGithub", {
-              owner: pr.owner,
-              repo: pr.repo,
-              number: pr.number,
-            })}
-            className="inline-flex items-center gap-1 font-mono text-xs text-(--text-secondary) tabular-nums underline-offset-2 hover:underline"
-          >
-            {t(locale, "pullRequests.prNumber", { owner: pr.owner, repo: pr.repo, number: pr.number })}
-            <ExternalLink aria-hidden="true" className="size-3" />
-          </a>
-          <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>
-          <ReviewingBadge locale={locale} reviewing={pr.reviewing} />
-          {pr.head_sha === "" ? null : (
-            <span
-              data-slot="head-sha"
-              className="font-mono text-xs text-(--text-muted)"
-              title={t(locale, "pullRequests.headSha")}
+      <header className="mb-4 flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="m-0 text-xl font-semibold tracking-tight text-(--text-primary)">
+            <span className="mr-2 font-mono text-sm font-normal text-(--text-faint)">#{pr.number}</span>{" "}
+            {pr.title}
+          </h2>
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-(--text-muted)">
+            <a
+              href={githubPullRequestUrl(pr.owner, pr.repo, pr.number)}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={t(locale, "pullRequests.openOnGithub", {
+                owner: pr.owner,
+                repo: pr.repo,
+                number: pr.number,
+              })}
+              className="inline-flex items-center gap-1 font-mono text-xs text-(--text-secondary) tabular-nums underline-offset-2 hover:underline"
             >
-              {pr.head_sha.slice(0, 7)}
+              {pr.owner}/{pr.repo}
+              <ExternalLink aria-hidden="true" className="size-3" />
+            </a>
+            {pr.head_sha === "" ? null : (
+              <>
+                <span aria-hidden="true" className="text-(--text-faint)">·</span>
+                <code
+                  data-slot="head-sha"
+                  className="font-mono text-xs text-(--text-muted)"
+                  title={t(locale, "pullRequests.headSha")}
+                >
+                  {pr.head_sha.slice(0, 7)}
+                </code>
+              </>
+            )}
+            {authorLogin === null ? null : (
+              <>
+                <span aria-hidden="true" className="text-(--text-faint)">·</span>
+                <span data-slot="pr-author" className="text-(--text-muted)">@{authorLogin}</span>
+              </>
+            )}
+            <span aria-hidden="true" className="text-(--text-faint)">·</span>
+            <span data-slot="pr-updated" className="text-(--text-muted)" title={pr.last_seen_at}>
+              {formatRelativeTime(pr.last_seen_at, locale)}
             </span>
-          )}
-          {latestAttribution === "" ? null : (
-            <span
-              data-slot="pr-meta"
-              className="inline-flex flex-wrap items-center gap-1 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-faint)"
-            >
-              {t(locale, "pullRequests.latestReview")}{" "}
-              <span className="font-mono text-(--text-muted)">{latestAttribution}</span>
-            </span>
-          )}
+            <StatusBadge tone={pill.tone} strength="soft">{pill.label}</StatusBadge>
+            <ReviewingBadge locale={locale} reviewing={pr.reviewing} />
+          </div>
         </div>
-        <h2 className="text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) tracking-(--typo-heading-24-tracking) font-(weight:--typo-heading-24-weight) text-(--text-primary)">
-          {pr.title}
-        </h2>
+        <div data-slot="pr-detail-actionbar" className="flex flex-wrap items-center gap-2">
+          {actionSlot}
+          {counts.findings > 0 ? (
+            <Button
+              data-slot="copy-fix-prompt"
+              type="button"
+              variant="default"
+              size="sm"
+              className="shrink-0"
+              disabled={fixPromptCount === 0}
+              aria-label={t(locale, "pullRequests.fixPrompt.label")}
+              onClick={() => setFixDrawerOpen(true)}
+            >
+              <Copy aria-hidden="true" />
+              {t(locale, "pullRequests.fixPrompt.labelWithCount", { count: fixPromptCount })}
+            </Button>
+          ) : null}
+        </div>
       </header>
-      <div
-        data-slot="pr-detail-actionbar"
-        className="mt-(--spacing-2) flex flex-col items-stretch gap-(--spacing-3) border-b border-(--border-subtle) py-(--spacing-3) sm:flex-row sm:items-center sm:justify-between sm:gap-(--spacing-4)"
-      >
-        {actionSlot === undefined ? null : <div className="min-w-0 sm:flex-1">{actionSlot}</div>}
-        {counts.findings > 0 ? (
-          <Button
-            data-slot="copy-fix-prompt"
-            type="button"
-            variant="default"
-            size="sm"
-            className="w-full sm:w-auto"
-            disabled={fixPromptCount === 0}
-            aria-label={t(locale, "pullRequests.fixPrompt.label")}
-            onClick={() => setFixDrawerOpen(true)}
-          >
-            <Copy aria-hidden="true" />
-            {t(locale, "pullRequests.fixPrompt.labelWithCount", { count: fixPromptCount })}
-          </Button>
-        ) : null}
-      </div>
       {bannerSlot === undefined ? null : (
-        <div data-slot="pr-rerun-banner-slot" className="mt-(--spacing-4)">
-          {bannerSlot}
-        </div>
+        <div data-slot="pr-rerun-banner-slot">{bannerSlot}</div>
       )}
-      <div data-slot="score-gate-region" className="mt-(--spacing-4)">
-        <ScoreGateBar locale={locale} review={latestReview} />
+      <div data-slot="score-gate-region" className="mt-4 mb-4">
+        <ScoreGateBar
+          locale={locale}
+          review={latestReview}
+          gateMinScore={pr.check_min_score ?? undefined}
+        />
       </div>
-      <div className="mt-(--spacing-6)">
-        <div
-          data-slot="metric-band"
-          className="grid grid-cols-2 gap-x-(--spacing-4) gap-y-3 border-t border-(--border-subtle) sm:grid-cols-4"
-        >
-          {metrics.map((metric, index) => (
-            <div
-              key={index}
-              data-slot="metric"
-              className="flex min-w-0 flex-col items-center gap-1 px-(--spacing-4) py-(--spacing-3) text-center"
-            >
-              <span
-                data-slot="metric-key"
-                className="whitespace-nowrap text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint)"
-              >
-                {metric.key}
-              </span>
-              <span
-                data-slot="metric-value"
-                data-tone={metric.tone}
-                className={`whitespace-nowrap font-mono text-(length:--typo-heading-20-size) leading-(--typo-heading-20-line) tracking-(--typo-heading-20-tracking) font-(weight:--typo-heading-20-weight) tabular-nums${
-                  metric.tone === "danger" ? " text-(--tone-danger-fg)" : ""
-                }`}
-              >
-                {metric.value}
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
-      <Tabs value={family} onValueChange={selectFamily} className="mt-(--spacing-6)">
-        <div
-          data-slot="record-layout"
-          className="mt-(--spacing-6) flex flex-col gap-(--spacing-6) xl:flex-row xl:items-start xl:gap-(--spacing-8)"
-        >
-        <div data-slot="record-main" className="flex min-w-0 flex-1 flex-col gap-(--spacing-6)">
+      <Tabs value={family} onValueChange={selectFamily} className="gap-0">
+        <div data-slot="record-layout" className="flex flex-col">
+        <div data-slot="record-main" className="flex min-w-0 flex-1 flex-col gap-4">
         <div
           data-slot="record-toolbar"
-          className="flex flex-wrap items-center justify-between gap-(--spacing-4)"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-(--border-subtle)"
         >
-          <TabsList variant="line" aria-label={t(locale, "pullRequests.recordsLabel")} className="min-w-0 max-w-full overflow-x-auto">
+          <TabsList variant="line" aria-label={t(locale, "pullRequests.recordsLabel")} className="min-w-0 max-w-full overflow-x-auto border-b-0">
           <TabsTrigger
             value="findings"
             aria-label={t(locale, "pullRequests.familyTabName", {
@@ -1364,7 +1334,33 @@ export function PullRequestDetailView({
             ) : null}
           </TabsTrigger>
         </TabsList>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-3 pb-1.5">
+          {family === "findings" && selectablePageFindings.length > 0 ? (
+            <div data-slot="findings-selection-bar" className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="tabular-nums text-(--text-muted)">
+                {t(locale, "pullRequests.selectedRatio", {
+                  selected: pageSelectedCount,
+                  total: selectablePageFindings.length,
+                })}
+              </span>
+              <button
+                type="button"
+                data-slot="findings-select-all"
+                onClick={() => applyPageSelection(true)}
+                className="font-medium text-(--tone-accent-fg) hover:underline"
+              >
+                {t(locale, "pullRequests.selectionSelectAll")}
+              </button>
+              <button
+                type="button"
+                data-slot="findings-clear"
+                onClick={() => applyPageSelection(false)}
+                className="text-(--text-muted) hover:text-(--text-primary)"
+              >
+                {t(locale, "pullRequests.selectionClear")}
+              </button>
+            </div>
+          ) : null}
           {family === "findings" && counts.findings > 0 ? (
             <div data-slot="severity-filter" className="flex items-center gap-2">
               <Select
@@ -1376,7 +1372,7 @@ export function PullRequestDetailView({
               >
                 <SelectTrigger
                   size="sm"
-                  className="min-w-40 shrink-0"
+                  className="h-7 min-w-32 shrink-0"
                   aria-label={t(locale, "pullRequests.filterSeverity")}
                 >
                   <SelectValue placeholder={t(locale, "pullRequests.filterAll")} />
@@ -1406,7 +1402,7 @@ export function PullRequestDetailView({
                 }
                 getItemKey={() => "findings-page"}
                 renderItem={() => (
-                  <div className="flex flex-col gap-(--spacing-4)">
+                  <div className="flex flex-col gap-4">
                     {groups.map((group) => (
                     <section
                       key={group.key}
@@ -1421,57 +1417,91 @@ export function PullRequestDetailView({
                         </span>
                         <span aria-hidden="true" className="h-px flex-1 self-center bg-(--border-subtle)" />
                       </h3>
-                      <ul className="flex flex-col border-t border-(--border-subtle)">
+                      <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
                         {group.items.map(({ finding, index }, position) => {
                           const findingKey = `${finding.finding_id || "finding"}-${index}`;
                           const selectKey = findingSelectKey(finding);
-                          const selected = selectionOverrides[selectKey] ?? true;
+                          const resolved = finding.state === "addressed" || finding.state === "dismissed";
+                          const selected = !resolved && (selectionOverrides[selectKey] ?? true);
                           const open = openFindings[findingKey] ?? finding.severity === MUST_FIX_SEVERITY;
                           const location =
                             finding.file_path === ""
                               ? ""
                               : `${finding.file_path}${finding.line === null ? "" : `:${finding.line}`}`;
                           const id = recordId(baseId, findingKey);
+                          const rowFeedback =
+                            finding.review_finding_id !== undefined && finding.review_finding_id !== ""
+                              ? feedback?.find((item) => item.reviewFindingId === finding.review_finding_id)
+                              : undefined;
+                          const ratedLabel =
+                            rowFeedback?.signal === undefined
+                              ? rowFeedback?.promotedAt != null
+                                ? t(locale, "pullRequests.feedback.promoted")
+                                : null
+                              : (() => {
+                                  const option = FEEDBACK_SIGNAL_OPTIONS.find(
+                                    (item) => item.signal === rowFeedback.signal,
+                                  );
+                                  return option === undefined ? null : t(locale, option.labelKey);
+                                })();
                           return (
                             <li
                               key={findingKey}
                               data-slot="finding"
+                              data-severity={finding.severity}
+                              data-resolved={resolved ? "true" : undefined}
                               className={cn(
-                                "flex flex-col gap-1.5 border-b border-l-2 border-(--border-subtle) bg-transparent py-3 pr-2 pl-3 transition-colors hover:bg-(--surface-inset)",
-                                SEVERITY_RULE[group.tone],
+                                "overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)",
+                                selected && "border-(--tone-accent-border)",
                               )}
                             >
-                              <div className="flex items-start gap-2.5">
+                              <div data-slot="finding-header" className="flex items-start gap-2.5 px-3.5 py-3">
                                 <input
                                   type="checkbox"
                                   data-slot="finding-select"
                                   checked={selected}
+                                  disabled={resolved}
                                   aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
-                                  className="mt-0.5 size-4 shrink-0"
+                                  className="mt-0.5 size-3.5 shrink-0 accent-(--tone-accent-fg)"
                                   onChange={() => {
+                                    if (resolved) return;
                                     setSelectionOverrides((previous) => ({
                                       ...previous,
                                       [selectKey]: !(previous[selectKey] ?? true),
                                     }));
                                   }}
                                 />
-                                <div className="flex min-w-0 flex-1 flex-col gap-1">
-                                  <div data-slot="finding-meta" className="flex flex-wrap items-center gap-2">
+                                <div className="flex min-w-0 flex-1 flex-col">
+                                  <div data-slot="finding-meta" className="mb-1 flex flex-wrap items-center gap-1.5">
                                     <span
                                       data-slot="finding-severity"
-                                      className={cn("shrink-0 text-xs font-medium", SEVERITY_META_TEXT[group.tone])}
+                                      className={resolved ? RESOLVED_PILL : SEVERITY_PILL[group.tone]}
                                     >
-                                      {group.label}
+                                      {resolved
+                                        ? (() => {
+                                            const resolvedRound = finding.last_seen_round ?? finding.review_round;
+                                            return resolvedRound === null
+                                              ? t(locale, "pullRequests.resolvedNoRound")
+                                              : t(locale, "pullRequests.resolvedInRound", {
+                                                  round: resolvedRound,
+                                                });
+                                          })()
+                                        : group.label}
                                     </span>
                                     {location === "" ? null : (
                                       <span
                                         data-slot="finding-location"
-                                        className="shrink-0 max-w-full whitespace-normal break-all rounded border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs text-(--text-secondary)"
+                                        className="max-w-full whitespace-normal break-all rounded border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs text-(--text-secondary)"
                                         title={location}
                                       >
                                         {location}
                                       </span>
                                     )}
+                                    {!open && ratedLabel !== null ? (
+                                      <span data-slot="finding-rated-badge">
+                                        <StatusBadge tone="accent" strength="quiet">{ratedLabel}</StatusBadge>
+                                      </span>
+                                    ) : null}
                                   </div>
                                   <span
                                     data-slot="finding-title"
@@ -1479,60 +1509,63 @@ export function PullRequestDetailView({
                                   >
                                     {finding.title}
                                   </span>
+                                  <div data-slot="finding-actions" className="mt-1 flex flex-wrap items-center gap-2">
+                                    <button
+                                      type="button"
+                                      className="self-start text-xs font-medium text-(--tone-accent-fg) hover:underline"
+                                      aria-expanded={open}
+                                      aria-controls={id}
+                                      aria-label={`${t(locale, open ? "pullRequests.hideDetails" : "pullRequests.showWhyFix")} — ${finding.title === "" ? `#${position + 1}` : `${finding.title} · #${position + 1}`}`}
+                                      onClick={() =>
+                                        setOpenFindings((previous) => ({ ...previous, [findingKey]: !open }))
+                                      }
+                                    >
+                                      {t(locale, open ? "pullRequests.hideDetails" : "pullRequests.showWhyFix")}
+                                    </button>
+                                    {finding.review_round === null ? null : (
+                                      <span data-slot="finding-round" className={cn(ROUND_CHIP, "ml-auto")}>
+                                        {t(locale, "pullRequests.reviewRound", { round: finding.review_round })}
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
                               </div>
-                              <p
+                              <div
                                 id={id}
+                                data-slot="finding-detail"
                                 hidden={!open}
-                                className="whitespace-pre-wrap break-words text-sm text-(--text-secondary)"
+                                className={cn(
+                                  "flex-col gap-3 border-t border-(--border-subtle) bg-(--surface-recessed) px-3.5 pt-3 pb-3.5 sm:pl-10",
+                                  open ? "flex" : "hidden",
+                                )}
                               >
-                                {finding.body}
-                              </p>
-                              {finding.fix === undefined || finding.fix === "" ? null : (
-                                <details
-                                  data-slot="finding-fix"
-                                  open
-                                  hidden={!open}
-                                  className="rounded-md border border-(--border-subtle) bg-(--surface-recessed) px-3 py-2"
-                                >
-                                  <summary className="cursor-pointer text-xs font-medium uppercase text-(--text-secondary)">
-                                    {t(locale, "pullRequests.fixSuggestion")}
-                                  </summary>
-                                  <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-(--text-primary)">
-                                    {finding.fix}
-                                  </pre>
-                                </details>
-                              )}
-                              <div data-slot="finding-actions" className="flex flex-wrap items-center gap-2">
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="xs"
-                                  className="self-start text-(--text-muted)"
-                                  aria-expanded={open}
-                                  aria-controls={id}
-                                  aria-label={foldLabel(locale, open, finding.title, position + 1)}
-                                  onClick={() =>
-                                    setOpenFindings((previous) => ({ ...previous, [findingKey]: !open }))
-                                  }
-                                >
-                                  <ChevronRight
-                                    aria-hidden="true"
-                                    className={cn("transition-transform", open && "rotate-90")}
-                                  />
-                                  {t(locale, open ? "pullRequests.collapse" : "pullRequests.expand")}
-                                </Button>
-                                {finding.review_round === null ? null : (
-                                  <span data-slot="finding-round" className={cn(ROUND_CHIP, "ml-auto")}>
-                                    {t(locale, "pullRequests.reviewRound", { round: finding.review_round })}
-                                  </span>
+                                {resolved && finding.resolution_summary != null && finding.resolution_summary !== "" ? (
+                                  <div data-slot="finding-resolution" className="text-xs text-(--text-secondary)">
+                                    <FindingRichText text={finding.resolution_summary} />
+                                  </div>
+                                ) : null}
+                                {finding.body === "" ? null : (
+                                  <div className="flex flex-col gap-1.5">
+                                    <span className="text-xs font-semibold tracking-wide text-(--text-faint) uppercase">
+                                      {t(locale, "pullRequests.whyLabel")}
+                                    </span>
+                                    <FindingRichText text={finding.body} />
+                                  </div>
+                                )}
+                                {finding.fix === undefined || finding.fix === "" ? null : (
+                                  <div data-slot="finding-fix" className="flex flex-col gap-1.5">
+                                    <span className="text-xs font-semibold tracking-wide text-(--text-faint) uppercase">
+                                      {t(locale, "pullRequests.fixLabel")}
+                                    </span>
+                                    <FindingRichText text={finding.fix} />
+                                  </div>
                                 )}
                                 {finding.review_finding_id === undefined || finding.review_finding_id === "" ? null : (
                                   <FindingFeedbackControls
                                     locale={locale}
                                     reviewFindingId={finding.review_finding_id}
                                     filePath={finding.file_path}
-                                    feedback={feedback?.find((item) => item.reviewFindingId === finding.review_finding_id)}
+                                    feedback={rowFeedback}
                                     busy={feedbackBusy?.[finding.review_finding_id] === true}
                                     canManage={rescueCanManage}
                                     readScope={scope}
@@ -1584,7 +1617,7 @@ export function PullRequestDetailView({
                 }
                 getItemKey={() => "reviews-page"}
                 renderItem={(reviewPage) => (
-                  <ul className="flex flex-col border-y border-(--border-subtle)">
+                  <ul className="m-0 flex list-none flex-col overflow-hidden rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-0">
                     {reviewPage.items.map((review, index) => {
                       const attribution = reviewAttribution(locale, review);
                       const durationLabel = t(locale, "pullRequests.reviewDurationLabel");
@@ -1613,13 +1646,6 @@ export function PullRequestDetailView({
                         typeof review.score === "number" && Number.isFinite(review.score) ? review.score : null;
                       const scoreTone =
                         score === null ? null : score >= 80 ? "success" : score >= 60 ? "warn" : "danger";
-                      const confidencePct =
-                        typeof review.confidence_pct === "number" &&
-                        Number.isFinite(review.confidence_pct) &&
-                        review.confidence_pct >= 0 &&
-                        review.confidence_pct <= 100
-                          ? review.confidence_pct
-                          : null;
                       return (
                         <li
                           key={`${review.reviewed_at}-${review.head_sha}-${index}`}
@@ -1681,36 +1707,25 @@ export function PullRequestDetailView({
                               </div>
                             )}
                           </div>
-                          {score === null && confidencePct === null ? null : (
+                          {score === null || scoreTone === null ? null : (
                             <div
                               data-slot="review-scores"
                               className="flex shrink-0 flex-wrap items-center justify-end gap-1.5"
                             >
-                              {score === null || scoreTone === null ? null : (
-                                <span
-                                  data-slot="review-score"
-                                  data-tone={scoreTone}
-                                  title={t(locale, "pullRequests.scoreLabel")}
-                                  className={
-                                    scoreTone === "success"
-                                      ? "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-success-border) bg-(--tone-success-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-success-fg) tabular-nums"
-                                      : scoreTone === "warn"
-                                        ? "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-warn-border) bg-(--tone-warn-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-warn-fg) tabular-nums"
-                                        : "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-danger-border) bg-(--tone-danger-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-danger-fg) tabular-nums"
-                                  }
-                                >
-                                  {score}
-                                </span>
-                              )}
-                              {confidencePct === null ? null : (
-                                <span
-                                  data-slot="review-confidence"
-                                  title={t(locale, "pullRequests.confidenceLabel")}
-                                  className="inline-flex items-center rounded-full border border-(--border-subtle) bg-(--surface-recessed) px-2 py-0.5 font-mono text-xs text-(--text-secondary) tabular-nums"
-                                >
-                                  {t(locale, "pullRequests.confidenceLabel")} {confidencePct}%
-                                </span>
-                              )}
+                              <span
+                                data-slot="review-score"
+                                data-tone={scoreTone}
+                                title={t(locale, "pullRequests.scoreLabel")}
+                                className={
+                                  scoreTone === "success"
+                                    ? "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-success-border) bg-(--tone-success-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-success-fg) tabular-nums"
+                                    : scoreTone === "warn"
+                                      ? "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-warn-border) bg-(--tone-warn-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-warn-fg) tabular-nums"
+                                      : "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-danger-border) bg-(--tone-danger-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-danger-fg) tabular-nums"
+                                }
+                              >
+                                {score}
+                              </span>
                             </div>
                           )}
                           <div
@@ -1933,7 +1948,11 @@ export function PullRequestDetailView({
                 }
                 getItemKey={() => "failures-page"}
                 renderItem={(failurePage) => (
-                  <ul className="flex flex-col border-t border-(--border-subtle)">
+                  <div
+                    data-slot="failures-list-container"
+                    className="overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)"
+                  >
+                  <ul className="flex flex-col">
                     {failurePage.items.map((failure, index) => {
                       const lines = failure.error.replace(/(\r?\n)+$/, "").split(/\r?\n/);
                       const summary = failure.message ?? lines[0] ?? "";
@@ -1955,7 +1974,7 @@ export function PullRequestDetailView({
                         <li
                           key={failureKey}
                           data-tone="danger"
-                          className="flex flex-col gap-2 border-b border-l-2 border-(--border-subtle) border-l-(--tone-danger-fg) py-3 pr-2 pl-3"
+                          className="flex flex-col gap-2 border-b border-(--border-subtle) px-3 py-3 last:border-b-0"
                         >
                           <div className="flex flex-wrap items-center gap-2 text-(length:--typo-label-12-size) leading-(--typo-label-12-line)">
                             {failure.stage === "" ? null : (
@@ -2083,6 +2102,7 @@ export function PullRequestDetailView({
                       );
                     })}
                   </ul>
+                  </div>
                 )}
                 loading={records.failures.status === "loading"}
                 error={records.failures.status === "error" ? t(locale, "common.loadFailed") : null}
@@ -2112,53 +2132,6 @@ export function PullRequestDetailView({
             </TabsContent>
           </div>
         </div>
-          <aside
-            aria-label={t(locale, "pullRequests.asideFacts")}
-            className="flex w-full flex-col gap-(--spacing-4) xl:w-64"
-          >
-            <section className="flex flex-col gap-2.5 border-t border-(--border-subtle) pt-3">
-              <h2 className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint)">
-                {t(locale, "pullRequests.asideFacts")}
-              </h2>
-              <dl className="flex flex-col gap-1.5 text-(length:--typo-copy-14-size)">
-                {facts.map((fact) => (
-                  <div key={fact.label} className="flex items-baseline justify-between gap-3">
-                    <dt className="text-(--text-faint)">{fact.label}</dt>
-                    <dd className="min-w-0 truncate text-right text-(--text-secondary)">{fact.value}</dd>
-                  </div>
-                ))}
-              </dl>
-            </section>
-            <section className="flex flex-col gap-2.5 border-t border-(--border-subtle) pt-3">
-              <h2 className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint)">
-                {t(locale, "pullRequests.asideActivity")}
-              </h2>
-              <ol className="flex flex-col gap-(--spacing-3)">
-                {timeline.map((row) =>
-                  "hidden" in row ? (
-                    <li
-                      key={row.key}
-                      data-slot="timeline-truncated"
-                      className="pl-3.5 text-(length:--typo-label-12-size) text-(--text-faint)"
-                    >
-                      {t(locale, "pullRequests.timelineHidden", { count: row.hidden })}
-                    </li>
-                  ) : (
-                    <li key={row.key} data-slot="activity-entry" data-tone={row.tone} className="flex gap-2">
-                      <span
-                        aria-hidden="true"
-                        className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", TIMELINE_DOT[row.tone])}
-                      />
-                      <div className="flex min-w-0 flex-col">
-                        <span className="text-(length:--typo-copy-14-size) text-(--text-primary)">{row.label}</span>
-                        <span className="text-(length:--typo-label-12-size) text-(--text-faint)">{row.meta}</span>
-                      </div>
-                    </li>
-                  ),
-                )}
-              </ol>
-            </section>
-          </aside>
         </div>
       </Tabs>
       <FixPromptDrawer

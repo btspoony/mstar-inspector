@@ -128,13 +128,15 @@ export function SearchableCombobox({
       <div
         data-disabled={String(disabled)}
         className={cn(
-          "flex h-(--field-height) items-center gap-1.5 rounded-sm border border-(--field-border) bg-(--field-bg) px-2.5 transition-colors duration-(--duration-fast) ease-(--ease-out)",
+          "flex h-7.5 items-center gap-1.5 rounded-md border border-(--field-border) bg-(--field-bg) px-2.5 transition-colors duration-(--duration-fast) ease-(--ease-out)",
           disabled
             ? "cursor-not-allowed bg-(--surface-inset) opacity-60"
             : "focus-within:border-(--focus-ring) focus-within:ring-2 focus-within:ring-(--focus-ring)",
         )}
       >
-        <Search className="size-3.5 shrink-0 text-(--text-faint)" aria-hidden="true" />
+        {isOpen ? (
+          <Search data-slot="combobox-search-icon" className="size-3.5 shrink-0 text-(--text-faint)" aria-hidden="true" />
+        ) : null}
         <input
           ref={inputRef}
           id={inputId}

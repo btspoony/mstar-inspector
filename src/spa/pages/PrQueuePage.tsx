@@ -28,6 +28,9 @@ import { useLiveMemberships } from "../workspace-memberships";
 
 type QueueSummary = { visible: number; live: number };
 
+const GITHUB_ICON_PATH =
+  "M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.15-1.11-1.46-1.11-1.46-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.89 1.52 2.34 1.08 2.91.83.09-.65.35-1.08.63-1.33-2.22-.25-4.56-1.11-4.56-4.95 0-1.09.39-1.99 1.03-2.69-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02A9.56 9.56 0 0 1 12 6.8c.85 0 1.71.11 2.5.33 1.91-1.29 2.75-1.02 2.75-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.6 1.03 2.69 0 3.85-2.34 4.7-4.57 4.94.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 12 2z";
+
 function parseQueueSummary(raw: unknown): QueueSummary | null {
   const parsed = parsePullRequestList(raw);
   return parsed === null ? null : { visible: parsed.rows.length, live: countLiveReviewing(parsed.rows) };
@@ -154,56 +157,65 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
       },
     ];
     return (
-      <section
-        data-slot="zero-repo-onboarding"
-        className="mx-auto flex w-full max-w-2xl flex-col items-center gap-5 rounded-xl border border-(--border-subtle) bg-(--surface-card) p-6 text-center sm:p-8"
-        style={{
-          backgroundImage:
-            "radial-gradient(480px 160px at 50% 0%, color-mix(in srgb, var(--brand-mark-gold) 10%, transparent), transparent 72%)",
-        }}
-      >
-        <div className="flex flex-col items-center gap-3">
-          <Logo />
-          <h1 className="text-xl font-semibold text-(--text-primary)">
+      <div className="flex flex-col gap-6">
+        <PageHeader
+          title={t(locale, "pullRequests.queueTitle")}
+          description={t(locale, "pullRequests.queueDescription")}
+        />
+        <section
+          data-slot="zero-repo-onboarding"
+          className="mx-auto flex w-full max-w-2xl flex-col items-center rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) px-6 py-8 text-center"
+          style={{
+            backgroundImage:
+              "radial-gradient(480px 160px at 50% 0%, color-mix(in srgb, var(--brand-mark-gold) 10%, transparent), transparent 72%)",
+          }}
+        >
+          <div className="mb-3 [&_svg]:size-11">
+            <Logo />
+          </div>
+          <h2 className="text-xl font-semibold text-(--text-primary)">
             {t(locale, "pullRequests.zeroRepoTitle")}
-          </h1>
-          <p className="max-w-md text-sm text-(--text-muted)">{t(locale, "pullRequests.zeroRepoBody")}</p>
-        </div>
-        <ol className="grid w-full grid-cols-1 gap-2.5 text-left sm:grid-cols-3">
-          {steps.map((item) => (
-            <li
-              key={item.step}
-              className="flex flex-col gap-1 rounded-lg border border-(--border-subtle) bg-(--surface-recessed) p-3"
+          </h2>
+          <p className="mt-1.5 max-w-md text-xs text-(--text-muted)">{t(locale, "pullRequests.zeroRepoBody")}</p>
+          <ol className="my-5 grid w-full grid-cols-1 gap-2.5 text-left sm:grid-cols-3">
+            {steps.map((item) => (
+              <li
+                key={item.step}
+                className="flex flex-col gap-1 rounded-md border border-(--border-subtle) bg-(--surface-recessed) p-3"
+              >
+                <span data-slot="zero-repo-step-number" className="font-mono text-xs font-semibold text-(--tone-accent-fg)">{item.step}</span>
+                <span className="text-sm font-medium text-(--text-primary)">{item.label}</span>
+                <span className="text-xs text-(--text-muted)">{item.hint}</span>
+              </li>
+            ))}
+          </ol>
+          {canManage ? (
+            <div>
+              <Button asChild>
+                <a href={reposHref} onClick={(event) => spaClick(reposHref, event)}>
+                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className="size-4">
+                    <path d={GITHUB_ICON_PATH} />
+                  </svg>
+                  {t(locale, "pullRequests.zeroRepoCta")}
+                </a>
+              </Button>
+            </div>
+          ) : (
+            <div
+              data-slot="zero-repo-readonly-notice"
+              role="status"
+              className="flex max-w-md flex-col gap-1 rounded-md border border-(--border-subtle) bg-(--surface-recessed) p-3 text-left"
             >
-              <span data-slot="zero-repo-step-number" className="font-mono text-xs font-semibold text-(--tone-accent-fg)">{item.step}</span>
-              <span className="text-sm font-medium text-(--text-primary)">{item.label}</span>
-              <span className="text-xs text-(--text-muted)">{item.hint}</span>
-            </li>
-          ))}
-        </ol>
-        {canManage ? (
-          <div>
-            <Button asChild>
-              <a href={reposHref} onClick={(event) => spaClick(reposHref, event)}>
-                {t(locale, "pullRequests.zeroRepoCta")}
-              </a>
-            </Button>
-          </div>
-        ) : (
-          <div
-            data-slot="zero-repo-readonly-notice"
-            role="status"
-            className="flex max-w-md flex-col gap-1 rounded-lg border border-(--border-subtle) bg-(--surface-recessed) p-3 text-left"
-          >
-            <span className="text-sm font-medium text-(--text-primary)">
-              {t(locale, "pullRequests.zeroRepoReadonlyTitle")}
-            </span>
-            <p className="text-xs text-(--text-muted)">
-              {t(locale, "pullRequests.zeroRepoReadonlyBody")}
-            </p>
-          </div>
-        )}
-      </section>
+              <span className="text-sm font-medium text-(--text-primary)">
+                {t(locale, "pullRequests.zeroRepoReadonlyTitle")}
+              </span>
+              <p className="text-xs text-(--text-muted)">
+                {t(locale, "pullRequests.zeroRepoReadonlyBody")}
+              </p>
+            </div>
+          )}
+        </section>
+      </div>
     );
   }
   return (

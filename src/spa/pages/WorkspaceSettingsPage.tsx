@@ -481,7 +481,7 @@ function WorkspaceReviewPolicyPanel({
         aria-label={t(locale, "workspace.reviewPolicyGroupBehavior")}
         className="flex flex-col"
       >
-        <div className="border-b border-(--border-subtle) py-3">
+        <div className="pb-2">
           <h2 className="text-sm font-semibold text-(--text-primary)">
             {t(locale, "workspace.reviewPolicyGroupBehavior")}
           </h2>
@@ -577,7 +577,10 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
 
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader title={t(boot.locale, "workspace.settingsHeading")} />
+      <PageHeader
+        title={t(boot.locale, "workspace.settingsHeading")}
+        description={t(boot.locale, "workspace.settingsSubtitle")}
+      />
       <Tabs value={activeTab} onValueChange={selectTab} className="gap-(--spacing-4)">
         <TabsList
           variant="line"
@@ -655,7 +658,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                 <>
                   <section
                     data-slot="workspace-configuration-rows"
-                    className="flex flex-col border-b border-(--border-subtle)"
+                    className="flex flex-col"
                   >
                     {isOwner ? <WorkspaceNameCard locale={boot.locale} storedName={membership.name} /> : null}
                   </section>

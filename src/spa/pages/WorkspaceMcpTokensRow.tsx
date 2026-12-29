@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type SubmitEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type SubmitEvent } from "react";
 import { t, type Locale } from "../../i18n";
-import { Button, FlowSection, StatusBadge } from "@design-system";
+import { Button, FlowSection, Input, StatusBadge } from "@design-system";
 import { ApiError, fetchJson, postJson } from "../api";
 import { readBoot } from "../boot";
 import { spaClick } from "../spa-click";
@@ -186,13 +186,13 @@ export function WorkspaceMcpTokensRow({
     {
       id: "codex",
       label: t(locale, "workspace.mcpTokensConnectCodexLabel"),
-      text: `URL: ${endpointUrl}\nAuthorization: Bearer <token>`,
+      text: `[mcp_servers.mstar_inspector]\nurl = "${endpointUrl}"\nbearer_token_env_var = "MSI_MCP_TOKEN"`,
     },
   ];
   const activeSnippet =
     connectSnippets.find((snippet) => snippet.id === activeClient) ?? connectSnippets[0]!;
 
-  async function loadTokens(): Promise<void> {
+  const loadTokens = useCallback(async (): Promise<void> => {
     const seq = ++loadSeqRef.current;
     setListLoading(true);
     setLoadFailed(false);
@@ -211,7 +211,12 @@ export function WorkspaceMcpTokensRow({
     } finally {
       if (aliveRef.current && seq === loadSeqRef.current) setListLoading(false);
     }
-  }
+  }, []);
+
+  useEffect(() => {
+    if (bootAllowed === false) return;
+    void loadTokens();
+  }, [bootAllowed, loadTokens, workspaceRef]);
 
   async function copyText(target: string, value: string): Promise<void> {
     const clipboard: Clipboard | undefined =
@@ -315,14 +320,14 @@ export function WorkspaceMcpTokensRow({
         subtitle={t(locale, "workspace.mcpTokensDescription")}
       >
         <div data-slot="mcp-endpoint-section">
-          <div className="grid grid-cols-1 gap-3 py-3 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_auto] md:items-center md:gap-4">
+          <div className="grid grid-cols-1 gap-3 py-3 md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)_auto] md:items-start md:gap-4">
             <div className="flex min-w-0 flex-col gap-1">
               <h3 className="text-sm font-medium text-(--text-primary)">Streamable HTTP</h3>
               <p className="text-xs leading-relaxed text-(--text-muted)">
                 {t(locale, "workspace.mcpTokensEndpointHint")}
               </p>
             </div>
-            <div className="flex min-w-0 items-center md:border-l md:border-(--border-subtle) md:pl-4">
+            <div className="flex min-w-0 items-center">
               <code
                 id={endpointId}
                 className="min-w-0 font-mono text-xs break-all text-(--text-primary)"
@@ -418,7 +423,7 @@ export function WorkspaceMcpTokensRow({
                 {activeSnippet.id === "codex" ? (
                   <p className="text-xs text-(--text-muted)">{t(locale, "workspace.mcpTokensConnectHttpHint")}</p>
                 ) : null}
-                <div className="flex flex-col gap-1 border-l-2 border-(--brand-mark-gold) pl-3">
+                <div className="flex flex-col gap-1 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) px-3 py-2">
                   <span className="text-xs font-medium text-(--text-secondary)">
                     {t(locale, "workspace.mcpTokensConnectSamplePromptLabel")}
                   </span>
@@ -443,7 +448,7 @@ export function WorkspaceMcpTokensRow({
                 <label htmlFor={labelId} className="text-xs font-medium text-(--text-secondary)">
                   {t(locale, "workspace.mcpTokensLabelField")}
                 </label>
-                <input
+                <Input
                   id={labelId}
                   type="text"
                   maxLength={MAX_LABEL_LENGTH}
@@ -454,10 +459,16 @@ export function WorkspaceMcpTokensRow({
                     setLabel(event.target.value);
                     setMintError(null);
                   }}
-                  className="h-(--control-h-md) w-full rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
+                  className="h-7.5 bg-(--surface-recessed) font-mono text-xs"
                 />
               </div>
-              <Button type="submit" size="sm" disabled={mintDisabled} status={minting ? "loading" : undefined}>
+              <Button
+                type="submit"
+                size="sm"
+                className="h-7.5"
+                disabled={mintDisabled}
+                status={minting ? "loading" : undefined}
+              >
                 {minting ? t(locale, "workspace.mcpTokensMinting") : t(locale, "workspace.mcpTokensMintAction")}
               </Button>
               {mintError !== null ? (
@@ -522,20 +533,21 @@ export function WorkspaceMcpTokensRow({
 
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h4 className="text-sm font-medium text-(--text-primary)">
+              <h4 className="text-xs font-medium text-(--text-secondary)">
                 {t(locale, "workspace.mcpTokensListHeading")}
               </h4>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={listLoading}
-                onClick={() => void loadTokens()}
-              >
-                {tokens !== null
-                  ? t(locale, "workspace.mcpTokensRefreshAction")
-                  : t(locale, "workspace.mcpTokensLoadAction")}
-              </Button>
+              {tokens !== null ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7.5"
+                  disabled={listLoading}
+                  onClick={() => void loadTokens()}
+                >
+                  {t(locale, "workspace.mcpTokensRefreshAction")}
+                </Button>
+              ) : null}
             </div>
             {listLoading ? (
               <p role="status" className="text-xs text-(--text-muted)">
@@ -567,7 +579,7 @@ export function WorkspaceMcpTokensRow({
               tokens.length === 0 ? (
                 <p className="text-xs text-(--text-muted)">{t(locale, "workspace.mcpTokensEmpty")}</p>
               ) : (
-                <ul className="flex flex-col divide-y divide-(--border-subtle) border-y border-(--border-subtle)">
+                <ul className="flex flex-col gap-1.5 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card) p-2">
                   {tokens.map((token) => {
                     const active = token.revokedAt === null;
                     const confirming = confirmingId === token.id;
@@ -575,7 +587,7 @@ export function WorkspaceMcpTokensRow({
                       <li
                         key={token.id}
                         data-token-id={token.id}
-                        className="flex flex-col gap-2 py-3"
+                        className="flex flex-col gap-2 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) px-3 py-2"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="text-sm font-medium text-(--text-primary)">{token.label}</span>
@@ -610,37 +622,40 @@ export function WorkspaceMcpTokensRow({
                         </dl>
                         {active ? (
                           confirming ? (
-                            <div className="flex flex-col gap-2">
-                              <p className="text-xs text-(--text-muted)">
+                            <div className="flex flex-wrap items-center justify-end gap-2">
+                              <p className="w-full text-xs text-(--text-muted)">
                                 {t(locale, "workspace.mcpTokensRevokeConfirmHint", { label: token.label })}
                               </p>
                               <div className="flex flex-wrap items-center gap-2">
                                 <Button
                                   type="button"
-                                  variant="destructive-outline"
-                                  size="sm"
-                                  disabled={revokingId !== null}
-                                  onClick={() => void revoke(token)}
-                                >
-                                  {t(locale, "workspace.mcpTokensRevokeConfirm")}
-                                </Button>
-                                <Button
-                                  type="button"
                                   variant="outline"
                                   size="sm"
+                                  className="h-7.5"
                                   disabled={revokingId !== null}
                                   onClick={() => setConfirmingId(null)}
                                 >
                                   {t(locale, "workspace.mcpTokensRevokeCancel")}
                                 </Button>
+                                <Button
+                                  type="button"
+                                  variant="destructive"
+                                  size="sm"
+                                  className="h-7.5"
+                                  disabled={revokingId !== null}
+                                  onClick={() => void revoke(token)}
+                                >
+                                  {t(locale, "workspace.mcpTokensRevokeConfirm")}
+                                </Button>
                               </div>
                             </div>
                           ) : (
-                            <div>
+                            <div className="flex justify-end">
                               <Button
                                 type="button"
-                                variant="outline"
+                                variant="destructive"
                                 size="sm"
+                                className="h-7.5"
                                 onClick={() => {
                                   setConfirmingId(token.id);
                                   setRevokeError(null);

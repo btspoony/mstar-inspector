@@ -76,7 +76,7 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
         }
 
         const sidebar = document.querySelector('[data-slot="sidebar"][data-collapsed]');
-        const hasBreadcrumb = view === "queue-detail" || view === "settings-members";
+        const hasBreadcrumb = view === "queue-detail";
         expect(sidebar?.getAttribute("data-collapsed")).toBe(view === "sidebar-collapsed" ? "true" : "false");
         if (hasBreadcrumb) {
           expect(document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent?.trim()).toBeTruthy();

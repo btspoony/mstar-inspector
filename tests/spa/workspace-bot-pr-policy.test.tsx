@@ -559,7 +559,7 @@ describe("workspace rerun badge SettingsRow", () => {
 
       await click(win, row().querySelector('[data-slot="settings-row-edit"]'));
       const editorBox = row().querySelector('[data-slot="settings-row-editor"]');
-      expect(editorBox?.className).toContain("bg-(--surface-inset)");
+      expect(editorBox?.className).toContain("bg-(--surface-recessed)");
       expect(checkbox()?.checked).toBe(false);
       await click(win, checkbox());
       expect(checkbox()?.checked).toBe(true);

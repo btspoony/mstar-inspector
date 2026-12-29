@@ -354,7 +354,7 @@ function onboardingBoot(slug: string, role: "owner" | "admin" | "member"): SpaBo
 }
 
 describe("PrQueuePage zero-repository onboarding", () => {
-  test("0 targets + admin renders only the Morning Star Inspector 3-step card with a /repos CTA (en and zh_CN)", async () => {
+  test("0 targets + admin keeps PageHeader above a centered Dawn Brass 3-step card with GitHub CTA (en and zh_CN)", async () => {
     for (const locale of ["en", "zh_CN"] as const) {
       clearQueryCache();
       const slug = `zero-admin-${locale}`;
@@ -372,13 +372,14 @@ describe("PrQueuePage zero-repository onboarding", () => {
         expect(card).not.toBeNull();
         expect(card?.textContent).toContain("Morning Star Inspector");
         expect(card?.textContent).not.toContain("mstar-inspector");
-        expect(card?.querySelector("h1")?.textContent).toBe(t(locale, "pullRequests.zeroRepoTitle"));
+        expect(card?.querySelector("h2")?.textContent).toBe(t(locale, "pullRequests.zeroRepoTitle"));
         expect(card?.querySelectorAll("ol li").length).toBe(3);
         const stepNumbers = [...(card?.querySelectorAll('[data-slot="zero-repo-step-number"]') ?? [])];
         expect(stepNumbers).toHaveLength(3);
         for (const stepNumber of stepNumbers) {
+          // Accent foreground keeps >= 4.5:1 contrast on the recessed step cell in light theme.
           expect(stepNumber.className).toContain("text-(--tone-accent-fg)");
-          expect(stepNumber.className).not.toContain("brand-mark-gold");
+          expect(stepNumber.className).not.toContain("text-(--brand-mark-gold)");
         }
         for (const key of [
           "zeroRepoStepApp",
@@ -394,10 +395,14 @@ describe("PrQueuePage zero-repository onboarding", () => {
         expect(cta?.getAttribute("href")).toBe(`/dashboard/${slug}/repos`);
         expect(cta?.textContent?.trim()).toBe(t(locale, "pullRequests.zeroRepoCta"));
         expect(cta?.textContent).toContain("GitHub App");
+        expect(cta?.querySelector("svg")).not.toBeNull();
         expect(card?.querySelector('[data-slot="zero-repo-readonly-notice"]')).toBeNull();
 
-        // Redundant 0-count filter bar, duplicate empty box and 0-count header summary are hidden.
-        expect(container.querySelector('[data-slot="page-header"]')).toBeNull();
+        // PageHeader stays; redundant 0-count filter bar and duplicate empty box are hidden.
+        const header = container.querySelector('[data-slot="page-header"]');
+        expect(header).not.toBeNull();
+        expect(header?.querySelector("h1")?.textContent).toBe(t(locale, "pullRequests.queueTitle"));
+        expect(header?.textContent).not.toContain(t(locale, "pullRequests.zeroRepoTitle"));
         expect(container.querySelector('[data-slot="pr-queue-stream"]')).toBeNull();
         expect(container.querySelector("[data-filter]")).toBeNull();
         expect(container.querySelectorAll('[data-slot="filter-count"]').length).toBe(0);
@@ -440,7 +445,9 @@ describe("PrQueuePage zero-repository onboarding", () => {
       expect(notice?.textContent).toContain(t("en", "pullRequests.zeroRepoReadonlyBody"));
       expect(container.querySelector('[data-slot="pr-queue-stream"]')).toBeNull();
       expect(container.querySelector("[data-filter]")).toBeNull();
-      expect(container.querySelector('[data-slot="page-header"]')).toBeNull();
+      const header = container.querySelector('[data-slot="page-header"]');
+      expect(header).not.toBeNull();
+      expect(header?.querySelector("h1")?.textContent).toBe(t("en", "pullRequests.queueTitle"));
       expect(container.textContent ?? "").not.toContain(t("en", "pullRequests.emptyTitle"));
       expect(container.textContent ?? "").not.toContain(t("en", "pullRequests.forbiddenTitle"));
       expect(container.querySelector('a[href*="tab=settings"]')).toBeNull();

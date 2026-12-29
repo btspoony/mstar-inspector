@@ -399,6 +399,42 @@ describe("AccountMenu avatar popover", () => {
     expect(content()).toBeNull();
   });
 
+  test("CommandPalette language switch submits the always-mounted locale form while the account menu is closed", async () => {
+    const { win } = await mountNode(
+      createElement(Layout, {
+        boot: baseBoot({ locale: "en" }),
+        pathname: "/dashboard/acme/prs",
+        flash: null,
+        children: createElement("p", null, "body"),
+      }),
+      "http://localhost/dashboard/acme/prs",
+    );
+    const form = win.document.querySelector('header form[action="/dashboard/locale"]') as unknown as HTMLFormElement | null;
+    expect(form).not.toBeNull();
+    expect(form?.className).toContain("hidden");
+    expect(win.document.querySelector('[data-slot="account-menu-content"]')).toBeNull();
+    let submitted = 0;
+    const guard = (event: Event) => {
+      submitted += 1;
+      event.preventDefault();
+    };
+    form!.addEventListener("submit", guard);
+
+    await keydown(win, win, "k", { ctrlKey: true });
+    await settle(4);
+    const field = win.document.querySelector('[role="dialog"] input') as HTMLInputElement | null;
+    const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setValue?.call(field, "language");
+      field?.dispatchEvent(new win.Event("input", { bubbles: true }) as never);
+    });
+    await settle(4);
+    await keydown(win, field!, "Enter");
+    await settle(6);
+    expect(submitted).toBe(1);
+    form!.removeEventListener("submit", guard);
+  });
+
   test("Layout topbar drops bare account text and top-level logout link in favor of AccountMenu", async () => {
     const { win } = await mountNode(
       createElement(Layout, { boot: baseBoot({ locale: "en" }), pathname: "/dashboard/acme/prs", flash: null, children: createElement("p", null, "body") }),

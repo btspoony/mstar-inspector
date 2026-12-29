@@ -197,6 +197,9 @@ function SidebarNavBody({
   const pillModel = useTopUpPillModel(onNavigate);
   const groups: Array<{ id: string; label: string | null; items: SidebarModel["items"] }> =
     model.groups ?? [{ id: "all", label: null, items: model.items }];
+  const brandWords = model.brand.trim().split(/\s+/);
+  const brandTitle = brandWords.length > 1 ? brandWords.slice(0, -1).join(" ") : model.brand;
+  const brandSub = brandWords.length > 1 ? brandWords[brandWords.length - 1] : "";
   return (
     <>
       <SidebarHeader className={`border-b border-sidebar-border ${collapsed ? "p-2" : "p-3"}`}>
@@ -212,8 +215,13 @@ function SidebarNavBody({
           onFocus={() => prefetchDestination(model.brandHref)}
         >
           <Logo />
-          <span className={collapsed ? "sr-only tracking-tight" : "truncate text-sm font-semibold tracking-tight"}>
-            {model.brand}
+          <span className={collapsed ? "sr-only" : "flex min-w-0 flex-col leading-tight"}>
+            <span className="truncate text-sm font-semibold tracking-tight">{brandTitle}</span>
+            {brandSub !== "" ? (
+              <span className="truncate text-(length:--typo-label-12-size) tracking-(--typo-label-12-tracking) text-(--text-faint) uppercase">
+                {brandSub}
+              </span>
+            ) : null}
           </span>
         </a>
       </SidebarHeader>
@@ -231,13 +239,15 @@ function SidebarNavBody({
                   const Icon = NAV_ICONS[item.href.split("/").pop() as keyof typeof NAV_ICONS];
                   const reviewingCount = model.reviewingCount ?? 0;
                   const showReviewingCount = item.href.endsWith("/prs") && reviewingCount > 0;
+                  const reposCount = model.reposCount ?? 0;
+                  const showReposCount = item.href.endsWith("/repos") && reposCount > 0;
                   return (
                     <SidebarMenuItem key={item.href}>
                       <SidebarMenuButton
                         asChild
                         isActive={item.current}
                         tooltip={item.label}
-                        className={`relative data-[active=true]:before:absolute data-[active=true]:before:left-0 data-[active=true]:before:top-1.5 data-[active=true]:before:bottom-1.5 data-[active=true]:before:w-0.5 data-[active=true]:before:rounded-full data-[active=true]:before:bg-(--tone-accent-fg) data-[active=true]:bg-(--surface-raised) data-[active=true]:text-(--tone-accent-fg) ${collapsed ? "justify-center" : ""}`}
+                        className={`relative data-[active=true]:before:absolute data-[active=true]:before:-left-2 data-[active=true]:before:top-1.5 data-[active=true]:before:bottom-1.5 data-[active=true]:before:w-0.5 data-[active=true]:before:rounded-full data-[active=true]:before:bg-(--brand-mark-gold) data-[active=true]:bg-(--surface-raised) data-[active=true]:text-(--text-primary) data-[active=true]:shadow-[inset_0_0_0_1px_var(--border-default)] ${collapsed ? "justify-center" : ""}`}
                       >
                         <a
                           href={item.href}
@@ -257,10 +267,21 @@ function SidebarNavBody({
                               className={
                                 collapsed
                                   ? "absolute top-0.5 right-0.5 inline-flex min-w-4 items-center justify-center rounded-(--radius-pill) bg-(--tone-accent-solid) px-1 font-mono text-xs leading-tight text-(--on-brand) tabular-nums"
-                                  : "ml-auto text-xs tabular-nums text-(--tone-accent-fg)"
+                                  : "ml-auto font-mono text-xs tabular-nums text-(--text-muted)"
                               }
                             >
                               {reviewingCount}
+                            </span>
+                          ) : showReposCount ? (
+                            <span
+                              data-slot="nav-repos-count"
+                              className={
+                                collapsed
+                                  ? "absolute top-0.5 right-0.5 inline-flex min-w-4 items-center justify-center rounded-(--radius-pill) bg-(--surface-inset) px-1 font-mono text-xs leading-tight text-(--text-secondary) tabular-nums"
+                                  : "ml-auto font-mono text-xs tabular-nums text-(--text-muted)"
+                              }
+                            >
+                              {reposCount}
                             </span>
                           ) : null}
                         </a>
@@ -340,7 +361,7 @@ export function AppSidebar({ model, collapsed = false }: { model: SidebarModel; 
       collapsible="none"
       data-collapsed={collapsed ? "true" : "false"}
       data-state={collapsed ? "collapsed" : "expanded"}
-      className={`h-full max-md:hidden shrink-0 overflow-hidden transition-[width] duration-(--duration-base) ease-(--ease-in-out) ${collapsed ? "w-14" : "w-56"}`}
+      className={`h-full max-md:hidden shrink-0 overflow-hidden transition-[width] duration-(--duration-base) ease-(--ease-in-out) ${collapsed ? "w-14" : ""}`}
       role="navigation"
       aria-label={model.navLabel}
     >

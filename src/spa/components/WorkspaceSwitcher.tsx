@@ -118,17 +118,17 @@ export function WorkspaceSwitcher({
             variant="outline"
             size="sm"
             title={current?.name ?? model.label}
-            className="h-auto min-h-(--control-h-sm) w-full max-w-full min-w-0 shrink whitespace-normal py-1"
+            className="h-auto min-h-7 w-full max-w-full min-w-0 shrink gap-1.5 rounded-md border-(--border-subtle) bg-(--surface-card) px-2 py-1 text-(length:--typo-label-12-size) font-semibold whitespace-normal hover:border-(--border-default)"
           >
             <span
               data-slot="workspace-switcher-name"
               title={current?.name ?? model.label}
-              className="min-w-0 flex-1 break-words text-left text-xs leading-tight sm:text-sm"
+              className="min-w-0 flex-1 text-left text-(length:--typo-label-12-size) leading-tight font-semibold break-words"
             >
               {current?.name ?? model.label}
             </span>
             {plan === undefined ? null : (
-              <span className="hidden shrink-0 rounded-full border border-(--tone-accent-border) px-1.5 text-xs text-(--tone-accent-fg) sm:inline-flex">
+              <span className="hidden shrink-0 rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) px-1 text-(length:--typo-label-12-size) text-(--tone-accent-fg) sm:inline-flex">
                 {planPillLabel(locale, currentMembership?.planId ?? "", plan)}
               </span>
             )}
@@ -152,7 +152,7 @@ export function WorkspaceSwitcher({
                   {optionMembership === undefined ? null : (
                     <span
                       data-slot="workspace-plan-pill"
-                      className="ml-auto shrink-0 rounded-full border border-(--tone-accent-border) px-1.5 text-xs text-(--tone-accent-fg)"
+                      className="ml-auto shrink-0 rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) px-1 text-(length:--typo-label-12-size) text-(--tone-accent-fg)"
                     >
                       {planPillLabel(locale, optionMembership.planId, optionMembership.plan)}
                     </span>

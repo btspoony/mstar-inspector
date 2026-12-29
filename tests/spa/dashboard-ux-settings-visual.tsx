@@ -776,20 +776,9 @@ function HarnessController({ config }: { config: DashboardUxSettingsConfig }) {
   useEffect(() => {
     let stopped = false;
     let configClicks = 0;
-    let mcpLoads = 0;
     let timer = 0;
     const tick = () => {
       if (stopped) return;
-      if (config.view === "settings-mcp" && mcpLoads < 3) {
-        const panel = document.querySelector('[data-slot="workspace-mcp-panel"]');
-        const loadButton = [...(panel?.querySelectorAll("button") ?? [])].find(
-          (button) => button.textContent?.trim() === t(config.locale, "workspace.mcpTokensLoadAction"),
-        );
-        if (loadButton !== undefined && loadButton instanceof HTMLButtonElement && !loadButton.disabled) {
-          mcpLoads += 1;
-          loadButton.click();
-        }
-      }
       if (config.view === "bot-detail" && configClicks < 6) {
         const trigger = [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find(
           (node) => node.textContent?.trim() === t(config.locale, "botDetail.tab.config"),

@@ -1562,7 +1562,7 @@ describe("WorkspacePlanUsage — p1 parity", () => {
     }
   });
 
-  test("Free and Pro plan tab ends with the explanatory Billing-tab note without mounting Billing or fetching records", async () => {
+  test("Free and Pro plan tab omit the architecture Billing-tab note and end with usage breakdown", async () => {
     for (const locale of ["en", "zh_CN"] as const) {
       for (const planId of ["free", "pro"]) {
         const view = await mount({
@@ -1572,12 +1572,8 @@ describe("WorkspacePlanUsage — p1 parity", () => {
         });
         try {
           const root = view.node.querySelector('[data-slot="plan-usage"]');
-          const note = [...(root?.querySelectorAll("p") ?? [])].find(
-            (p) => p.textContent === COMPACT_NOTE[locale],
-          );
-          expect(note).toBeDefined();
-          expect(root?.lastElementChild?.textContent).toBe(COMPACT_NOTE[locale]);
-          expect(note?.querySelectorAll("a, button")).toHaveLength(0);
+          expect(view.text()).not.toContain(COMPACT_NOTE[locale]);
+          expect(root?.lastElementChild?.getAttribute("data-slot")).toBe("plan-usage-breakdown");
           expect(view.node.querySelector("a")).toBeNull();
           expect(view.text()).not.toContain(t(locale, "workspace.billingLotsEmpty"));
           expect(view.text()).not.toContain(t(locale, "workspace.billingLedgerHeading"));
@@ -1701,6 +1697,9 @@ describe("Plan & Usage Top-Up AllowanceCard and inline notice CTAs", () => {
           );
           expect(cardCtas.length, `${item.planId} ${item.tier} AllowanceCard Top-Up CTA (${locale})`).toBeGreaterThanOrEqual(1);
           expect(allowanceCard!.querySelectorAll('[role="progressbar"]')).toHaveLength(1);
+          const fill = allowanceCard!.querySelector('[data-slot="plan-usage-progress-fill"]');
+          expect(fill).not.toBeNull();
+          expect(fill!.className).toContain("bg-(--brand-mark-gold)");
 
           if (item.tier !== "healthy") {
             const outsideCtas = [...view.node.querySelectorAll("button")].filter(

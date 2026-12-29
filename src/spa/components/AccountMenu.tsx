@@ -1,4 +1,4 @@
-import { LogOut } from "lucide-react";
+import { Languages, LogOut } from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -7,15 +7,20 @@ import {
 } from "@design-system";
 import { t, type Locale } from "../../i18n";
 import { clearQueryCache } from "../query-cache";
+import { rememberLocaleChoice } from "../locale-sync";
 
 export function AccountMenu({
   locale,
   login,
   name,
+  languageLabel,
+  languageTarget,
 }: {
   locale: Locale;
   login: string;
   name: string | null;
+  languageLabel?: string;
+  languageTarget?: Locale;
 }) {
   const displayName = name !== null && name.trim() !== "" ? name : login;
   const initials = login.slice(0, 2).toUpperCase();
@@ -42,6 +47,26 @@ export function AccountMenu({
           <div className="truncate text-sm font-semibold text-(--text-primary)">{displayName}</div>
           <div className="truncate text-xs text-(--text-muted)">@{login}</div>
         </div>
+        {languageLabel !== undefined && languageTarget !== undefined ? (
+          <form
+            className="m-0"
+            method="post"
+            action="/dashboard/locale"
+            onSubmit={() => rememberLocaleChoice(languageTarget)}
+          >
+            <input type="hidden" name="locale" value={languageTarget} />
+            <DropdownMenuItem asChild>
+              <button
+                type="submit"
+                data-slot="account-menu-language"
+                className="flex w-full items-center gap-2"
+              >
+                <Languages aria-hidden="true" />
+                <span>{languageLabel}</span>
+              </button>
+            </DropdownMenuItem>
+          </form>
+        ) : null}
         <DropdownMenuItem asChild>
           <a
             href="/dashboard/logout"

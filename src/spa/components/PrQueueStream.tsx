@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { GitMerge, GitPullRequest, GitPullRequestClosed, RefreshCw } from "lucide-react";
+import { RefreshCw, Search } from "lucide-react";
 import { t } from "../../i18n";
 import type { Locale } from "../../i18n";
 import { Button, Input, Skeleton, cn } from "@design-system";
@@ -9,11 +9,7 @@ import { formatRelativeTime } from "../relative-time";
 import { ReviewingBadge } from "../pages/ReviewingBadge";
 import { isShortcutSuppressed } from "../shortcuts";
 import { verdictTone } from "../pages/pullRequestDetailModel";
-import {
-  insightsRepoOptions,
-  pullRequestStatePill,
-  type PullRequestRow,
-} from "../pages/data";
+import { insightsRepoOptions, type PullRequestRow } from "../pages/data";
 
 export type PrQueueGroupId = "reviewing" | "attention" | "ready" | "done";
 export type PrQueueStateFilter = "all" | "active" | PrQueueGroupId;
@@ -43,6 +39,10 @@ const GROUP_LABEL_KEY = {
   ready: "pullRequests.groupReady",
   done: "pullRequests.groupDone",
 } as const;
+
+const BG_PILL_BASE =
+  "inline-flex items-center gap-1 rounded-(--radius-pill) border border-(--border-default) px-1.5 py-px text-xs font-medium whitespace-nowrap";
+const NEUTRAL_BG_PILL = cn(BG_PILL_BASE, "bg-(--surface-inset) text-(--text-secondary)");
 
 export function prQueueGroupOf(row: PullRequestRow): PrQueueGroupId {
   if (row.state !== "open") return "done";
@@ -76,12 +76,18 @@ function isButtonTarget(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest("button, a") !== null;
 }
 
-function verdictClass(verdict: string): string {
+function verdictBadgeClass(verdict: string): string {
   const tone = verdictTone(verdict);
-  if (tone === "success") return "text-(--tone-success-fg)";
-  if (tone === "danger") return "text-(--tone-danger-fg)";
-  if (tone === "warn") return "text-(--tone-warn-fg)";
-  return "text-(--text-secondary)";
+  if (tone === "success") {
+    return cn(BG_PILL_BASE, "border-(--tone-success-border) bg-(--tone-success-bg) text-(--tone-success-fg)");
+  }
+  if (tone === "danger") {
+    return cn(BG_PILL_BASE, "border-(--tone-danger-border) bg-(--tone-danger-bg) text-(--tone-danger-fg)");
+  }
+  if (tone === "warn") {
+    return cn(BG_PILL_BASE, "border-(--tone-warn-border) bg-(--tone-warn-bg) text-(--tone-warn-fg)");
+  }
+  return NEUTRAL_BG_PILL;
 }
 
 function verdictLabel(locale: Locale, verdict: string): string {
@@ -105,46 +111,21 @@ function scorePillTone(score: number): { tone: "success" | "warn" | "danger"; cl
     return {
       tone: "success",
       className:
-        "inline-flex min-w-8 shrink-0 items-center justify-center rounded-md border border-(--tone-success-border) bg-(--tone-success-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-success-fg) tabular-nums",
+        "inline-flex h-6 min-w-9 shrink-0 items-center justify-center rounded-md border border-(--tone-success-border) bg-(--tone-success-bg) px-1.5 font-mono text-xs font-bold text-(--tone-success-fg) tabular-nums",
     };
   }
   if (score >= 60) {
     return {
       tone: "warn",
       className:
-        "inline-flex min-w-8 shrink-0 items-center justify-center rounded-md border border-(--tone-warn-border) bg-(--tone-warn-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-warn-fg) tabular-nums",
+        "inline-flex h-6 min-w-9 shrink-0 items-center justify-center rounded-md border border-(--tone-warn-border) bg-(--tone-warn-bg) px-1.5 font-mono text-xs font-bold text-(--tone-warn-fg) tabular-nums",
     };
   }
   return {
     tone: "danger",
     className:
-      "inline-flex min-w-8 shrink-0 items-center justify-center rounded-md border border-(--tone-danger-border) bg-(--tone-danger-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-danger-fg) tabular-nums",
+      "inline-flex h-6 min-w-9 shrink-0 items-center justify-center rounded-md border border-(--tone-danger-border) bg-(--tone-danger-bg) px-1.5 font-mono text-xs font-bold text-(--tone-danger-fg) tabular-nums",
   };
-}
-
-function confidenceLabel(
-  locale: Locale,
-  review: NonNullable<PullRequestRow["latest_review"]>,
-): string | null {
-  const pct =
-    typeof review.confidence_pct === "number" && Number.isFinite(review.confidence_pct)
-      ? review.confidence_pct
-      : null;
-  const rawTier = typeof review.confidence_tier === "string" ? review.confidence_tier.trim() : "";
-  const normalizedTier = rawTier.toLowerCase();
-  const tier =
-    rawTier === ""
-      ? ""
-      : normalizedTier === "high"
-        ? t(locale, "pullRequests.confidenceTierHigh")
-        : normalizedTier === "mid" || normalizedTier === "medium"
-          ? t(locale, "pullRequests.confidenceTierMid")
-          : normalizedTier === "low"
-            ? t(locale, "pullRequests.confidenceTierLow")
-            : rawTier;
-  if (pct === null && tier === "") return null;
-  if (pct === null) return tier;
-  return tier === "" ? `${pct}%` : `${tier} · ${pct}%`;
 }
 
 export function PrQueueStream({
@@ -158,6 +139,7 @@ export function PrQueueStream({
   refreshing,
   loading,
   suppressResults = false,
+  hideRepoFilter = false,
 }: {
   locale: Locale;
   rows: readonly PullRequestRow[];
@@ -169,6 +151,7 @@ export function PrQueueStream({
   refreshing: boolean;
   loading: boolean;
   suppressResults?: boolean;
+  hideRepoFilter?: boolean;
 }) {
   const [stateFilter, setStateFilter] = useState<PrQueueStateFilter>("all");
   const [query, setQuery] = useState("");
@@ -201,8 +184,8 @@ export function PrQueueStream({
   const groups = groupPrQueueRows(visibleRows);
   const flatRows = groups.flatMap((group) => group.rows);
   const activeIndex = flatRows.findIndex((row) => rowKey(row) === activeKey);
-  const effectiveActiveKey =
-    activeIndex >= 0 ? activeKey : flatRows[0] === undefined ? null : rowKey(flatRows[0]);
+  // Only keyboard navigation highlights a row; no pre-highlight before the first key.
+  const effectiveActiveKey = activeIndex >= 0 ? activeKey : null;
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -222,8 +205,9 @@ export function PrQueueStream({
           event.target instanceof Element
             ? event.target.closest("[data-row-key]")?.getAttribute("data-row-key")
             : null;
-        const target =
-          flatRows.find((row) => rowKey(row) === (focusedRowKey ?? effectiveActiveKey)) ?? flatRows[0];
+        const targetKey = focusedRowKey ?? effectiveActiveKey;
+        if (targetKey === null) return;
+        const target = flatRows.find((row) => rowKey(row) === targetKey);
         if (target !== undefined) {
           event.preventDefault();
           onOpen(target);
@@ -262,12 +246,12 @@ export function PrQueueStream({
 
   return (
     <div data-slot="pr-queue-stream" data-overflow-probe className="flex min-w-0 flex-col gap-4">
-      <div data-overflow-probe className="flex flex-wrap items-center justify-between gap-3">
+      <div data-overflow-probe className="flex flex-wrap items-center justify-between gap-2.5">
         {suppressResults ? null : (
           <div
             role="group"
             aria-label={t(locale, "pullRequests.columnState")}
-            className="flex flex-wrap items-center gap-1.5"
+            className="flex flex-wrap items-center gap-1"
           >
             {STATE_FILTERS.map((id) => (
               <button
@@ -277,10 +261,10 @@ export function PrQueueStream({
                 aria-pressed={stateFilter === id}
                 onClick={() => setStateFilter(id)}
                 className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full border border-transparent px-2.5 py-1 text-xs transition-colors duration-(--duration-fast) ease-(--ease-in-out) hover:text-(--text-primary)",
+                  "inline-flex items-center gap-1.5 rounded-md border border-(--border-subtle) px-2 py-1 text-xs whitespace-nowrap transition-colors duration-(--duration-fast) ease-(--ease-in-out)",
                   stateFilter === id
-                    ? "border-(--border-default) bg-(--surface-raised) font-medium text-(--text-primary)"
-                    : "text-(--text-muted)",
+                    ? "border-(--border-strong) bg-(--surface-raised) font-medium text-(--text-primary)"
+                    : "text-(--text-muted) hover:border-(--border-default) hover:text-(--text-primary)",
                 )}
               >
                 <span>{t(locale, FILTER_LABEL_KEY[id])}</span>
@@ -297,27 +281,35 @@ export function PrQueueStream({
               <span className="hidden text-xs text-(--text-faint) 2xl:inline">
                 {t(locale, "pullRequests.kbdHint")}
               </span>
-              <Input
-                ref={searchInputRef}
-                type="search"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                placeholder={t(locale, "pullRequests.searchPlaceholder")}
-                aria-label={t(locale, "pullRequests.searchPlaceholder")}
-                className="w-64 max-w-full"
-              />
+              <div className="relative">
+                <Search
+                  aria-hidden="true"
+                  className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-(--text-faint)"
+                />
+                <Input
+                  ref={searchInputRef}
+                  type="search"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder={t(locale, "pullRequests.searchPlaceholder")}
+                  aria-label={t(locale, "pullRequests.searchPlaceholder")}
+                  className="h-7.5 w-48 max-w-full bg-(--surface-recessed) pl-8 text-xs md:text-xs"
+                />
+              </div>
             </>
           )}
-          <SearchableCombobox
-            locale={locale}
-            options={repoOptions}
-            value={repoFilter}
-            onChange={onRepoFilterChange}
-            allLabel={t(locale, "pullRequests.filterRepoAll")}
-            ariaLabel={t(locale, "pullRequests.filterRepo")}
-            placeholder={t(locale, "pullRequests.filterRepoAll")}
-            className="w-56 max-w-full"
-          />
+          {hideRepoFilter ? null : (
+            <SearchableCombobox
+              locale={locale}
+              options={repoOptions}
+              value={repoFilter}
+              onChange={onRepoFilterChange}
+              allLabel={t(locale, "pullRequests.filterRepoAll")}
+              ariaLabel={t(locale, "pullRequests.filterRepo")}
+              placeholder={t(locale, "pullRequests.filterRepoAll")}
+              className="w-52 max-w-full"
+            />
+          )}
           {onRefresh === undefined ? null : (
             <Button
               type="button"
@@ -338,242 +330,269 @@ export function PrQueueStream({
           <span className="sr-only">{t(locale, "common.loading")}</span>
           <div aria-hidden="true" className="flex flex-col gap-2">
             {Array.from({ length: 4 }, (_, index) => (
-              <Skeleton key={index} className="h-10 w-full rounded-md" />
+              <Skeleton key={index} className="h-14 w-full rounded-(--radius-control)" />
             ))}
           </div>
         </div>
       ) : groups.length === 0 ? (
-        <EmptyState title={t(locale, "pullRequests.emptyTitle")} />
+        rows.length === 0 && repoFilter === "" && normalizedQuery === "" && stateFilter === "all" ? (
+          <EmptyState title={t(locale, "pullRequests.emptyTitle")} />
+        ) : (
+          <div className="rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card) p-8 text-center text-sm text-(--text-muted)">
+            {t(locale, "pullRequests.noMatchTitle")}
+          </div>
+        )
       ) : (
         groups.map((group) => {
           const groupLabel = t(locale, GROUP_LABEL_KEY[group.id]);
           return (
             <section
               key={group.id}
-              role="table"
               data-group={group.id}
               aria-label={groupLabel}
-              className="flex min-w-0 flex-col"
+              className="flex min-w-0 flex-col gap-2"
             >
-              <div className="flex items-center gap-2 border-b border-(--border-subtle) px-2 py-1.5 text-xs font-semibold text-(--text-muted)">
+              <div className="flex items-center gap-2 px-0.5 text-xs font-semibold tracking-wide text-(--text-muted) uppercase">
+                {group.id === "reviewing" ? (
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 shrink-0 animate-pulse rounded-full bg-(--tone-warn-fg) motion-reduce:animate-none"
+                  />
+                ) : null}
                 <span>{groupLabel}</span>
-                <span className="font-mono font-normal tabular-nums text-(--text-faint)">
+                <span className="font-mono font-normal normal-case tabular-nums text-(--text-faint)">
                   {group.rows.length}
                 </span>
               </div>
-              <div role="rowgroup" aria-label={groupLabel} className="flex min-w-0 flex-col">
-                {group.rows.map((row) => {
-                  const key = rowKey(row);
-                  const isActive = key === effectiveActiveKey;
-                  const isLive = row.reviewing.state === "live";
-                  const isUnknown = row.reviewing.state === "unknown";
-                  const pill = pullRequestStatePill(locale, row.state);
-                  const StateIcon =
-                    row.state === "merged"
-                      ? GitMerge
-                      : row.state === "closed"
-                        ? GitPullRequestClosed
-                        : GitPullRequest;
-                  const verdict = row.latest_review?.verdict ?? "";
-                  const round = row.latest_review?.round ?? null;
-                  const score = row.latest_review?.score;
-                  const hasScore = typeof score === "number" && Number.isFinite(score);
-                  const scorePill = hasScore ? scorePillTone(score) : null;
-                  const confidenceText =
-                    row.latest_review === null ? null : confidenceLabel(locale, row.latest_review);
-                  const severity = row.latest_review?.severity_counts ?? null;
-                  const severityParts: Array<{
-                    key: string;
-                    title: string;
-                    value: number;
-                    textClass: string;
-                    dotClass: string;
-                  }> = [];
-                  if (severity !== null) {
-                    if (typeof severity.must_fix === "number" && severity.must_fix > 0) {
-                      severityParts.push({
-                        key: "must_fix",
-                        title: t(locale, "pullRequests.severityMustFix"),
-                        value: severity.must_fix,
-                        textClass: "text-(--tone-danger-fg)",
-                        dotClass: "bg-(--tone-danger-fg)",
-                      });
+              <div
+                role="table"
+                aria-label={groupLabel}
+                className="flex min-w-0 flex-col overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)"
+              >
+                <div role="rowgroup" aria-label={groupLabel} className="flex min-w-0 flex-col">
+                  {group.rows.map((row) => {
+                    const key = rowKey(row);
+                    const isActive = key === effectiveActiveKey;
+                    const isLive = row.state === "open" && row.reviewing.state === "live";
+                    const isUnknown = row.reviewing.state === "unknown";
+                    const verdict = row.latest_review?.verdict ?? "";
+                    const round = row.latest_review?.round ?? null;
+                    const score = row.latest_review?.score;
+                    const hasScore = typeof score === "number" && Number.isFinite(score);
+                    const scorePill = hasScore ? scorePillTone(score) : null;
+                    const severity = row.latest_review?.severity_counts ?? null;
+                    const severityParts: Array<{
+                      key: string;
+                      title: string;
+                      value: number;
+                      dotClass: string;
+                    }> = [];
+                    if (severity !== null) {
+                      if (typeof severity.must_fix === "number" && severity.must_fix > 0) {
+                        severityParts.push({
+                          key: "must_fix",
+                          title: t(locale, "pullRequests.severityMustFix"),
+                          value: severity.must_fix,
+                          dotClass: "bg-(--chart-4)",
+                        });
+                      }
+                      if (typeof severity.should_fix === "number" && severity.should_fix > 0) {
+                        severityParts.push({
+                          key: "should_fix",
+                          title: t(locale, "pullRequests.severityShouldFix"),
+                          value: severity.should_fix,
+                          dotClass: "bg-(--chart-3)",
+                        });
+                      }
+                      if (typeof severity.may_fix === "number" && severity.may_fix > 0) {
+                        severityParts.push({
+                          key: "may_fix",
+                          title: t(locale, "pullRequests.severityMayFix"),
+                          value: severity.may_fix,
+                          dotClass: "bg-(--chart-6)",
+                        });
+                      }
+                      if (typeof severity.nit === "number" && severity.nit > 0) {
+                        severityParts.push({
+                          key: "nit",
+                          title: t(locale, "pullRequests.severityNit"),
+                          value: severity.nit,
+                          dotClass: "bg-(--chart-5)",
+                        });
+                      }
                     }
-                    if (typeof severity.should_fix === "number" && severity.should_fix > 0) {
-                      severityParts.push({
-                        key: "should_fix",
-                        title: t(locale, "pullRequests.severityShouldFix"),
-                        value: severity.should_fix,
-                        textClass: "text-(--tone-warn-fg)",
-                        dotClass: "bg-(--tone-warn-fg)",
-                      });
-                    }
-                    if (typeof severity.may_fix === "number" && severity.may_fix > 0) {
-                      severityParts.push({
-                        key: "may_fix",
-                        title: t(locale, "pullRequests.severityMayFix"),
-                        value: severity.may_fix,
-                        textClass: "text-(--text-secondary)",
-                        dotClass: "bg-(--chart-6-mark)",
-                      });
-                    }
-                    if (typeof severity.nit === "number" && severity.nit > 0) {
-                      severityParts.push({
-                        key: "nit",
-                        title: t(locale, "pullRequests.severityNit"),
-                        value: severity.nit,
-                        textClass: "text-(--text-muted)",
-                        dotClass: "border border-(--text-muted)",
-                      });
-                    }
-                  }
-                  return (
-                    <div
-                      key={key}
-                      id={`pr-queue-row-${encodeURIComponent(key)}`}
-                      ref={(node) => {
-                        if (node === null) rowElements.current.delete(key);
-                        else rowElements.current.set(key, node);
-                      }}
-                      role="row"
-                      data-row-key={key}
-                      data-active={isActive ? "true" : "false"}
-                      aria-selected={isActive}
-                      data-overflow-probe
-                      tabIndex={-1}
-                      onClick={() => {
-                        setActiveKey(key);
-                        onOpen(row);
-                      }}
-                      className={cn(
-                        "flex min-w-0 cursor-pointer flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-b border-(--border-subtle) px-2 py-2 transition-colors duration-(--duration-fast) ease-(--ease-in-out) hover:bg-(--surface-raised)",
-                        isActive ? "bg-(--surface-raised)" : "",
-                      )}
-                    >
+                    const author =
+                      typeof row.author_login === "string" && row.author_login.trim() !== ""
+                        ? row.author_login.trim()
+                        : null;
+                    const metaSeparator = (
+                      <span aria-hidden="true" className="text-(--text-faint)">
+                        ·
+                      </span>
+                    );
+                    return (
                       <div
-                        data-slot="queue-zone-pr"
-                        className="flex min-w-0 w-full items-start gap-2 xl:w-auto xl:flex-1"
+                        key={key}
+                        id={`pr-queue-row-${encodeURIComponent(key)}`}
+                        ref={(node) => {
+                          if (node === null) rowElements.current.delete(key);
+                          else rowElements.current.set(key, node);
+                        }}
+                        role="row"
+                        data-row-key={key}
+                        data-active={isActive ? "true" : "false"}
+                        aria-selected={isActive}
+                        data-overflow-probe
+                        tabIndex={-1}
+                        onClick={() => {
+                          setActiveKey(key);
+                          onOpen(row);
+                        }}
+                        className={cn(
+                          "flex min-w-0 cursor-pointer flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-(--border-subtle) px-3.5 py-2.5 transition-colors duration-(--duration-fast) ease-(--ease-in-out) last:border-b-0 hover:bg-(--surface-raised)",
+                          isActive ? "bg-(--surface-raised)" : "",
+                        )}
                       >
-                        <span
-                          data-slot="queue-state-icon"
-                          title={pill.label}
-                          className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center text-(--text-muted)"
-                        >
-                          <StateIcon aria-hidden="true" className="size-3.5" />
-                          <span className="sr-only">{pill.label}</span>
-                        </span>
-                        <div className="flex min-w-0 flex-1 flex-col gap-1">
+                        <div data-slot="queue-zone-pr" className="flex min-w-0 flex-1 flex-col">
                           <div
                             data-slot="queue-line-1"
-                            className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1"
+                            className="flex min-w-0 flex-wrap items-center gap-1.5"
                           >
-                            <span className="min-w-0 break-words font-mono text-xs text-(--text-muted) tabular-nums">
-                              {`${row.owner}/${row.repo} #${row.number}`}
+                            <span className="shrink-0 font-mono text-xs text-(--text-faint) tabular-nums">
+                              {`#${row.number}`}
                             </span>
-                            {isLive || isUnknown ? (
-                              <span
-                                data-slot="queue-inline-reviewing"
-                                className="inline-flex min-w-0 max-w-full items-center gap-1.5"
-                              >
-                                {isLive ? (
-                                  <span
-                                    aria-hidden="true"
-                                    className="size-1.5 shrink-0 animate-pulse rounded-full bg-(--tone-accent-fg) motion-reduce:animate-none"
-                                  />
-                                ) : null}
-                                <ReviewingBadge locale={locale} reviewing={row.reviewing} />
-                              </span>
-                            ) : null}
-                          </div>
-                          <div data-slot="queue-line-2" className="min-w-0 w-full">
                             <button
                               type="button"
                               onClick={(event) => {
                                 event.stopPropagation();
                                 onOpen(row);
                               }}
-                              className="block w-full break-words text-left text-sm font-medium text-(--text-primary) hover:underline"
+                              className="min-w-0 break-words text-left text-sm font-medium text-(--text-primary) hover:underline"
                             >
                               {row.title}
                             </button>
+                            {isLive ? (
+                              <span
+                                data-slot="queue-reverify"
+                                className={cn(BG_PILL_BASE, "border-(--tone-warn-border) bg-(--tone-warn-bg) text-(--tone-warn-fg)")}
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="size-1.5 shrink-0 animate-pulse rounded-full bg-(--tone-warn-fg) motion-reduce:animate-none"
+                                />
+                                {t(locale, "pullRequests.reverifyBadge")}
+                              </span>
+                            ) : null}
+                            {row.state === "merged" ? (
+                              <span
+                                data-slot="queue-merged"
+                                className={cn(BG_PILL_BASE, "border-(--tone-accent-border) bg-(--tone-accent-bg) text-(--tone-accent-fg)")}
+                              >
+                                {t(locale, "pullRequests.mergedBadge")}
+                              </span>
+                            ) : null}
+                            {row.state === "closed" ? (
+                              <span
+                                data-slot="queue-closed"
+                                className={NEUTRAL_BG_PILL}
+                              >
+                                {t(locale, "pullRequests.state.closed")}
+                              </span>
+                            ) : null}
+                            {isUnknown ? (
+                              <span data-slot="queue-inline-reviewing" className="inline-flex min-w-0 max-w-full items-center">
+                                <ReviewingBadge locale={locale} reviewing={row.reviewing} />
+                              </span>
+                            ) : null}
+                          </div>
+                          <div
+                            data-slot="queue-line-2"
+                            className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-(--text-muted)"
+                          >
+                            <span className="min-w-0 break-words">{`${row.owner}/${row.repo}`}</span>
+                            {row.head_sha !== "" ? (
+                              <>
+                                {metaSeparator}
+                                <span className="font-mono tabular-nums">{row.head_sha.slice(0, 7)}</span>
+                              </>
+                            ) : null}
+                            {author !== null ? (
+                              <>
+                                {metaSeparator}
+                                <span className="break-all">{`@${author}`}</span>
+                              </>
+                            ) : null}
+                            {metaSeparator}
+                            <span
+                              data-slot="queue-zone-time"
+                              title={row.last_seen_at}
+                              className="min-w-0 tabular-nums"
+                            >
+                              {formatRelativeTime(row.last_seen_at, locale)}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                          <div
+                            data-slot="queue-zone-summary"
+                            className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs"
+                          >
+                            {hasScore && scorePill !== null ? (
+                              <span
+                                data-slot="queue-score"
+                                data-tone={scorePill.tone}
+                                title={t(locale, "pullRequests.scoreLabel")}
+                                className={scorePill.className}
+                              >
+                                {score}
+                              </span>
+                            ) : null}
+                            <span
+                              data-slot="queue-verdict"
+                              className={verdictBadgeClass(verdict)}
+                            >
+                              {verdictLabel(locale, verdict)}
+                            </span>
+                            {round !== null ? (
+                              <span data-slot="queue-round" className={`${NEUTRAL_BG_PILL} font-mono tabular-nums`}>
+                                {`R${round}`}
+                              </span>
+                            ) : null}
+                            {row.failure_count > 0 ? (
+                              <span
+                                data-slot="queue-failures"
+                                title={t(locale, "pullRequests.columnFailures")}
+                                className={cn(BG_PILL_BASE, "border-(--tone-danger-border) bg-(--tone-danger-bg) font-mono tabular-nums text-(--tone-danger-fg)")}
+                              >
+                                {t(locale, "pullRequests.failureCountBadge", { count: row.failure_count })}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div data-slot="queue-zone-severity" className="flex min-w-0 items-center">
+                            {severityParts.length > 0 ? (
+                              <span
+                                data-slot="queue-severity"
+                                className="flex items-center gap-2 font-mono text-xs whitespace-nowrap tabular-nums text-(--text-secondary)"
+                              >
+                                {severityParts.map((part) => (
+                                  <span
+                                    key={part.key}
+                                    data-severity={part.key}
+                                    title={part.title}
+                                    className="inline-flex items-center gap-1"
+                                  >
+                                    <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", part.dotClass)} />
+                                    {part.value}
+                                  </span>
+                                ))}
+                              </span>
+                            ) : null}
                           </div>
                         </div>
                       </div>
-                      <div
-                        data-slot="queue-zone-summary"
-                        className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs"
-                      >
-                        {hasScore && scorePill !== null ? (
-                          <span
-                            data-slot="queue-score"
-                            data-tone={scorePill.tone}
-                            title={t(locale, "pullRequests.scoreLabel")}
-                            className={scorePill.className}
-                          >
-                            {score}
-                          </span>
-                        ) : null}
-                        {confidenceText !== null ? (
-                          <span
-                            data-slot="queue-confidence"
-                            title={t(locale, "pullRequests.confidenceLabel")}
-                            className="inline-flex max-w-full shrink-0 items-center rounded-md border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs text-(--text-muted) tabular-nums"
-                          >
-                            {confidenceText}
-                          </span>
-                        ) : null}
-                        <span
-                          data-slot="queue-verdict"
-                          className={cn("text-xs font-medium", verdictClass(verdict))}
-                        >
-                          {verdictLabel(locale, verdict)}
-                        </span>
-                        {round !== null ? (
-                          <span data-slot="queue-round" className="shrink-0 font-mono text-xs text-(--text-muted) tabular-nums">
-                            {`R${round}`}
-                          </span>
-                        ) : null}
-                        {row.failure_count > 0 ? (
-                          <span
-                            data-slot="queue-failures"
-                            title={t(locale, "pullRequests.columnFailures")}
-                            className="shrink-0 whitespace-nowrap font-mono text-xs font-medium text-(--tone-danger-fg)"
-                          >
-                            {t(locale, "pullRequests.failureCountBadge", { count: row.failure_count })}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div data-slot="queue-zone-severity" className="flex min-w-0 shrink-0 items-center">
-                        <span data-slot="queue-severity" className="flex items-center gap-2 font-mono text-xs whitespace-nowrap tabular-nums">
-                          {severityParts.length > 0 ? (
-                            severityParts.map((part) => (
-                              <span
-                                key={part.key}
-                                data-severity={part.key}
-                                title={part.title}
-                                className={cn("inline-flex items-center gap-1", part.textClass)}
-                              >
-                                <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", part.dotClass)} />
-                                {part.value}
-                              </span>
-                            ))
-                          ) : (
-                            <span aria-hidden="true" className="text-(--text-faint)">
-                              —
-                            </span>
-                          )}
-                        </span>
-                      </div>
-                      <span
-                        data-slot="queue-zone-time"
-                        title={row.last_seen_at}
-                        className="ml-auto min-w-0 shrink-0 text-right font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums xl:ml-0"
-                      >
-                        {formatRelativeTime(row.last_seen_at, locale)}
-                      </span>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
             </section>
           );

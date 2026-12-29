@@ -61,7 +61,7 @@ export function WorkspaceDefaultsTab({
         aria-label={t(locale, "workspace.reviewPolicyGroupDefaults")}
         className="flex flex-col"
       >
-        <div className="border-b border-(--border-subtle) py-3">
+        <div className="pb-2">
           <h2 className="text-sm font-semibold text-(--text-primary)">
             {t(locale, "workspace.reviewPolicyGroupDefaults")}
           </h2>

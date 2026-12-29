@@ -394,12 +394,17 @@ describe("Atelier Stream rendering and toolbar", () => {
 });
 
 describe("Atelier Stream keyboard triage and field honesty", () => {
-  test("j/k move highlight and Enter opens the highlighted row", async () => {
+  test("no pre-highlight before keyboard; j/k move highlight and Enter opens the highlighted row", async () => {
     const opened: PullRequestRow[] = [];
     const { container, win, unmount } = await mountView(
       createElement(PrQueueStream, renderStreamProps({ onOpen: (r: PullRequestRow) => opened.push(r) })),
     );
     try {
+      expect(activeKeys(container)).toEqual([]);
+      await keydown(win, win, "Enter");
+      expect(opened).toEqual([]);
+
+      await keydown(win, win, "j");
       expect(activeKeys(container)).toEqual([rowKey(LIVE)]);
       await keydown(win, win, "j");
       expect(activeKeys(container)).toEqual([rowKey(BLOCKED)]);
@@ -430,6 +435,8 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       expect(blockedEl.id).toBeTruthy();
       expect(liveEl.id).not.toBe(blockedEl.id);
 
+      await keydown(win, win, "j");
+      expect(win.document.activeElement === (liveEl as unknown)).toBe(true);
       await keydown(win, win, "j");
       expect(win.document.activeElement === (blockedEl as unknown)).toBe(true);
       expect(blockedEl.getAttribute("aria-selected")).toBe("true");
@@ -472,6 +479,8 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       expect(dotEl.id).not.toBe(dashEl.id);
 
       await keydown(win, win, "j");
+      expect(win.document.activeElement === (dotEl as unknown)).toBe(true);
+      await keydown(win, win, "j");
       expect(win.document.activeElement === (dashEl as unknown)).toBe(true);
       await keydown(win, dashEl, "Enter");
       expect(opened).toEqual([dashRepo]);
@@ -507,23 +516,23 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
         await keydown(win, target, "j");
         await keydown(win, target, "Enter");
       }
-      expect(activeKeys(container)).toEqual([rowKey(LIVE)]);
+      expect(activeKeys(container)).toEqual([]);
       expect(opened).toEqual([]);
 
       await keydown(win, win, "j", { metaKey: true });
-      expect(activeKeys(container)).toEqual([rowKey(LIVE)]);
+      expect(activeKeys(container)).toEqual([]);
 
       const dialog = doc.createElement("div");
       dialog.setAttribute("role", "dialog");
       doc.body.appendChild(dialog);
       await keydown(win, win, "j");
       await keydown(win, win, "Enter");
-      expect(activeKeys(container)).toEqual([rowKey(LIVE)]);
+      expect(activeKeys(container)).toEqual([]);
       expect(opened).toEqual([]);
       dialog.remove();
 
       await keydown(win, win, "j");
-      expect(activeKeys(container)).toEqual([rowKey(BLOCKED)]);
+      expect(activeKeys(container)).toEqual([rowKey(LIVE)]);
     } finally {
       await unmount();
     }
@@ -574,12 +583,14 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
     }
   });
 
-  test("row exposes queue-line-1/queue-line-2 with title on its own wrapping line separate from the pulse pill", () => {
+  test("p1 row hierarchy: line 1 #N + title + inline pills, line 2 muted repo · sha7 · @author · time", () => {
+    const withAuthor = { ...BLOCKED, head_sha: "a4c9f12abcd", author_login: "dana" };
+    const mergedAuthored = { ...MERGED_NEEDS_FIXES, author_login: "mika", head_sha: "deadbeef123" };
     const markup = renderToStaticMarkup(
-      createElement(PrQueueStream, renderStreamProps({ rows: [LIVE, OPEN_UNKNOWN, BLOCKED] })),
+      createElement(PrQueueStream, renderStreamProps({ rows: [LIVE, OPEN_UNKNOWN, withAuthor, mergedAuthored] })),
     );
     return withMarkup(markup, (container) => {
-      for (const item of [LIVE, OPEN_UNKNOWN, BLOCKED]) {
+      for (const item of [LIVE, OPEN_UNKNOWN, withAuthor, mergedAuthored]) {
         const rowEl = container.querySelector(`[data-row-key="${rowKey(item)}"]`) as HTMLElement;
         expect(rowEl).not.toBeNull();
         const line1 = rowEl.querySelector('[data-slot="queue-line-1"]') as HTMLElement;
@@ -587,27 +598,70 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
         expect(line1).not.toBeNull();
         expect(line2).not.toBeNull();
         expect(line1.className).toContain("flex-wrap");
-        expect(line1.querySelector('[data-slot="queue-inline-reviewing"]') !== null).toBe(
-          item === LIVE || item === OPEN_UNKNOWN,
-        );
-
-        const titleButton = line2.querySelector("button") as HTMLButtonElement;
+        expect(line1.textContent).toContain(`#${item.number}`);
+        expect(line1.textContent).not.toContain(item.repo);
+        const titleButton = line1.querySelector("button") as HTMLButtonElement;
         expect(titleButton).not.toBeNull();
         expect(titleButton.textContent).toBe(item.title);
-        expect(line1.contains(titleButton)).toBe(false);
-        expect(titleButton.className).toContain("w-full");
-        expect(titleButton.className).toContain("break-words");
-        expect(titleButton.className).not.toContain("truncate");
-        expect(titleButton.className).not.toContain("overflow-hidden");
+        expect(line2.contains(titleButton)).toBe(false);
+
+        // Line 2 meta: owner/repo · head_sha(7) · @author · relative time.
+        expect(line2.textContent).toContain(`${item.owner}/${item.repo}`);
+        if (item.head_sha !== "") {
+          expect(line2.textContent).toContain(item.head_sha.slice(0, 7));
+        }
+        if (item.author_login) expect(line2.textContent).toContain(`@${item.author_login}`);
+        else expect(line2.textContent).not.toContain("@");
+        expect(line2.querySelector('[data-slot="queue-zone-time"]')).not.toBeNull();
       }
+      expect(container.querySelector(`[data-row-key="${rowKey(LIVE)}"] [data-slot="queue-reverify"]`)?.textContent)
+        .toBe(t("en", "pullRequests.reverifyBadge"));
+      expect(container.querySelector(`[data-row-key="${rowKey(withAuthor)}"] [data-slot="queue-reverify"]`)).toBeNull();
+      expect(container.querySelector(`[data-row-key="${rowKey(mergedAuthored)}"] [data-slot="queue-merged"]`)?.textContent)
+        .toBe(t("en", "pullRequests.mergedBadge"));
+      expect(container.querySelector(`[data-row-key="${rowKey(OPEN_UNKNOWN)}"] [data-slot="queue-inline-reviewing"]`)).not.toBeNull();
+      expect(container.querySelector('[data-slot="queue-confidence"]')).toBeNull();
     });
   });
 
-  test("4-zone compact row: state icon + ref/title/pill, verdict/R/score/失败×N, non-zero severity digits, right time", () => {
+  test("groups render in .pn rounded cards with uppercase borderless headers and amber pulse on Reviewing", () => {
+    const markup = renderToStaticMarkup(
+      createElement(PrQueueStream, renderStreamProps({ rows: FOUR_GROUP_ROWS })),
+    );
+    return withMarkup(markup, (container) => {
+      const sections = [...container.querySelectorAll("[data-group]")];
+      expect(sections).toHaveLength(4);
+      for (const section of sections) {
+        const header = section.firstElementChild as HTMLElement;
+        const card = section.querySelector('[role="table"]') as HTMLElement;
+        expect(header.className).toContain("uppercase");
+        expect(header.className).not.toContain("border-b");
+        expect(card.className).toContain("rounded-(--radius-control)");
+        expect(card.className).toContain("border-(--border-subtle)");
+        expect(card.className).toContain("bg-(--surface-card)");
+        expect(card.className).toContain("overflow-hidden");
+      }
+      const reviewingHeader = container.querySelector('[data-group="reviewing"] > div') as HTMLElement;
+      expect(reviewingHeader.querySelector(".animate-pulse.bg-\\(--tone-warn-fg\\), span.animate-pulse")).not.toBeNull();
+      const attentionHeader = container.querySelector('[data-group="attention"] > div') as HTMLElement;
+      expect(attentionHeader.querySelector(".animate-pulse")).toBeNull();
+
+      for (const chip of container.querySelectorAll("[data-filter]")) {
+        expect(chip.className).toContain("rounded-md");
+        expect(chip.className).toContain("border");
+        expect(chip.className).toContain("px-2");
+      }
+      const search = container.querySelector('input[type="search"]') as HTMLElement;
+      expect(search.className).toContain("h-7.5");
+      expect(search.parentElement?.querySelector("svg")).not.toBeNull();
+    });
+  });
+
+  test("right summary uses single .sc score and .bg pills; solid chart severity dots hide when all zero", () => {
     const scoreRow = row({
       number: 71,
       title: "Scored row",
-      latest_review: { verdict: "pass", reviewed_at: NOW, round: 2, score: 91 },
+      latest_review: { verdict: "ship it", reviewed_at: NOW, round: 2, score: 91 },
     });
     const scoreZero = row({
       number: 72,
@@ -624,82 +678,53 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       },
     });
     const markup = renderToStaticMarkup(
-      createElement(PrQueueStream, renderStreamProps({ rows: [LIVE, OPEN_UNKNOWN, BLOCKED, SHIP, FAIL_ONLY, scoreRow, scoreZero, partialSeverity] })),
+      createElement(PrQueueStream, renderStreamProps({ rows: [BLOCKED, scoreRow, scoreZero, partialSeverity] })),
     );
     return withMarkup(markup, (container) => {
       const rowEl = (item: PullRequestRow) =>
         container.querySelector(`[data-row-key="${rowKey(item)}"]`) as HTMLElement;
 
-      // (a) PR zone: state icon + owner/repo #number + title, inline reviewing pill ONLY live/unknown.
-      for (const item of [LIVE, OPEN_UNKNOWN, BLOCKED, SHIP, scoreZero]) {
-        const el = rowEl(item);
-        const prZone = el.querySelector('[data-slot="queue-zone-pr"]') as HTMLElement;
-        expect(prZone).not.toBeNull();
-        expect(prZone.textContent).toContain(`${item.owner}/${item.repo}`);
-        expect(prZone.textContent).toContain(`#${item.number}`);
-        expect(prZone.textContent).toContain(item.title);
-        expect(prZone.querySelector("svg")).not.toBeNull();
+      const verdict = rowEl(BLOCKED).querySelector('[data-slot="queue-verdict"]') as HTMLElement;
+      const round = rowEl(BLOCKED).querySelector('[data-slot="queue-round"]') as HTMLElement;
+      expect(verdict.textContent).toBe("Blocked");
+      expect(verdict.className).toContain("rounded-(--radius-pill)");
+      expect(verdict.className).toContain("border-(--tone-danger-border)");
+      expect(round.textContent).toBe("R3");
+      expect(round.className).toContain("rounded-(--radius-pill)");
+      expect(round.className).toContain("border-(--border-default)");
+
+      for (const [item, score, tone] of [[scoreRow, "91", "success"], [scoreZero, "0", "danger"]] as const) {
+        const scoreEl = rowEl(item).querySelector('[data-slot="queue-score"]') as HTMLElement;
+        expect(scoreEl.textContent).toBe(score);
+        expect(scoreEl.getAttribute("data-tone")).toBe(tone);
+        expect(scoreEl.className).toContain("min-w-9");
+        expect(scoreEl.className).toContain("h-6");
+        expect(scoreEl.className).toContain("font-bold");
+        expect(scoreEl.className).toContain("font-mono");
       }
-      expect(rowEl(LIVE).querySelector('[data-slot="queue-inline-reviewing"]')).not.toBeNull();
-      expect(rowEl(OPEN_UNKNOWN).querySelector('[data-slot="queue-inline-reviewing"]')).not.toBeNull();
-      expect(rowEl(SHIP).querySelector('[data-slot="queue-inline-reviewing"]')).toBeNull();
 
-      // (b) verdict + R{n} + optional score (incl. 0) + 失败 ×N only when failure_count > 0.
-      expect(rowEl(BLOCKED).querySelector('[data-slot="queue-verdict"]')?.textContent).toBe("Blocked");
-      expect(rowEl(BLOCKED).querySelector('[data-slot="queue-round"]')?.textContent).toBe("R3");
-      expect(rowEl(SHIP).querySelector('[data-slot="queue-round"]')).toBeNull();
-      expect(rowEl(scoreRow).querySelector('[data-slot="queue-score"]')?.textContent).toBe("91");
-      expect(rowEl(scoreZero).querySelector('[data-slot="queue-score"]')?.textContent).toBe("0");
-      expect(rowEl(SHIP).querySelector('[data-slot="queue-score"]')).toBeNull();
-
-      expect(rowEl(SHIP).querySelector('[data-slot="queue-failures"]')).toBeNull();
-      expect(rowEl(BLOCKED).querySelector('[data-slot="queue-failures"]')).toBeNull();
-      expect(rowEl(FAIL_ONLY).querySelector('[data-slot="queue-failures"]')?.textContent).toBe(
-        t("en", "pullRequests.failureCountBadge", { count: 2 }),
-      );
-
-      // Severity: non-zero dot + pure digit only, never 0; all-zero renders quiet —.
       const sevBlocked = rowEl(BLOCKED).querySelector('[data-slot="queue-severity"]') as HTMLElement;
       const sevItems = [...sevBlocked.querySelectorAll<HTMLElement>("[data-severity]")];
-      expect(sevItems.map((el) => el.getAttribute("data-severity"))).toEqual([
-        "must_fix",
-        "should_fix",
-        "may_fix",
-        "nit",
-      ]);
+      expect(sevItems.map((el) => el.getAttribute("data-severity"))).toEqual(["must_fix", "should_fix", "may_fix", "nit"]);
       expect(sevItems.map((el) => el.textContent?.trim())).toEqual(["2", "1", "4", "1"]);
-      for (const item of sevItems) {
-        expect(item.textContent ?? "").toMatch(/^\d+$/);
-        expect(item.querySelector("i, svg, span")).not.toBeNull();
-      }
-      expect(sevItems[0]?.title).toBe(t("en", "pullRequests.severityMustFix"));
-      expect(sevItems[2]?.title).toBe(t("en", "pullRequests.severityMayFix"));
-      expect(sevItems[2]?.querySelector("span")?.className).toContain("bg-(--chart-6-mark)");
-      expect(sevBlocked.textContent).not.toContain("must");
+      const dots = sevItems.map((el) => el.querySelector("span")?.className ?? "");
+      expect(dots[0]).toContain("bg-(--chart-4)");
+      expect(dots[1]).toContain("bg-(--chart-3)");
+      expect(dots[2]).toContain("bg-(--chart-6)");
+      expect(dots[3]).toContain("bg-(--chart-5)");
 
       const sevPartial = rowEl(partialSeverity).querySelector('[data-slot="queue-severity"]') as HTMLElement;
       expect(sevPartial.textContent?.trim()).toBe("5");
-      expect(sevPartial.querySelectorAll("[data-severity]")).toHaveLength(1);
 
-      const sevZero = rowEl(scoreZero).querySelector('[data-slot="queue-severity"]') as HTMLElement;
-      expect(sevZero.querySelector("[data-severity]")).toBeNull();
-      expect(sevZero.textContent?.trim()).toBe("—");
-
-      // (d) right-aligned relative timestamp.
-      const timeZone = rowEl(BLOCKED).querySelector('[data-slot="queue-zone-time"]') as HTMLElement;
-      expect(timeZone).not.toBeNull();
-      expect(timeZone.textContent?.trim().length).toBeGreaterThan(0);
-
-      // No empty state column or zero-filled failures column.
-      expect(container.querySelector('[data-column="state"]')).toBeNull();
-      expect(container.querySelector('[data-column="failures"]')).toBeNull();
-      expect(container.querySelector('[data-column="reviewing"]')).toBeNull();
-      expect(container.textContent).not.toContain("must 0");
-      expect(container.textContent).not.toContain("$");
+      const zeroSevZone = rowEl(scoreZero).querySelector('[data-slot="queue-zone-severity"]') as HTMLElement;
+      expect(zeroSevZone).not.toBeNull();
+      expect(zeroSevZone.querySelector('[data-slot="queue-severity"]')).toBeNull();
+      expect(zeroSevZone.textContent).toBe("");
+      expect(container.querySelector('[data-slot="queue-confidence"]')).toBeNull();
     });
   });
 
-  test("may_fix-only rows render purple dot + digit (never —) and four-class rows keep must/should/may/nit order", () => {
+  test("may_fix-only rows render purple chart-6 dot + digit and never —", () => {
     const mayOnly = row({
       number: 74,
       title: "May fix only",
@@ -720,18 +745,8 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       expect(mayItems[0]?.getAttribute("data-severity")).toBe("may_fix");
       expect(mayItems[0]?.textContent?.trim()).toBe("4");
       expect(mayItems[0]?.title).toBe(t("en", "pullRequests.severityMayFix"));
-      expect(mayItems[0]?.querySelector("span")?.className).toContain("bg-(--chart-6-mark)");
+      expect(mayItems[0]?.querySelector("span")?.className).toContain("bg-(--chart-6)");
       expect(sevMay.textContent).not.toContain("—");
-
-      const sevBlocked = container
-        .querySelector(`[data-row-key="${rowKey(BLOCKED)}"]`)!
-        .querySelectorAll("[data-severity]");
-      expect([...sevBlocked].map((el) => el.getAttribute("data-severity"))).toEqual([
-        "must_fix",
-        "should_fix",
-        "may_fix",
-        "nit",
-      ]);
     });
   });
 
@@ -889,32 +904,24 @@ describe("AC-4 PR Queue hero polish", () => {
     });
   });
 
-  test("confidence pill renders only when confidence_pct or confidence_tier is present", () => {
+  test("single-score contract: confidence fields never render a queue-confidence pill", () => {
     const reviewBase = { verdict: "ship it", reviewed_at: NOW };
     const rows = [
-      row({ number: 920, latest_review: { ...reviewBase, confidence_pct: 92, confidence_tier: "high" } }),
-      row({ number: 921, latest_review: { ...reviewBase, confidence_pct: 0, confidence_tier: "low" } }),
+      row({ number: 920, latest_review: { ...reviewBase, score: 88, confidence_pct: 92, confidence_tier: "high" } }),
+      row({ number: 921, latest_review: { ...reviewBase, score: 55, confidence_pct: 0, confidence_tier: "low" } }),
       row({ number: 922, latest_review: { ...reviewBase, confidence_pct: 88 } }),
       row({ number: 923, latest_review: { ...reviewBase, confidence_tier: "medium" } }),
       row({ number: 924, latest_review: { ...reviewBase } }),
       row({ number: 925, latest_review: null }),
     ];
-    const renderLabels = (locale: "en" | "zh_CN") => {
-      const markup = renderToStaticMarkup(
-        createElement(PrQueueStream, renderStreamProps({ rows, locale })),
-      );
-      return withMarkup(markup, (container) =>
-        [920, 921, 922, 923, 924, 925].map(
-          (number) =>
-            container.querySelector(
-              `[data-row-key="acme/api/${number}"] [data-slot="queue-confidence"]`,
-            )?.textContent ?? null,
-        ),
-      );
-    };
-    return Promise.all([renderLabels("en"), renderLabels("zh_CN")]).then(([en, zh]) => {
-      expect(en).toEqual(["High · 92%", "Low · 0%", "88%", "Medium", null, null]);
-      expect(zh).toEqual(["高 · 92%", "低 · 0%", "88%", "中", null, null]);
+    const markup = renderToStaticMarkup(
+      createElement(PrQueueStream, renderStreamProps({ rows })),
+    );
+    return withMarkup(markup, (container) => {
+      expect(container.querySelector('[data-slot="queue-confidence"]')).toBeNull();
+      expect(container.querySelector('[data-row-key="acme/api/920"] [data-slot="queue-score"]')?.textContent).toBe("88");
+      expect(container.querySelector('[data-row-key="acme/api/921"] [data-slot="queue-score"]')?.textContent).toBe("55");
+      expect(container.querySelector('[data-row-key="acme/api/922"] [data-slot="queue-score"]')).toBeNull();
     });
   });
 
@@ -954,12 +961,8 @@ describe("AC-4 PR Queue hero polish", () => {
       createElement(PrQueueStream, renderStreamProps({ rows })),
     );
     return withMarkup(markup, (container) => {
-      expect(container.querySelector('[data-row-key="acme/api/930"] [data-slot="queue-confidence"]')).not.toBeNull();
-      for (const number of [931, 932, 933, 934, 935, 936]) {
-        expect(
-          container.querySelector(`[data-row-key="acme/api/${number}"] [data-slot="queue-confidence"]`),
-        ).toBeNull();
-      }
+      expect(container.querySelector('[data-slot="queue-confidence"]')).toBeNull();
+      expect(container.querySelector('[data-row-key="acme/api/930"]')).not.toBeNull();
     });
   });
 
@@ -996,12 +999,56 @@ describe("AC-4 PR Queue hero polish", () => {
       expect(rowEl.className).toContain("flex-wrap");
       expect(rowEl.querySelector('[data-slot="queue-zone-summary"]')?.className).toContain("flex-wrap");
       expect(rowEl.querySelector('[data-slot="queue-line-1"]')?.className).toContain("flex-wrap");
-      const titleButton = rowEl.querySelector('[data-slot="queue-line-2"] button') as HTMLButtonElement;
+      const titleButton = rowEl.querySelector('[data-slot="queue-line-1"] button') as HTMLButtonElement;
       expect(titleButton.className).toContain("break-words");
       expect(titleButton.textContent).toBe(longRow.title);
       expect(container.querySelector('[data-slot="pr-queue-stream"]')?.className).toContain("min-w-0");
     } finally {
       await unmount();
+    }
+  });
+
+  test("filter no-match renders localized noMatchTitle (无匹配拉取请求) while unfiltered empty keeps emptyTitle", async () => {
+    const zh = renderToStaticMarkup(
+      createElement(PrQueueStream, renderStreamProps({ rows: [], locale: "zh_CN" })),
+    );
+    await withMarkup(zh, (container) => {
+      expect(container.textContent).toContain(t("zh_CN", "pullRequests.emptyTitle"));
+      expect(container.textContent).not.toContain(t("zh_CN", "pullRequests.noMatchTitle"));
+    });
+
+    const { container, win, unmount } = await mountView(
+      createElement(PrQueueStream, renderStreamProps({ locale: "zh_CN" })),
+    );
+    try {
+      await typeInput(win, container.querySelector('input[type="search"]'), "no-such-pr-zzz");
+      expect(container.textContent).toContain("无匹配拉取请求");
+      expect(container.textContent).not.toContain(t("zh_CN", "pullRequests.emptyTitle"));
+      expect(container.querySelector("[data-row-key]")).toBeNull();
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("hideRepoFilter omits the repository combobox and hides closed magnifier icon", async () => {
+    const { container, win, unmount } = await mountView(
+      createElement(PrQueueStream, renderStreamProps({ hideRepoFilter: true })),
+    );
+    try {
+      expect(container.querySelector('[role="combobox"]')).toBeNull();
+      expect(container.querySelectorAll('input[type="search"]')).toHaveLength(1);
+    } finally {
+      await unmount();
+    }
+
+    const open = await mountView(createElement(PrQueueStream, renderStreamProps()));
+    try {
+      expect(open.container.querySelector('[data-slot="combobox-search-icon"]')).toBeNull();
+      await press(open.win, open.container.querySelector('[role="combobox"]'));
+      expect(open.container.querySelector('[data-slot="combobox-search-icon"]')).not.toBeNull();
+      expect(open.container.querySelector('[data-slot="searchable-combobox"] > div')?.className).toContain("h-7.5");
+    } finally {
+      await open.unmount();
     }
   });
 });

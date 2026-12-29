@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowLeft } from "lucide-react";
 import {
   Button,
   Dialog,
@@ -158,45 +159,59 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
     { key: t(locale, "credits.usedThisMonth"), value: monthValue },
     { key: t(locale, "bots.fieldMounted"), value: String(overview?.mounted_apps.length ?? 0) },
   ];
+  const botsHref = `${base}/bots`;
   const header = (
-    <>
-      <PageHeader
-        title={app.name ?? appDisplayNameOf(app)}
-        description={
-          <span className="flex flex-col gap-1.5">
-            {app.description ? <span>{app.description}</span> : null}
-            <span className="flex flex-wrap items-center gap-2">
-              {overview ? <span className="text-muted-foreground">{overview.provider_workspace}</span> : null}
-              <span className="font-mono text-muted-foreground">{app.id}</span>
-              {archived ? (
-                <StatusBadge tone="neutral">{t(locale, "bots.list.archived")}</StatusBadge>
-              ) : (
-                <StatusBadge tone={shared ? "accent" : "neutral"}>
-                  {t(locale, shared ? "bots.stateShared" : "bots.stateOwn")}
-                </StatusBadge>
-              )}
-            </span>
+    <PageHeader
+      backLink={
+        <a
+          href={botsHref}
+          onClick={(event) => spaClick(botsHref, event)}
+          className="inline-flex w-fit items-center gap-1 text-xs text-(--text-muted) hover:text-(--text-primary)"
+        >
+          <ArrowLeft aria-hidden="true" className="size-3.5" />
+          {t(locale, "botDetail.backToBots")}
+        </a>
+      }
+      title={app.name ?? appDisplayNameOf(app)}
+      description={
+        <span className="flex flex-col gap-1.5">
+          {app.description ? <span>{app.description}</span> : null}
+          <span className="flex flex-wrap items-center gap-2">
+            {overview ? <span className="text-muted-foreground">{overview.provider_workspace}</span> : null}
+            <span className="font-mono text-muted-foreground">{app.id}</span>
+            {archived ? (
+              <StatusBadge tone="neutral" strength="soft">
+                {t(locale, "bots.list.archived")}
+              </StatusBadge>
+            ) : (
+              <StatusBadge tone={shared ? "accent" : "neutral"} strength="soft">
+                {t(locale, shared ? "bots.stateShared" : "bots.stateOwn")}
+              </StatusBadge>
+            )}
           </span>
-        }
-        metrics={<MetricBand metrics={metrics} />}
-      />
-      <div data-slot="bot-default-chain" className="text-sm text-muted-foreground">
-        <span data-slot="bot-default-chain-value">
-          {defaultChain.length === 0
-            ? t(locale, "bots.capabilityChainUnset")
-            : t(locale, "botDetail.defaultChainReadonly", { models: defaultChain.join(" → ") })}
         </span>
-      </div>
-    </>
+      }
+      actions={
+        <StatusBadge tone={archived ? "warn" : "success"} strength="soft">
+          {t(locale, archived ? "bots.list.archived" : "botDetail.statusEnabled")}
+        </StatusBadge>
+      }
+      metrics={<MetricBand metrics={metrics} />}
+    />
   );
   const overviewGrid = (
-    <div data-slot="bot-overview-grid" className="grid grid-cols-1 gap-6 md:grid-cols-2">
-      <div className="flex flex-col gap-6">
+    <div data-slot="bot-overview-grid" className="grid grid-cols-1 items-start gap-3.5 md:grid-cols-2">
+      <div className="flex flex-col gap-3.5">
         <BotUsageSection locale={locale} payload={payload} owned={owned} rpPerCredit={rpPerCredit} />
         <BotMountsSection locale={locale} overview={overview} />
       </div>
-      <div className="flex flex-col gap-6">
-        <BotCapabilitySection locale={locale} payload={payload} namedChains={namedChains} />
+      <div className="flex flex-col gap-3.5">
+        <BotCapabilitySection
+          locale={locale}
+          payload={payload}
+          namedChains={namedChains}
+          defaultChain={defaultChain}
+        />
       </div>
     </div>
   );
@@ -243,15 +258,8 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
               : t(locale, "botDetail.backToOverview")}
           </Button>
         </div>
-        <TabsContent value="overview" forceMount className="flex flex-col gap-6 pt-4">
+        <TabsContent value="overview" forceMount className="pt-4">
           {overviewGrid}
-          <FlowSection title={t(locale, "bots.fieldSharing")}>
-            <p>
-              <StatusBadge tone={shared ? "accent" : "neutral"}>
-                {t(locale, shared ? "bots.stateShared" : "bots.stateOwn")}
-              </StatusBadge>
-            </p>
-          </FlowSection>
         </TabsContent>
         <TabsContent value="config" forceMount className="flex flex-col gap-6 pt-4">
           {configActivated ? (
@@ -295,6 +303,49 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
     </div>
   );
 }
+function BotOverviewCard({
+  title,
+  subtitle,
+  children,
+}: {
+  title: string;
+  subtitle?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section
+      data-slot="bot-overview-card"
+      className="rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card) p-3.5"
+    >
+      <h3 className="mb-1 text-sm font-semibold text-(--text-primary)">{title}</h3>
+      {subtitle ? <p className="mb-2 text-xs text-(--text-muted)">{subtitle}</p> : null}
+      <div className="flex flex-col">{children}</div>
+    </section>
+  );
+}
+function KvRow({
+  label,
+  slot,
+  valueSlot,
+  children,
+}: {
+  label: ReactNode;
+  slot?: string;
+  valueSlot?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      data-slot={slot}
+      className="flex flex-wrap items-center justify-between gap-2 border-b border-(--border-subtle) py-2 text-xs first:pt-0 last:border-b-0 last:pb-0"
+    >
+      <span className="text-(--text-muted)">{label}</span>
+      <span data-slot={valueSlot} className="min-w-0 text-right text-(--text-primary)">
+        {children}
+      </span>
+    </div>
+  );
+}
 function BotUsageSection({
   locale,
   payload,
@@ -321,65 +372,87 @@ function BotUsageSection({
   const remainingValue =
     !owned && !quotaError && cap !== null ? formatCredits(Math.max(0, cap - used), rpPerCredit) : none;
   return (
-    <FlowSection title={t(locale, "botDetail.usage.title")} subtitle={t(locale, "botDetail.usage.utcHint")}>
-      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
-        <dt className="text-muted-foreground">{t(locale, "botDetail.usage.used")}</dt>
-        <dd className="tabular-nums">{overview ? formatCredits(used, rpPerCredit) : none}</dd>
-        <dt className="text-muted-foreground">{t(locale, "botDetail.usage.cap")}</dt>
-        <dd className="tabular-nums">{overview ? capValue : none}</dd>
-        <dt className="text-muted-foreground">{t(locale, "botDetail.usage.remaining")}</dt>
-        <dd className="tabular-nums">{overview ? remainingValue : none}</dd>
-        <dt className="text-muted-foreground">{t(locale, "botDetail.usage.source")}</dt>
-        <dd>{overview?.provider_workspace ?? none}</dd>
-      </dl>
-    </FlowSection>
+    <BotOverviewCard
+      title={t(locale, "botDetail.usage.title")}
+      subtitle={t(locale, "botDetail.usage.utcHint")}
+    >
+      <KvRow label={t(locale, "botDetail.usage.used")}>
+        <span className="font-mono tabular-nums">{overview ? formatCredits(used, rpPerCredit) : none}</span>
+      </KvRow>
+      <KvRow label={t(locale, "botDetail.usage.cap")}>
+        <span className="font-mono tabular-nums">{overview ? capValue : none}</span>
+      </KvRow>
+      <KvRow label={t(locale, "botDetail.usage.remaining")}>
+        <span className="font-mono tabular-nums">{overview ? remainingValue : none}</span>
+      </KvRow>
+      <KvRow label={t(locale, "botDetail.usage.source")}>{overview?.provider_workspace ?? none}</KvRow>
+    </BotOverviewCard>
   );
 }
 function BotCapabilitySection({
   locale,
   payload,
   namedChains,
+  defaultChain,
 }: {
   locale: SpaBoot["locale"];
   payload: BotSettingsPayload;
   namedChains: Array<{ name: string; chain: string[] }>;
+  defaultChain: string[];
 }) {
+  const shared = payload.app.scope === "shared";
   return (
-    <FlowSection title={t(locale, "bots.fieldCapability")}>
-      <ul className="flex flex-col gap-1 text-sm">
-        <li>
-          {t(locale, "bots.fieldMultiplier")}: ×
-          {effectiveMultiplier(payload.app.scope, payload.app.multiplier ?? 1)}
-        </li>
-        {namedChains.map((row) => (
-          <li key={row.name} className="text-muted-foreground">
-            {row.name}: {row.chain.join(", ")}
-          </li>
-        ))}
-      </ul>
-    </FlowSection>
+    <BotOverviewCard title={t(locale, "bots.fieldCapability")}>
+      <KvRow label={t(locale, "bots.fieldMultiplier")} valueSlot="bot-multiplier-value">
+        <span className="font-mono tabular-nums">
+          ×{effectiveMultiplier(payload.app.scope, payload.app.multiplier ?? 1)}
+        </span>
+      </KvRow>
+      <KvRow label={t(locale, "bots.fieldSharing")}>
+        <StatusBadge tone={shared ? "accent" : "neutral"} strength="soft">
+          {t(locale, shared ? "bots.stateShared" : "bots.stateOwn")}
+        </StatusBadge>
+      </KvRow>
+      <KvRow label={t(locale, "settings.defaultChain")} slot="bot-default-chain" valueSlot="bot-default-chain-value">
+        <span className="break-all font-mono">
+          {defaultChain.length === 0 ? t(locale, "bots.capabilityChainUnset") : defaultChain.join(" → ")}
+        </span>
+      </KvRow>
+      {namedChains.map((row) => (
+        <KvRow key={row.name} label={row.name}>
+          <span className="break-all font-mono">{row.chain.join(" → ")}</span>
+        </KvRow>
+      ))}
+    </BotOverviewCard>
   );
 }
 function BotMountsSection({ locale, overview }: { locale: SpaBoot["locale"]; overview: BotOverview | undefined }) {
   return (
-    <FlowSection title={t(locale, "bots.fieldMounted")}>
+    <BotOverviewCard title={t(locale, "bots.fieldMounted")}>
       {overview && overview.mounted_apps.length > 0 ? (
-        <ul className="flex flex-wrap gap-2 text-sm">
-          {overview.mounted_apps.map((mounted) => (
-            <li key={mounted.id}>
-              <a
-                href={`${apiBase()}/apps/${mounted.github_app_id}`}
-                onClick={(event) => spaClick(`${apiBase()}/apps/${mounted.github_app_id}`, event)}
-              >
-                {mounted.name}
-              </a>
-            </li>
-          ))}
-        </ul>
+        overview.mounted_apps.map((mounted) => {
+          const href = `${apiBase()}/apps/${mounted.github_app_id}`;
+          return (
+            <KvRow
+              key={mounted.id}
+              label={
+                <a
+                  href={href}
+                  onClick={(event) => spaClick(href, event)}
+                  className="font-medium text-(--text-primary) hover:underline"
+                >
+                  {mounted.name}
+                </a>
+              }
+            >
+              <span className="font-mono text-(--text-muted)">{mounted.github_app_id}</span>
+            </KvRow>
+          );
+        })
       ) : (
-        <p className="text-sm text-muted-foreground">{t(locale, "bots.mountedNone")}</p>
+        <p className="py-1 text-xs text-(--text-muted)">{t(locale, "bots.mountedNone")}</p>
       )}
-    </FlowSection>
+    </BotOverviewCard>
   );
 }
 function BotProfileEditor({
@@ -485,15 +558,28 @@ function BotArchiveSection({
   }
   return (
     <>
-      <FlowSection title={t(locale, "botDetail.archive.dangerTitle")} subtitle={t(locale, "botDetail.archive.dangerHint")}>
-        <div className="flex items-center gap-3">
-          <Button type="button" variant="destructive-outline" onClick={() => setOpen(true)}>
+      <div
+        data-slot="bot-archive-row"
+        className="grid grid-cols-1 items-start gap-3 border-b border-(--border-subtle) py-3 last:border-b-0 md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)_auto] md:gap-4"
+      >
+        <div className="flex min-w-0 flex-col gap-1">
+          <h3 className="text-sm font-medium text-(--tone-danger-fg)">
+            {t(locale, "botDetail.archive.dangerTitle")}
+          </h3>
+          <p className="text-xs leading-relaxed text-(--text-muted)">
+            {t(locale, "botDetail.archive.dangerHint")}
+          </p>
+        </div>
+        <div className="flex min-w-0 flex-col gap-2">
+          <NoticeRegion notice={notice} />
+          {stale ? <PageNotice kind="warn" message={t(locale, "botDetail.archive.staleAfterArchive")} /> : null}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 md:justify-end">
+          <Button type="button" variant="destructive" size="sm" onClick={() => setOpen(true)}>
             {t(locale, "botDetail.archive.open")}
           </Button>
-          <NoticeRegion notice={notice} />
         </div>
-        {stale ? <PageNotice kind="warn" message={t(locale, "botDetail.archive.staleAfterArchive")} /> : null}
-      </FlowSection>
+      </div>
       <Dialog
         open={open}
         onOpenChange={(next) => {

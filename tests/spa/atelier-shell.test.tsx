@@ -191,7 +191,7 @@ describe("Atelier topbar and grouped sidebar", () => {
   test("44px header, WorkspaceSwitcher accessible name without aria-label override, groups, and queue breadcrumb", async () => {
     const shell = await mountShell({ url: "http://localhost/dashboard/acme/prs" });
     const header = shell.container.querySelector("header");
-    expect(header?.className).toContain("h-11");
+    expect(header?.className).toContain("h-12");
     const trigger = header?.querySelector('[data-slot="dropdown-menu-trigger"]');
     expect(trigger).not.toBeNull();
     expect(trigger?.getAttribute("aria-label")).toBeNull();
@@ -235,14 +235,6 @@ describe("Atelier topbar and grouped sidebar", () => {
     expect(breadcrumbOf(shell)).toBeNull();
 
     await shell.goTo("/dashboard/acme/settings?tab=members");
-    expect(breadcrumbOf(shell)?.textContent).toContain("设置");
-    expect(breadcrumbOf(shell)?.textContent).toContain("成员");
-    const settingsLink = [...(breadcrumbOf(shell)?.querySelectorAll("a") ?? [])].find((a) =>
-      a.textContent?.includes("设置"),
-    );
-    await click(shell.win, settingsLink);
-    await shell.settle();
-    expect(shell.win.location.search).toBe("");
     expect(breadcrumbOf(shell)).toBeNull();
   });
 
@@ -504,10 +496,7 @@ describe("Atelier topbar and grouped sidebar", () => {
     await shell.settle();
 
     expect(new URLSearchParams(shell.win.location.search).get("tab")).toBe("members");
-    expect(breadcrumbText()).toContain(t("zh_CN", "nav.members"));
-    expect(
-      breadcrumbOf(shell)?.querySelector('[aria-current="page"]')?.textContent,
-    ).toBe(t("zh_CN", "nav.members"));
+    expect(breadcrumbOf(shell)).toBeNull();
 
     const usageTab = tabs().find(
       (node) => node.textContent === t("zh_CN", "workspace.usageHeading"),

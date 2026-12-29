@@ -151,7 +151,7 @@ const rowsOf = (root: Element, selector: string) =>
 
 describe("QualityMetricsSection static render", () => {
   for (const locale of ["en", "zh_CN"] as const) {
-    test(`${locale}: renders the four KPI groups and all three populated tables`, async () => {
+    test(`${locale}: renders 4 two-line KPI cards with tooltip details, category bars, .kv reasons and card tables`, async () => {
       const html = renderToStaticMarkup(createElement(QualityMetricsSection, { locale, metrics: METRICS }));
       await withMarkup(html, (container) => {
         const root = container.querySelector('[data-slot="insights-quality"]');
@@ -159,50 +159,102 @@ describe("QualityMetricsSection static render", () => {
 
         const kpis = [...container.querySelectorAll('[data-slot="insights-quality-kpi"]')];
         expect(kpis).toHaveLength(4);
+        // Fallback mode (additive metrics absent): addressed_rate / dismissal_rate / closure / unverifiable.
+        for (const card of kpis) {
+          expect(card.children).toHaveLength(2);
+          expect(card.className).toContain("bg-(--surface-card)");
+          expect(card.className).toContain("border-(--border-subtle)");
+        }
         expect(kpis[0]?.textContent).toContain(t(locale, "insights.quality.addressedRate"));
         expect(kpis[0]?.textContent).toContain("60.0%");
-        expect(kpis[0]?.textContent).toContain("6");
-        expect(kpis[0]?.textContent).toContain("10");
+        expect(kpis[0]?.getAttribute("title")).toContain("10");
+        expect(kpis[0]?.getAttribute("title")).toContain("2.50 Credits");
+        expect(kpis[0]?.getAttribute("title")).toContain("15.00 Credits");
+        expect(kpis[1]?.textContent).toContain(t(locale, "insights.quality.dismissalRate"));
         expect(kpis[1]?.textContent).toContain("20.0%");
+        expect(kpis[2]?.textContent).toContain(t(locale, "insights.quality.recheckTruthfulness"));
         expect(kpis[2]?.textContent).toContain("50.0%");
-        expect(kpis[2]?.textContent).toContain(
+        expect(kpis[2]?.getAttribute("title")).toContain(
           t(locale, "insights.quality.recheckContext", { verified: 5, nonFix: 2, unverifiable: 3 }),
         );
+        expect(kpis[3]?.textContent).toContain(t(locale, "insights.quality.costPerAddressed"));
         expect(kpis[3]?.textContent).toContain("2.50 Credits");
-        expect(kpis[3]?.textContent).toContain("15.00 Credits");
 
-        const reasonsText = kpis[2]?.textContent ?? "";
-        const cIndex = reasonsText.indexOf("c_reason (5)");
-        const aIndex = reasonsText.indexOf("a_reason (2)");
-        const bIndex = reasonsText.indexOf("b_reason (2)");
-        expect(cIndex).toBeGreaterThan(-1);
-        expect(aIndex).toBeGreaterThan(cIndex);
-        expect(bIndex).toBeGreaterThan(aIndex);
-
-        expect(rowsOf(container, '[data-slot="insights-quality-categories"] tbody tr')).toEqual(
-          locale === "zh_CN"
-            ? [
-                ["正确性", "4"],
-                ["性能", "2"],
-              ]
-            : [
-                ["Correctness", "4"],
-                ["Performance", "2"],
-              ],
+        const reasonRows = [...container.querySelectorAll('[data-slot="unverifiable-reason-row"]')].map(
+          (row) => row.textContent,
         );
+        expect(reasonRows[0]).toContain("c_reason");
+        expect(reasonRows[1]).toContain("a_reason");
+        expect(reasonRows[2]).toContain("b_reason");
+
+        // Top categories: horizontal progress bars, not a full-width table.
+        const categories = container.querySelector('[data-slot="insights-quality-categories"]')!;
+        expect(categories.querySelector("table")).toBeNull();
+        const bars = [...categories.querySelectorAll<HTMLElement>('[data-slot="category-bar-fill"]')];
+        expect(bars).toHaveLength(2);
+        expect(bars[0]?.style.width).toBe("100%");
+        expect(bars[1]?.style.width).toBe("50%");
+        expect(categories.textContent).toContain(locale === "zh_CN" ? "正确性" : "Correctness");
+        expect(categories.textContent).toContain(locale === "zh_CN" ? "性能" : "Performance");
+
+        // Right .kv card lists unverifiable_by_reason.
+        expect(container.querySelectorAll('[data-slot="unverifiable-reason-row"]')).toHaveLength(3);
+
+        // Hotspot columns: file | findings | must_fix (fallback open).
         expect(rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr')).toEqual([
-          ["src/a.ts", "5", "3", "2"],
-          ["src/b.ts", "3", "3", "0"],
+          ["src/a.ts", "5", "2"],
+          ["src/b.ts", "3", "0"],
         ]);
         expect(rowsOf(container, '[data-slot="insights-quality-bots"] tbody tr')).toEqual([
           ["bot-a", "4", "6", "15.00 Credits", "2.50 Credits"],
           ["bot-b", "2", "0", "3.00 Credits", "—"],
         ]);
-
+        expect(container.querySelectorAll("table")).toHaveLength(2);
         expect(container.textContent).not.toMatch(/\bRP\b/);
       });
     });
   }
+
+  test("additive metrics switch top 4 cards to median fix cycle, first-pass, closure and unverifiable, and hotspot must_fix wins", async () => {
+    const metrics: QualityMetrics = {
+      ...METRICS,
+      median_fix_cycle_ms: 5_040_000,
+      first_pass_rate: 0.64,
+      first_pass_reviews: 50,
+      first_pass_passed: 32,
+      hotspot_files: [{ file_path: "src/a.ts", repo: "acme/web", total: 5, addressed: 3, open: 2, must_fix: 4 }],
+    };
+    const html = renderToStaticMarkup(
+      createElement(QualityMetricsSection, {
+        locale: "zh_CN",
+        metrics,
+        scope: { kind: "workspace" },
+        repo: "",
+      }),
+    );
+    await withMarkup(html, (container) => {
+      const kpis = [...container.querySelectorAll('[data-slot="insights-quality-kpi"]')];
+      expect(kpis.map((k) => k.children[0]?.textContent)).toEqual([
+        "平均修复周期",
+        "首轮通过率",
+        "复验闭环率",
+        "无法验证",
+      ]);
+      expect(kpis.map((k) => k.children[1]?.textContent)).toEqual(["1.4h", "64.0%", "50.0%", "3"]);
+      expect(kpis[1]?.getAttribute("title")).toContain("32");
+      expect(kpis[1]?.getAttribute("title")).toContain("50");
+      const headers = [...container.querySelectorAll('[data-slot="insights-quality-hotspots"] thead th')].map(
+        (th) => th.textContent,
+      );
+      expect(headers).toEqual(["仓库", "热点文件", "发现数", "必须修复"]);
+      expect(rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr')[0]).toEqual([
+        "acme/web",
+        "src/a.ts",
+        "5",
+        "4",
+      ]);
+    });
+  });
 
   test("quality KPI cells are centered with symmetric horizontal padding", async () => {
     const html = renderToStaticMarkup(createElement(QualityMetricsSection, { locale: "en", metrics: METRICS }));
@@ -221,7 +273,7 @@ describe("QualityMetricsSection static render", () => {
     });
   });
 
-  test("recheck truthfulness renders verified share rate and — for zero denominator", async () => {
+  test("recheck closure renders verified share rate and — for zero denominator with breakdown in tooltip", async () => {
     const partial = renderToStaticMarkup(
       createElement(QualityMetricsSection, {
         locale: "en",
@@ -231,7 +283,7 @@ describe("QualityMetricsSection static render", () => {
     await withMarkup(partial, (container) => {
       const kpi = container.querySelectorAll('[data-slot="insights-quality-kpi"]')[2];
       expect(kpi?.textContent).toContain("50.0%");
-      expect(kpi?.textContent).toContain(
+      expect(kpi?.getAttribute("title")).toContain(
         t("en", "insights.quality.recheckContext", { verified: 3, nonFix: 1, unverifiable: 2 }),
       );
     });
@@ -244,7 +296,7 @@ describe("QualityMetricsSection static render", () => {
       const kpis = container.querySelectorAll('[data-slot="insights-quality-kpi"]');
       expect(kpis).toHaveLength(4);
       expect(kpis[2]?.textContent).toContain("—");
-      expect(kpis[2]?.textContent).toContain(
+      expect(kpis[2]?.getAttribute("title")).toContain(
         t("en", "insights.quality.recheckContext", { verified: 0, nonFix: 0, unverifiable: 0 }),
       );
       const text = container.textContent ?? "";
@@ -264,7 +316,7 @@ describe("QualityMetricsSection static render", () => {
     });
   });
 
-  test("renders Precision KPI and Top False-Positive Categories table when feedback_summary is present", async () => {
+  test("renders Precision badge beside Feedback title and restrained false-positive list when feedback_summary is present", async () => {
     const metrics: QualityMetrics = {
       ...METRICS,
       feedback_summary: {
@@ -283,26 +335,25 @@ describe("QualityMetricsSection static render", () => {
     for (const locale of ["en", "zh_CN"] as const) {
       const html = renderToStaticMarkup(createElement(QualityMetricsSection, { locale, metrics }));
       await withMarkup(html, (container) => {
-        const kpis = container.querySelectorAll('[data-slot="insights-quality-kpi"]');
-        expect(kpis).toHaveLength(5);
-        expect(kpis[4]?.textContent).toContain(t(locale, "insights.quality.precision"));
-        expect(kpis[4]?.textContent).toContain("60.0%");
-        expect(kpis[4]?.textContent).toContain(
+        expect(container.querySelectorAll('[data-slot="insights-quality-kpi"]')).toHaveLength(4);
+        const feedback = container.querySelector('[data-slot="insights-quality-feedback"]')!;
+        expect(feedback.className).toContain("bg-(--surface-card)");
+        const badge = feedback.querySelector('[data-slot="quality-precision-badge"]')!;
+        expect(badge.textContent).toContain(t(locale, "insights.quality.precision"));
+        expect(badge.textContent).toContain("60.0%");
+        expect(badge.getAttribute("title")).toBe(
           t(locale, "insights.quality.precisionContext", { helpful: 6, falsePositive: 4, noisy: 1, intentional: 1 }),
         );
         const section = container.querySelector('[data-slot="insights-quality-false-positive-categories"]');
-        expect(section).not.toBeNull();
         expect(section?.textContent).toContain(t(locale, "insights.quality.falsePositiveHeading"));
-        expect(rowsOf(container, '[data-slot="insights-quality-false-positive-categories"] tbody tr')).toEqual([
-          [locale === "zh_CN" ? "正确性" : "Correctness", "3"],
-          [locale === "zh_CN" ? "其他" : "nit-style", "1"],
-        ]);
-        expect(container.querySelectorAll("table")).toHaveLength(4);
+        expect(section?.textContent).toContain(locale === "zh_CN" ? "正确性" : "Correctness");
+        expect(section?.querySelectorAll('[data-slot="false-positive-row"]')).toHaveLength(2);
+        expect(section?.querySelector("table")).toBeNull();
       });
     }
   });
 
-  test("renders — for null precision_rate and the explicit empty state for zero categories", async () => {
+  test("renders restrained no-data copy and null precision badge when feedback is empty", async () => {
     const metrics: QualityMetrics = {
       ...METRICS,
       feedback_summary: {
@@ -317,12 +368,11 @@ describe("QualityMetricsSection static render", () => {
     };
     const html = renderToStaticMarkup(createElement(QualityMetricsSection, { locale: "en", metrics }));
     await withMarkup(html, (container) => {
-      const kpis = container.querySelectorAll('[data-slot="insights-quality-kpi"]');
-      expect(kpis).toHaveLength(5);
-      expect(kpis[4]?.textContent).toContain("—");
+      expect(container.querySelectorAll('[data-slot="insights-quality-kpi"]')).toHaveLength(4);
+      expect(container.querySelector('[data-slot="quality-precision-badge"]')?.textContent).toContain("—");
       const section = container.querySelector('[data-slot="insights-quality-false-positive-categories"]');
       expect(section?.querySelectorAll("table")).toHaveLength(0);
-      expect(section?.textContent).toContain(t("en", "insights.quality.emptyFalsePositiveCategories"));
+      expect(section?.textContent).toBe(t("en", "insights.quality.emptyFalsePositiveCategories"));
     });
   });
 
@@ -459,7 +509,7 @@ describe("Task 4 quality filters and tables", () => {
       const headers = [...container.querySelectorAll('[data-slot="insights-quality-hotspots"] thead th')].map(
         (th) => th.textContent,
       );
-      expect(headers[0]).toBe("所属仓库");
+      expect(headers[0]).toBe("仓库");
       expect(headers[1]).toBe(t("zh_CN", "insights.quality.file"));
       const rows = rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr');
       expect(rows.map((row) => row.slice(0, 2))).toEqual([
@@ -479,7 +529,7 @@ describe("Task 4 quality filters and tables", () => {
         const headers = [
           ...container.querySelectorAll('[data-slot="insights-quality-hotspots"] thead th'),
         ].map((th) => th.textContent);
-        expect(headers).not.toContain("所属仓库");
+        expect(headers).not.toContain("仓库");
         expect(headers[0]).toBe(t("zh_CN", "insights.quality.file"));
       });
     }
@@ -568,9 +618,12 @@ describe("Task 4 quality filters and tables", () => {
       expect(toolbar?.contains(repoCombo!)).toBe(true);
       expect(Boolean(tablist!.compareDocumentPosition(windowToggle!) & win.Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
-      // Default trends section: only trends KPIs + verdict + 2 CSV charts, no token fetch.
+      // Default trends section: 3 .kp KPI cards, verdict breakdown in hover tooltip, 2 CSV charts, no token fetch.
       expect(container.querySelectorAll('[data-slot="insights-kpi"]')).toHaveLength(3);
-      expect(container.textContent).toContain(t("zh_CN", "insights.verdicts", { line: "approve 4" }));
+      expect(container.textContent).not.toContain("结论：");
+      expect(
+        [...container.querySelectorAll("[title]")].some((el) => (el.getAttribute("title") ?? "").includes("approve 4")),
+      ).toBe(true);
       expect(container.querySelectorAll('[data-slot="chart-csv"]')).toHaveLength(2);
       expect(container.querySelector('[data-slot="insights-quality"]')).toBeNull();
       expect(container.querySelector('[data-slot="token-usage-kpis"]')).toBeNull();

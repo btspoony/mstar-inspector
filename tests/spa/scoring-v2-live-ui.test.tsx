@@ -111,6 +111,7 @@ function renderPrReviews(wireItems: Array<Record<string, unknown>>, locale: Loca
 async function mountAppInsightsWithSummary(
   summaryBody: Record<string, unknown>,
   locale: Locale = "en",
+  section: "trends" | "quality" = "quality",
 ): Promise<{ text: () => string; html: () => string; close: () => Promise<void> }> {
   const { win, cleanup } = installDom("http://localhost/dashboard/ws_one/apps/1");
   const realFetch = globalThis.fetch;
@@ -122,7 +123,7 @@ async function mountAppInsightsWithSummary(
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element);
-  const search: AppDetailSearch = { tab: "settings", window: "30", repo: "", pr: "", section: "trends" };
+  const search: AppDetailSearch = { tab: "settings", window: "30", repo: "", pr: "", section };
   await act(async () => {
     root.render(
       createElement(AppInsightsTab, {
@@ -180,7 +181,7 @@ describe("AC-6 Scoring V2 live UI finishing", () => {
     expect("score" in (parsed?.items[5] ?? {})).toBe(false);
   });
 
-  test("PR detail reviews rows render semantic score + optional confidence pill, preserving 0 and omitting absent fields", async () => {
+  test("PR detail reviews rows render only the single review-score badge and never review-confidence", async () => {
     const base = {
       verdict: "ship it",
       model: "m",
@@ -206,14 +207,13 @@ describe("AC-6 Scoring V2 live UI finishing", () => {
       const r0Score = rows[0]?.querySelector('[data-slot="review-score"]');
       expect(r0Score?.textContent).toBe("0");
       expect(r0Score?.getAttribute("data-tone")).toBe("danger");
-      expect(rows[0]?.querySelector('[data-slot="review-confidence"]')?.textContent).toContain("0%");
+      expect(container.querySelector('[data-slot="review-confidence"]')).toBeNull();
 
       expect(rows[1]?.querySelector('[data-slot="review-score"]')?.textContent).toBe("85");
       expect(rows[1]?.querySelector('[data-slot="review-score"]')?.getAttribute("data-tone")).toBe("success");
-      expect(rows[1]?.querySelector('[data-slot="review-confidence"]')).toBeNull();
 
       expect(rows[2]?.querySelector('[data-slot="review-score"]')?.getAttribute("data-tone")).toBe("warn");
-      expect(rows[2]?.querySelector('[data-slot="review-confidence"]')?.textContent).toContain("72%");
+      expect(container.textContent).not.toContain("72%");
 
       expect(rows[3]?.querySelector('[data-slot="review-scores"]')).toBeNull();
       expect(rows[3]?.querySelector('[data-slot="review-score"]')).toBeNull();
@@ -338,19 +338,28 @@ describe("AC-6 Scoring V2 live UI finishing", () => {
     }
   });
 
-  test("AppInsightsTab renders Calibration summary only when data.calibration is present, with Beta/Calibrated and N/A dimensions", async () => {
+  test("AppInsightsTab renders Calibration summary on Tab 2 bottom only when data.calibration is present, collapsed by default", async () => {
     const without = await mountAppInsightsWithSummary(SUMMARY, "en");
     expect(without.html()).not.toContain('data-slot="insights-calibration"');
     expect(without.text()).not.toContain("Avg delivery score");
     await without.close();
 
+    const onTrends = await mountAppInsightsWithSummary(
+      { ...SUMMARY, calibration: WIRE_CALIBRATION },
+      "en",
+      "trends",
+    );
+    expect(onTrends.html()).not.toContain('data-slot="insights-calibration"');
+    await onTrends.close();
+
     const withCalibration = await mountAppInsightsWithSummary(
       { ...SUMMARY, calibration: WIRE_CALIBRATION },
       "en",
+      "quality",
     );
     try {
-      const section = withCalibration.html();
-      expect(section).toContain('data-slot="insights-calibration"');
+      const html = withCalibration.html();
+      expect(html).toContain('data-slot="insights-calibration"');
       const text = withCalibration.text();
       expect(text).toContain("Avg delivery score");
       expect(text).toContain("86");
@@ -366,6 +375,8 @@ describe("AC-6 Scoring V2 live UI finishing", () => {
       expect(text).toContain(t("en", "pullRequests.dimensionVerificationHygiene"));
       expect(text).toContain("N/A");
       expect(text).not.toContain("NaN");
+      expect(html).toContain('data-slot="calibration-details"');
+      expect(html).toMatch(/data-slot="calibration-details"[^>]*hidden/);
     } finally {
       await withCalibration.close();
     }
@@ -409,34 +420,26 @@ describe("AC-6 Scoring V2 live UI finishing", () => {
     });
   });
 
-  test("Quality KPI subtitles keep each · segment unbreakable so 之 / 证 never orphan on their own line", async () => {
+  test("Quality KPI cards stay two-line with breakdowns in hover tooltips instead of multi-line context walls", async () => {
     for (const locale of ["zh_CN", "en"] as const) {
       const html = renderToStaticMarkup(createElement(QualityMetricsSection, { locale, metrics: METRICS }));
       await withMarkup(html, (container) => {
         const kpis = [...container.querySelectorAll('[data-slot="insights-quality-kpi"]')];
-        expect(kpis).toHaveLength(5);
-        const contexts = kpis.map((kpi) => kpi.querySelector('[data-slot="insights-quality-kpi-context"]'));
-        expect(contexts.every((el) => el !== null && el.className.includes("text-pretty"))).toBe(true);
+        expect(kpis).toHaveLength(4);
+        expect(container.querySelectorAll('[data-slot="insights-quality-kpi-context"]')).toHaveLength(0);
+        for (const kpi of kpis) expect(kpi.children).toHaveLength(2);
 
-        const recheck = contexts[2]!;
-        expect(recheck.textContent).toBe(
+        const recheckTip = kpis[2]?.getAttribute("title");
+        expect(recheckTip).toBe(
           t(locale, "insights.quality.recheckContext", { verified: 5, nonFix: 2, unverifiable: 3 }),
         );
-        const precision = contexts[4]!;
-        expect(precision.textContent).toBe(
+        expect(recheckTip?.endsWith(locale === "zh_CN" ? "无法验证" : "unverifiable")).toBe(true);
+
+        const badge = container.querySelector('[data-slot="quality-precision-badge"]');
+        expect(badge?.getAttribute("title")).toBe(
           t(locale, "insights.quality.precisionContext", { helpful: 6, falsePositive: 4, noisy: 1, intentional: 1 }),
         );
-
-        for (const [ctx, expectedLast] of [
-          [recheck, locale === "zh_CN" ? "无法验证" : "unverifiable"],
-          [precision, locale === "zh_CN" ? "有意为之" : "intentional"],
-        ] as const) {
-          const segments = [...ctx.querySelectorAll("span")];
-          expect(segments.every((seg) => seg.className.includes("whitespace-nowrap"))).toBe(true);
-          const last = segments[segments.length - 1];
-          expect(last?.textContent?.endsWith(expectedLast)).toBe(true);
-          expect(segments.some((seg) => seg.textContent === "之" || seg.textContent === "证")).toBe(false);
-        }
+        expect(badge?.getAttribute("title")?.endsWith(locale === "zh_CN" ? "有意为之" : "intentional")).toBe(true);
       });
     }
   });

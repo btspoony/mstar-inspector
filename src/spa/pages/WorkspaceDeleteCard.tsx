@@ -137,21 +137,37 @@ export function WorkspaceDeleteCard({
   }
 
   return (
-    <FlowSection title={t(locale, "workspace.deleteHeading")} subtitle={t(locale, "workspace.deleteDescription")}>
-      <Button
-        type="button"
-        variant="destructive-outline"
-        className="w-fit"
-        disabled={busy}
-        onClick={() => {
-          setTyped("");
-          setNotice(null);
-          setOpen(true);
-        }}
-      >
-        {t(locale, "workspace.deleteButton")}
-      </Button>
-      <NoticeRegion notice={notice} />
+    <div
+      data-slot="workspace-delete-row"
+      className="grid grid-cols-1 items-start gap-3 py-3 md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)_auto] md:gap-4"
+    >
+      <div className="flex min-w-0 flex-col gap-1">
+        <h3 className="text-sm font-medium text-(--tone-danger-fg)">
+          {t(locale, "workspace.deleteHeading")}
+        </h3>
+        <p className="text-xs leading-relaxed text-(--text-muted)">
+          {t(locale, "workspace.deleteDescription")}
+        </p>
+      </div>
+      <div className="flex min-w-0 flex-col gap-2">
+        <NoticeRegion notice={notice} />
+      </div>
+      <div className="flex flex-wrap items-center gap-2 md:justify-end">
+        <Button
+          type="button"
+          variant="destructive"
+          size="sm"
+          className="w-fit"
+          disabled={busy}
+          onClick={() => {
+            setTyped("");
+            setNotice(null);
+            setOpen(true);
+          }}
+        >
+          {t(locale, "workspace.deleteButton")}
+        </Button>
+      </div>
       <Dialog
         open={open}
         onOpenChange={(next) => {
@@ -191,6 +207,6 @@ export function WorkspaceDeleteCard({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </FlowSection>
+    </div>
   );
 }

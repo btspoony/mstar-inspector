@@ -360,7 +360,8 @@ describe("SettingsRow", () => {
     try {
       const { container, win } = row;
       const rootNode = container.querySelector('[data-slot="settings-row"]')!;
-      expect(rootNode.className).toContain("md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_auto]");
+      expect(rootNode.className).toContain("md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)_auto]");
+      expect(rootNode.className).not.toContain("md:border-l");
       expect(container.querySelector('[data-slot="test-badge"]')?.textContent).toBe("Inherited");
       expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Custom summary");
       expect(container.querySelector("textarea")).toBeNull();
@@ -372,7 +373,7 @@ describe("SettingsRow", () => {
       await click(win, button(container, t("en", "common.edit")));
       const editorBox = container.querySelector('[data-slot="settings-row-editor"]')!;
       expect(editorBox).not.toBeNull();
-      expect(editorBox.className).toContain("bg-(--surface-inset)");
+      expect(editorBox.className).toContain("bg-(--surface-recessed)");
       expect(editorBox.querySelector("textarea")).not.toBeNull();
 
       win.document.body.addEventListener("keydown", () => {

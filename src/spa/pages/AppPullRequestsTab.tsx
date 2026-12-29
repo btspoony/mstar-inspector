@@ -260,6 +260,7 @@ export function AppPullRequestsTab({
         refreshing={refreshing}
         loading={current.kind === "loading"}
         suppressResults={current.kind === "error"}
+        hideRepoFilter={scope.kind === "target"}
       />
     </div>
   );

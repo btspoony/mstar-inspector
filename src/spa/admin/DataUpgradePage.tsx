@@ -355,7 +355,7 @@ export function DataUpgradeView({
                     </Button>
                   ) : null}
                   {mine ? (
-                    <Button type="button" variant="destructive-outline" size="sm" onClick={onStop}>
+                    <Button type="button" variant="destructive" size="sm" onClick={onStop}>
                       {t(locale, "admin.dataUpgrades.stopAction")}
                     </Button>
                   ) : null}

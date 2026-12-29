@@ -1,7 +1,7 @@
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Download } from "lucide-react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { ChevronDown, Download } from "lucide-react";
 import { t, type DictionaryKey } from "../../i18n";
-import { FlowSection, Skeleton, ToggleGroup, ToggleGroupItem, cn, tabsListVariants, tabsTriggerClasses } from "@design-system";
+import { Skeleton, StatusBadge, ToggleGroup, ToggleGroupItem, cn, tabsListVariants, tabsTriggerClasses } from "@design-system";
 import { fetchJson } from "../api";
 import { readBoot, type SpaBoot } from "../boot";
 import { apiBase } from "../workspace-base";
@@ -31,9 +31,10 @@ import {
   type InsightsSummary,
   type ReadScope,
 } from "./data";
-import { DataTable, type DataTableColumn } from "../components/DataTable";
+import type { DataTableColumn } from "../components/DataTable";
 import {
   formatCategoryLabel,
+  formatFixCycleMs,
   formatMicrosAsCredits,
   formatRate,
   formatUnverifiableReason,
@@ -56,33 +57,9 @@ function canManageFromBoot(boot: SpaBoot): boolean {
 }
 
 /**
- * The 洞察 tab of a repository detail page — one target's review health, or
- * the whole workspace's ("所有仓库"). It rides the helpers kept
- * (`parseInsights`, `INSIGHTS_WINDOWS` segments, repo-select helpers) and the
- * shared charts.
- *
- * Data plane: the scope's summary face — `GET …/api/targets/:targetId/
- * insights/summary` for one repository, `GET …/api/insights/summary` for the
- * whole workspace — with `include=repos` for the repo Select (QC F-001
- * semantics unchanged).
- * Filter state is CONTROLLED by the hosting page shell: the shell derives
- * `{ tab, window, repo, section }` from the location via `parseAppDetailSearch`
- * (the one []-mounted popstate listener lives there), and every in-page
- * edit flows back through `onSearch` → the shell's `replaceState` commit —
- * loop-free by contract (knowledge spa-url-state-resync-popstate). This
- * component therefore owns only the fetch + presentation; the window/repo
- * segments reuse the 7/30/90 semantics and the repo filter is workspace-only
- * (QC1-001: the target id is authoritative, so the target face renders no
- * repo Select and sends no repo query).
- * Toolbar first, then the summary, the severity stacked bar time series
- * from `findings_distribution` (AD-652 face carried over verbatim) and the
- * trend card as the grouped bucket chart at the window's granularity
- * (window-bucketing contract 2026-09-20 — `insightsTrendPoints`: day
- * buckets via `daily_trend` on 7/30-day windows, week buckets via
- * `weekly_trend` zero-filled over the distribution grid on 90 days).
- * QC fix-1 legend filter is unchanged. No
- * h1: the tab rides the shell's identity header (the shell mounts this
- * only for managers — 403s cannot occur for an authorized viewer).
+ * Quality Insights surface for both the workspace page and a repository's
+ * 洞察 tab. Filter state is controlled by the hosting shell (`search` +
+ * `onSearch` replaceState commit); this component owns fetch + presentation.
  */
 export function AppInsightsTab({
   locale,
@@ -103,9 +80,9 @@ export function AppInsightsTab({
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [reloadNonce, setReloadNonce] = useState(0);
   const scopeKey = readScopeKey(scope);
-  // Target id is authoritative: the target face has no repo filter, so stale
-  // search state never reaches the wire or the selector (QC1-001).
-  const repo = scope.kind === "workspace" ? search.repo : "";
+  const isTargetScope = scope.kind === "target";
+  // Target id is authoritative: the target face has no repo filter (QC1-001).
+  const repo = isTargetScope ? "" : search.repo;
 
   useEffect(() => {
     let cancelled = false;
@@ -155,14 +132,21 @@ export function AppInsightsTab({
       <div
         role="region"
         aria-label={t(locale, "insights.toolbarLabel")}
-        className="flex flex-wrap items-end justify-between gap-3 border-b border-(--border-subtle)"
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-3",
+          !isTargetScope && "border-b border-(--border-subtle)",
+        )}
       >
         <div
           role="tablist"
           aria-label={t(locale, "insights.sectionLabel")}
-          data-variant="line"
+          data-variant={isTargetScope ? "segment" : "line"}
           data-orientation="horizontal"
-          className={cn(tabsListVariants({ variant: "line" }), "group/tabs max-w-full flex-wrap overflow-x-auto border-b-0")}
+          className={
+            isTargetScope
+              ? "flex max-w-full flex-wrap items-center gap-0.5 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
+              : cn(tabsListVariants({ variant: "line" }), "group/tabs max-w-full flex-wrap overflow-x-auto border-b-0")
+          }
         >
           {INSIGHTS_SECTIONS.map((section, index) => {
             const selected = activeSection === section;
@@ -192,14 +176,23 @@ export function AppInsightsTab({
                   onSectionChange(nextSection);
                   event.currentTarget.ownerDocument.getElementById(`insights-tab-${nextSection}`)?.focus();
                 }}
-                className={cn(tabsTriggerClasses)}
+                className={
+                  isTargetScope
+                    ? cn(
+                        "inline-flex items-center justify-center whitespace-nowrap rounded-md px-2.5 py-1 text-sm font-medium transition-colors",
+                        selected
+                          ? "bg-(--surface-raised) font-semibold text-(--text-primary)"
+                          : "text-(--text-muted) hover:text-(--text-primary)",
+                      )
+                    : cn(tabsTriggerClasses)
+                }
               >
                 {t(locale, `insights.section.${section}`)}
               </button>
             );
           })}
         </div>
-        <div className="flex flex-wrap items-center gap-2 pb-1.5">
+        <div className={cn("flex flex-wrap items-center gap-2", !isTargetScope && "pb-1.5")}>
           <ToggleGroup
             type="single"
             variant="outline"
@@ -215,7 +208,7 @@ export function AppInsightsTab({
               </ToggleGroupItem>
             ))}
           </ToggleGroup>
-          {scope.kind === "workspace" ? (
+          {!isTargetScope ? (
             <SearchableCombobox
               locale={locale}
               options={repoChoices.map((choice) => ({ value: choice, label: choice }))}
@@ -225,7 +218,7 @@ export function AppInsightsTab({
               ariaLabel={t(locale, "insights.filterRepo")}
               placeholder={t(locale, "insights.filterRepoAll")}
               disabled={repoSelectDisabled}
-              className="w-56 max-w-full"
+              className="w-56 max-w-full [&>div]:h-8"
             />
           ) : null}
         </div>
@@ -235,7 +228,7 @@ export function AppInsightsTab({
         id="insights-panel"
         aria-labelledby={`insights-tab-${activeSection}`}
         tabIndex={0}
-        className="flex flex-col gap-4"
+        className="flex flex-col"
       >
         {activeSection !== "usage" && state === "loading" ? (
           data === null ? (
@@ -256,12 +249,17 @@ export function AppInsightsTab({
         ) : null}
         {activeSection === "trends" && data !== null ? <InsightsRecordsView locale={locale} data={data} /> : null}
         {activeSection === "quality" ? (
-          <>
+          <div className="flex flex-col gap-3.5">
             {quality !== null ? (
               <QualityMetricsSection locale={locale} metrics={quality} scope={scope} repo={repo} />
             ) : null}
-            <FeedbackPromotionCandidatesCard locale={locale} scope={scope} canManage={resolvedCanManage} />
-          </>
+            <div className="rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card) p-3.5 [&_h2]:text-sm [&_section]:p-0 [&_section]:border-b-0">
+              <FeedbackPromotionCandidatesCard locale={locale} scope={scope} canManage={resolvedCanManage} />
+            </div>
+            {data?.calibration !== undefined ? (
+              <CalibrationSummary locale={locale} calibration={data.calibration} />
+            ) : null}
+          </div>
         ) : null}
         {activeSection === "usage" ? (
           <TokenUsageSection locale={locale} scope={scope} windowDays={search.window} repo={repo} />
@@ -271,32 +269,27 @@ export function AppInsightsTab({
   );
 }
 
-/**
- * The tab's cold face: bars at the summary's two lines and the two chart
- * heights, so the first frame already owns the space the content will fill.
- */
+/** Cold face reserving the KPI row plus the two chart heights. */
 function InsightsSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
   return (
-    <div data-slot="insights-skeleton" role="status" className="flex flex-col gap-4">
+    <div data-slot="insights-skeleton" role="status" className="flex flex-col gap-3.5">
       <span className="sr-only">{t(locale, "common.loading")}</span>
-      <div aria-hidden="true" className="flex flex-col gap-4">
-        <Skeleton className="h-4 w-40" />
-        <Skeleton className="h-4 w-64" />
-        <Skeleton className="w-full rounded-md" style={{ height: CHART_FRAME_HEIGHT }} />
-        <Skeleton className="w-full rounded-md" style={{ height: CHART_FRAME_HEIGHT }} />
+      <div aria-hidden="true" className="flex flex-col gap-3.5">
+        <div className="grid grid-cols-3 gap-3">
+          <Skeleton className="h-20 w-full rounded-(--radius-control)" />
+          <Skeleton className="h-20 w-full rounded-(--radius-control)" />
+          <Skeleton className="h-20 w-full rounded-(--radius-control)" />
+        </div>
+        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+          <Skeleton className="w-full rounded-(--radius-control)" style={{ height: CHART_FRAME_HEIGHT }} />
+          <Skeleton className="w-full rounded-(--radius-control)" style={{ height: CHART_FRAME_HEIGHT }} />
+        </div>
       </div>
     </div>
   );
 }
 
-/**
- * The token-usage card's fetch owner — the scoped read rides the page's
- * insights window and repo filter (`windowDays`/`repo` are the shell-derived
- * search values, never a second selector), refetches when the scope, window,
- * or repo changes, and keeps its own load/error state so a failed usage read
- * never disturbs the summary. Mounted for both scopes: the target face is
- * window-only; the workspace face also carries the repo filter.
- */
+/** Token-usage fetch owner on the shared window/repo filter; keeps settled data mounted on refetch. */
 export function TokenUsageSection({
   locale,
   scope,
@@ -311,8 +304,6 @@ export function TokenUsageSection({
   const [data, setData] = useState<TokenUsagePayload | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const scopeKey = readScopeKey(scope);
-  // The wire only carries `repo` on the workspace face; on the target face a
-  // repo-select change must not refetch or flash the settled card (QC2 F-001).
   const wireRepo = scope.kind === "workspace" ? repo : "";
 
   useEffect(() => {
@@ -337,22 +328,13 @@ export function TokenUsageSection({
     };
   }, [scopeKey, windowDays, wireRepo]);
 
-  const windowLabel =
-    data === null
-      ? null
-      : t(locale, data.window_days === 1 ? "insights.lastDay" : "insights.lastDays", {
-          count: data.window_days,
-        });
   const pending = state === "loading";
 
   return (
-    <FlowSection
-      title={t(locale, "insights.tokenUsage.heading")}
-      subtitle={windowLabel === null ? undefined : t(locale, "insights.window", { label: windowLabel })}
-    >
+    <div className="flex flex-col">
       {data === null ? (
         state === "error" ? (
-          <p role="alert" className="text-sm text-muted-foreground">
+          <p role="alert" className="text-sm text-(--text-muted)">
             {t(locale, "common.loadFailed")}
           </p>
         ) : (
@@ -366,39 +348,42 @@ export function TokenUsageSection({
             </span>
           ) : null}
           {state === "error" ? (
-            <p role="alert" className="text-sm text-muted-foreground">
+            <p role="alert" className="mb-3 text-sm text-(--text-muted)">
               {t(locale, "common.loadFailed")}
             </p>
           ) : null}
-          <div className="flex flex-col gap-4" aria-busy={pending}>
+          <div className="flex flex-col gap-3.5" aria-busy={pending}>
             <TokenUsageCharts locale={locale} usage={data} />
             <TokenUsageTable locale={locale} usage={data} />
           </div>
         </>
       )}
-    </FlowSection>
+    </div>
   );
 }
 
-/**
- * The card's cold face — both chart heights plus the summary and table rows,
- * so a window/filter switch never collapses the section to a text line.
- */
 function TokenUsageSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
   return (
-    <div data-slot="token-usage-skeleton" role="status" className="flex flex-col gap-4">
+    <div data-slot="token-usage-skeleton" role="status" className="flex flex-col gap-3.5">
       <span className="sr-only">{t(locale, "common.loading")}</span>
-      <div aria-hidden="true" className="flex flex-col gap-4">
-        <Skeleton className="w-full rounded-md" style={{ height: CHART_FRAME_HEIGHT }} />
-        <Skeleton className="w-full rounded-md" style={{ height: CHART_FRAME_HEIGHT }} />
-        <Skeleton className="h-4 w-64" />
-        <Skeleton className="h-24 w-full rounded-md" />
+      <div aria-hidden="true" className="flex flex-col gap-3.5">
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <Skeleton className="h-20 w-full rounded-(--radius-control)" />
+          <Skeleton className="h-20 w-full rounded-(--radius-control)" />
+          <Skeleton className="h-20 w-full rounded-(--radius-control)" />
+          <Skeleton className="h-20 w-full rounded-(--radius-control)" />
+        </div>
+        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+          <Skeleton className="w-full rounded-(--radius-control)" style={{ height: CHART_FRAME_HEIGHT }} />
+          <Skeleton className="w-full rounded-(--radius-control)" style={{ height: CHART_FRAME_HEIGHT }} />
+        </div>
       </div>
     </div>
   );
 }
 
 const formatUsd = (value: number): string => `$${value.toFixed(4)}`;
+const formatCount = (value: number): string => value.toLocaleString("en-US");
 
 /** Compact hero KPI numeral (740K / 17.6K); small counts (< 1000) stay exact. */
 export function formatCompactTokens(value: number): string {
@@ -410,31 +395,177 @@ export function formatCompactTokens(value: number): string {
   return String(rounded);
 }
 
+/** Simplified Y-axis token tick (`20K`) while tooltips keep exact counts. */
+export function formatTokenAxisTick(value: number): string {
+  const rounded = Math.round(value);
+  if (Math.abs(rounded) < 10_000) return String(rounded);
+  const k = rounded / 1000;
+  return `${Math.abs(k) >= 100 || Number.isInteger(k) ? Math.round(k) : Number(k.toFixed(1))}K`;
+}
+
+const PANEL_CLASS =
+  "rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)";
+const PANEL_PAD_CLASS = `flex h-full min-w-0 flex-col ${PANEL_CLASS} p-3.5`;
+
+/** p1 `.kp` two-line centered card: label + value only, breakdown in hover `title`. */
+function KpiCard({
+  slot,
+  label,
+  value,
+  valueClassName,
+  title,
+  ariaLabel,
+}: {
+  slot: string;
+  label: string;
+  value: string | number;
+  valueClassName?: string;
+  title?: string;
+  ariaLabel?: string;
+}) {
+  return (
+    <div
+      data-slot={slot}
+      title={title}
+      aria-label={ariaLabel}
+      className="flex h-full flex-col items-center justify-center rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card) px-(--spacing-4) py-3 text-center"
+    >
+      <span className="text-xs leading-4 text-(--text-muted)">{label}</span>
+      <span
+        data-slot="metric-value"
+        className={cn(
+          "mt-1 text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) font-semibold tabular-nums",
+          valueClassName ?? "text-(--text-primary)",
+        )}
+      >
+        {value}
+      </span>
+    </div>
+  );
+}
+
+/** `.pn.tw` card table with optional numeric `<tfoot>` and short muted empty state. */
+function InsightsCardTable<T>({
+  dataSlot,
+  title,
+  columns,
+  rows,
+  rowKey,
+  empty,
+  footerCells,
+  footnote,
+}: {
+  dataSlot?: string;
+  title?: string;
+  columns: readonly DataTableColumn<T>[];
+  rows: readonly T[];
+  rowKey: (row: T) => string;
+  empty: ReactNode;
+  footerCells?: readonly ReactNode[];
+  footnote?: ReactNode;
+}) {
+  return (
+    <section data-slot={dataSlot} className={`overflow-hidden ${PANEL_CLASS}`}>
+      {title !== undefined ? (
+        <h3 className="px-3.5 pt-3 text-xs font-semibold text-(--text-primary)">{title}</h3>
+      ) : null}
+      {rows.length === 0 ? (
+        <p className="px-3.5 py-3 text-xs text-(--text-muted)">{empty}</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-(--border-subtle)">
+                {columns.map((column, index) => (
+                  <th
+                    key={index}
+                    scope="col"
+                    className={cn(
+                      "whitespace-nowrap px-3 py-2 text-left font-medium text-(--text-faint)",
+                      column.align === "right" && "text-right tabular-nums",
+                      column.className,
+                    )}
+                  >
+                    {column.header}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr
+                  key={rowKey(row)}
+                  className="border-b border-(--border-subtle) last:border-b-0"
+                >
+                  {columns.map((column, index) => (
+                    <td
+                      key={index}
+                      className={cn(
+                        "whitespace-nowrap px-3 py-2 text-(--text-secondary)",
+                        column.align === "right" && "text-right tabular-nums",
+                        column.className,
+                      )}
+                    >
+                      {column.cell(row)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+            {footerCells !== undefined ? (
+              <tfoot>
+                <tr className="border-t border-(--border-subtle) bg-(--surface-recessed) font-semibold text-(--text-primary)">
+                  {footerCells.map((cell, index) => (
+                    <td
+                      key={index}
+                      className={cn(
+                        "whitespace-nowrap px-3 py-2 tabular-nums",
+                        columns[index]?.align === "right" ? "text-right" : "text-left",
+                      )}
+                    >
+                      {cell}
+                    </td>
+                  ))}
+                </tr>
+              </tfoot>
+            ) : null}
+          </table>
+        </div>
+      )}
+      {footnote !== undefined ? (
+        <p className="border-t border-(--border-subtle) px-3.5 py-2 text-xs text-(--text-muted)">{footnote}</p>
+      ) : null}
+    </section>
+  );
+}
+
 function ChartCard({
   locale,
   title,
   filename,
   csvRows,
+  tooltip,
   children,
 }: {
   locale: SpaBoot["locale"];
   title: string;
   filename: string;
   csvRows: readonly (readonly (string | number | null | undefined)[])[];
+  tooltip?: string;
   children: ReactNode;
 }) {
   const csvLabel = t(locale, "insights.downloadCsv");
   return (
-    <section className="flex min-w-0 flex-col gap-3 border-b border-(--border-subtle) pb-4">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-medium text-(--text-primary)">{title}</h3>
+    <section className={PANEL_PAD_CLASS} title={tooltip}>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <h3 className="text-xs font-semibold text-(--text-primary)">{title}</h3>
         <button
           type="button"
           data-slot="chart-csv"
           aria-label={csvLabel}
           title={csvLabel}
           onClick={() => downloadCsv(filename, csvRows)}
-          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-xs text-(--text-muted) hover:text-(--text-primary)"
+          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-(--radius-control) text-(--text-muted) hover:bg-(--surface-inset) hover:text-(--text-primary)"
         >
           <Download className="size-4" aria-hidden="true" />
         </button>
@@ -444,13 +575,7 @@ function ChartCard({
   );
 }
 
-/**
- * The token and estimated-cost time series over the trend's zero-filled
- * buckets, plus the window/attempt summary and the estimate disclaimer —
- * pure `t()` + data rendering (the InsightsRecordsView idiom), so tests can
- * static-render it from a fixture. Renders nothing when the window recorded
- * no usage; the table below owns the readable empty copy.
- */
+/** Token and estimated-cost `.kp` KPIs plus symmetric `.pn.pad` charts; totals live in the table. */
 export function TokenUsageCharts({
   locale,
   usage,
@@ -500,30 +625,31 @@ export function TokenUsageCharts({
   const attempts = usage.attempts;
   const avgTokens = attempts === 0 ? 0 : Math.round(usage.total.total / attempts);
   const avgCost = attempts === 0 ? 0 : usage.total.cost_usd / attempts;
+  const attemptsContext = t(locale, "insights.tokenUsage.kpiAttemptsContext", { count: attempts });
   const kpis = [
     {
       label: t(locale, "insights.tokenUsage.totalTokensKpi"),
       value: formatCompactTokens(usage.total.total),
       title: String(usage.total.total),
-      context: t(locale, "insights.tokenUsage.kpiAttemptsContext", { count: attempts }),
+      ariaLabel: `${t(locale, "insights.tokenUsage.totalTokensKpi")} · ${attemptsContext}`,
     },
     {
       label: t(locale, "insights.tokenUsage.totalCostKpi"),
       value: `$${usage.total.cost_usd.toFixed(2)}`,
       title: String(usage.total.cost_usd),
-      context: null,
+      ariaLabel: undefined,
     },
     {
       label: t(locale, "insights.tokenUsage.avgTokensKpi"),
       value: formatCompactTokens(avgTokens),
       title: String(attempts === 0 ? 0 : usage.total.total / attempts),
-      context: null,
+      ariaLabel: undefined,
     },
     {
       label: t(locale, "insights.tokenUsage.avgCostKpi"),
       value: `$${avgCost.toFixed(2)}`,
       title: String(avgCost),
-      context: null,
+      ariaLabel: undefined,
     },
   ];
   const dateHeader = t(locale, "insights.tokenUsage.date");
@@ -548,31 +674,23 @@ export function TokenUsageCharts({
   ];
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-3.5">
       <div
         data-slot="token-usage-kpis"
-        className="grid grid-cols-1 gap-4 border-b border-(--border-subtle) pb-3 sm:grid-cols-2 lg:grid-cols-4"
+        className="grid auto-rows-fr grid-cols-2 gap-3 lg:grid-cols-4"
       >
         {kpis.map((cell) => (
-          <div
+          <KpiCard
             key={cell.label}
-            data-slot="token-usage-kpi"
+            slot="token-usage-kpi"
+            label={cell.label}
+            value={cell.value}
             title={cell.title}
-            className="flex flex-col items-center gap-1.5 px-(--spacing-4) text-center"
-          >
-            <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
-              {cell.label}
-            </span>
-            <span className="font-mono text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) tracking-(--typo-heading-24-tracking) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
-              {cell.value}
-            </span>
-            {cell.context !== null ? (
-              <span className="font-mono text-xs text-(--text-muted) tabular-nums">{cell.context}</span>
-            ) : null}
-          </div>
+            ariaLabel={cell.ariaLabel}
+          />
         ))}
       </div>
-      <div data-slot="charts-grid" className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div data-slot="charts-grid" className="grid grid-cols-1 items-stretch gap-3.5 lg:grid-cols-2">
         <ChartCard
           locale={locale}
           title={t(locale, "insights.tokenUsage.tokensHeading")}
@@ -583,7 +701,10 @@ export function TokenUsageCharts({
             ariaLabel={t(locale, "insights.tokenUsage.tokensHeading")}
             buckets={tokenBuckets}
             series={tokenSeries}
-            axisWidth={64}
+            formatTick={formatTokenAxisTick}
+            formatValue={formatCount}
+            allowDecimals={false}
+            axisWidth={40}
           />
         </ChartCard>
         <ChartCard
@@ -596,21 +717,18 @@ export function TokenUsageCharts({
             ariaLabel={t(locale, "insights.tokenUsage.costHeading")}
             buckets={costBuckets}
             series={costSeries}
+            formatTick={(value: number) => `$${value.toFixed(2)}`}
             formatValue={formatUsd}
-            axisWidth={64}
+            allowDecimals
+            axisWidth={40}
           />
         </ChartCard>
       </div>
-      <p className="font-sans text-xs text-(--text-muted)">{t(locale, "insights.tokenUsage.estimateNote")}</p>
     </div>
   );
 }
 
-/**
- * One row per (provider, model) bucket plus a total line, in the shared
- * DataTable — no chart. Exported (like InsightsRecordsView) so tests can
- * render it from a fixture without a fetch.
- */
+/** Provider/model `.pn.tw` table with thousands-formatted totals `<tfoot>` and estimate footnote. */
 export function TokenUsageTable({
   locale,
   usage,
@@ -618,42 +736,46 @@ export function TokenUsageTable({
   locale: SpaBoot["locale"];
   usage: TokenUsagePayload;
 }) {
-  if (usage.buckets.length === 0) {
-    return <p className="text-sm text-(--text-muted)">{t(locale, "insights.tokenUsage.empty")}</p>;
-  }
   const columns: DataTableColumn<TokenUsageBucket>[] = [
-    { header: t(locale, "insights.tokenUsage.provider"), cell: (row) => <span className="text-(--text-secondary)">{row.provider}</span> },
-    { header: t(locale, "insights.tokenUsage.model"), cell: (row) => <span className="font-mono text-xs text-(--text-primary)">{row.model}</span> },
-    { header: t(locale, "insights.tokenUsage.requests"), cell: (row) => row.requests, align: "right" },
-    { header: t(locale, "insights.tokenUsage.input"), cell: (row) => row.input, align: "right" },
-    { header: t(locale, "insights.tokenUsage.cacheRead"), cell: (row) => row.cache_read, align: "right" },
-    { header: t(locale, "insights.tokenUsage.cacheWrite"), cell: (row) => row.cache_write, align: "right" },
-    { header: t(locale, "insights.tokenUsage.output"), cell: (row) => row.output, align: "right" },
-    { header: t(locale, "insights.tokenUsage.total"), cell: (row) => row.total, align: "right" },
-    { header: t(locale, "insights.tokenUsage.cost"), cell: (row) => `$${row.cost_usd.toFixed(4)}`, align: "right" },
+    { header: t(locale, "insights.tokenUsage.provider"), cell: (row) => row.provider },
+    { header: t(locale, "insights.tokenUsage.model"), cell: (row) => <span className="font-mono">{row.model}</span> },
+    { header: t(locale, "insights.tokenUsage.requests"), cell: (row) => formatCount(row.requests), align: "right" },
+    { header: t(locale, "insights.tokenUsage.input"), cell: (row) => formatCount(row.input), align: "right" },
+    { header: t(locale, "insights.tokenUsage.cacheRead"), cell: (row) => formatCount(row.cache_read), align: "right" },
+    { header: t(locale, "insights.tokenUsage.cacheWrite"), cell: (row) => formatCount(row.cache_write), align: "right" },
+    { header: t(locale, "insights.tokenUsage.output"), cell: (row) => formatCount(row.output), align: "right" },
+    { header: t(locale, "insights.tokenUsage.total"), cell: (row) => formatCount(row.total), align: "right" },
+    { header: t(locale, "insights.tokenUsage.cost"), cell: (row) => formatUsd(row.cost_usd), align: "right" },
   ];
+  const total = usage.total;
+  const footerCells =
+    usage.buckets.length === 0
+      ? undefined
+      : [
+          t(locale, "insights.tokenUsage.total"),
+          "",
+          formatCount(total.requests),
+          formatCount(total.input),
+          formatCount(total.cache_read),
+          formatCount(total.cache_write),
+          formatCount(total.output),
+          formatCount(total.total),
+          formatUsd(total.cost_usd),
+        ];
+
   return (
-    <div className="flex flex-col gap-3">
-      <DataTable columns={columns} rows={usage.buckets} rowKey={(row) => `${row.provider}/${row.model}`} />
-      <p className="font-mono text-xs text-(--text-muted) tabular-nums">
-        {t(locale, "insights.tokenUsage.totalSummary", {
-          tokens: usage.total.total,
-          cost: usage.total.cost_usd.toFixed(4),
-        })}
-      </p>
-    </div>
+    <InsightsCardTable
+      dataSlot="token-usage-table"
+      columns={columns}
+      rows={usage.buckets}
+      rowKey={(row) => `${row.provider}/${row.model}`}
+      empty={t(locale, "insights.tokenUsage.empty")}
+      footerCells={footerCells}
+      footnote={t(locale, "insights.tokenUsage.estimateNote")}
+    />
   );
 }
 
-/**
- * AD-561: severity → the D14 closed chart vocabulary, as slots — the page owns
- * the semantics, the chart owns the faces. Red/amber keep their hue families
- * (must-fix=4, should-fix=3); nit takes the blue family (5), the neutral
- * data-series tone the old gray-700 filled (gray is not in the palette), and
- * may-fix takes the purple family (6), the slot the three-class stack left
- * free. The API zero-fills exactly these four merge-class keys per bucket, so
- * unknown severity keys never enter the series. Labels are localized per locale.
- */
 export const SEVERITY_SLOTS: Record<FindingSeverity, ChartSlot> = {
   "must-fix": 4,
   "should-fix": 3,
@@ -682,18 +804,11 @@ function seriesWithFindings(
   return series.filter((s) => buckets.some((bucket) => (bucket.by_severity[s.key] ?? 0) > 0));
 }
 
-/**
- * The insights body — pure `t()` + data rendering, no window/router access,
- * so tests can static-render it (the AppInfoSection idiom). One content plane
- * divided by hairlines: the window's review health, the severity chart and
- * the trend. The chart series stay the closed six-slot vocabulary (fill =
- * `--chart-{n}`, legend swatch = `--chart-{n}`).
- */
+/** Tab 1 (`trends`): 3 `.kp` cards plus two symmetric `.pn.pad` chart cards. */
 export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"]; data: InsightsSummary }) {
   const windowLabel = t(locale, data.window_days === 1 ? "insights.lastDay" : "insights.lastDays", {
     count: data.window_days,
   });
-  const repoLabel = data.repo ? ` · ${t(locale, "insights.repo", { repo: data.repo })}` : "";
   const empty = data.reviews_total === 0;
   const trendPoints = useMemo(() => insightsTrendPoints(data), [data]);
   const trendTotals = trendPoints.reduce(
@@ -726,9 +841,24 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
   const findingsTotal = data.findings_by_severity.reduce((sum, row) => sum + row.count, 0);
   const mustFixCount = data.findings_by_severity.find((row) => row.severity === MUST_FIX_SEVERITY)?.count ?? 0;
   const kpis = [
-    { label: t(locale, "insights.seriesReviews"), value: data.reviews_total, danger: false },
-    { label: t(locale, "insights.seriesFindings"), value: findingsTotal, danger: false },
-    { label: t(locale, "insights.severityMustFix"), value: mustFixCount, danger: mustFixCount > 0 },
+    {
+      label: t(locale, "insights.seriesReviews"),
+      value: data.reviews_total,
+      danger: false,
+      title: t(locale, "insights.window", { label: windowLabel }),
+    },
+    {
+      label: t(locale, "insights.seriesFindings"),
+      value: findingsTotal,
+      danger: false,
+      title: verdictLine(data, locale),
+    },
+    {
+      label: t(locale, "insights.severityMustFix"),
+      value: mustFixCount,
+      danger: mustFixCount > 0,
+      title: verdictLine(data, locale),
+    },
   ];
   const trendChartPoints = useMemo(
     () =>
@@ -767,46 +897,22 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
   ];
 
   return (
-    <div className="flex flex-col">
-      <FlowSection
-        title={t(locale, "insights.heading")}
-        subtitle={t(locale, "insights.window", { label: `${windowLabel}${repoLabel}` })}
-      >
-        <div
-          data-slot="insights-kpi-strip"
-          className="grid grid-cols-1 border-b border-(--border-subtle) sm:grid-cols-3"
-        >
-          {kpis.map((cell, index) => (
-            <div
-              key={cell.label}
-              data-slot="insights-kpi"
-              className={`flex flex-col items-center gap-1.5 border-t border-(--border-subtle) px-(--spacing-4) py-3 text-center sm:border-t-0${
-                index > 0 ? " sm:border-l" : ""
-              }`}
-            >
-              <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
-                {cell.label}
-              </span>
-              <span
-                className={`font-mono text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) tracking-(--typo-heading-24-tracking) font-(weight:--typo-heading-24-weight) tabular-nums ${
-                  cell.danger ? "text-(--tone-danger-fg)" : "text-(--text-primary)"
-                }`}
-              >
-                {cell.value}
-              </span>
-            </div>
-          ))}
-        </div>
-        <p className="font-mono text-xs text-(--text-muted) tabular-nums">
-          {t(locale, "insights.verdicts", { line: verdictLine(data, locale) })}
-        </p>
-        {data.calibration === undefined ? null : (
-          <CalibrationSummary locale={locale} calibration={data.calibration} />
-        )}
-      </FlowSection>
+    <div className="flex flex-col gap-3.5">
+      <div data-slot="insights-kpi-strip" className="grid grid-cols-3 gap-3">
+        {kpis.map((cell) => (
+          <KpiCard
+            key={cell.label}
+            slot="insights-kpi"
+            label={cell.label}
+            value={cell.value}
+            valueClassName={cell.danger ? "text-(--tone-danger-fg)" : "text-(--text-primary)"}
+            title={cell.title}
+          />
+        ))}
+      </div>
       <div
         data-slot="charts-grid"
-        className="grid grid-cols-1 gap-4 border-b border-(--border-subtle) py-4 lg:grid-cols-2"
+        className="grid grid-cols-1 items-stretch gap-3.5 lg:grid-cols-2"
       >
         <ChartCard
           locale={locale}
@@ -829,18 +935,16 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
           title={t(locale, "insights.trend")}
           filename="insights-trend.csv"
           csvRows={trendCsvRows}
+          tooltip={trendSummary}
         >
           {trendPoints.length === 0 ? (
             <p className="text-sm text-(--text-muted)">{t(locale, "insights.noReviews")}</p>
           ) : (
-            <div className="flex flex-col gap-3">
-              <p className="font-mono text-xs text-(--text-muted) tabular-nums">{trendSummary}</p>
-              <TrendChart
-                ariaLabel={t(locale, "insights.trend")}
-                seriesLabels={trendSeriesLabels}
-                points={trendChartPoints}
-              />
-            </div>
+            <TrendChart
+              ariaLabel={t(locale, "insights.trend")}
+              seriesLabels={trendSeriesLabels}
+              points={trendChartPoints}
+            />
           )}
         </ChartCard>
       </div>
@@ -858,7 +962,7 @@ const CALIBRATION_DIMENSION_LABELS: ReadonlyArray<{
   { key: "verification_hygiene", labelKey: "pullRequests.dimensionVerificationHygiene" },
 ];
 
-/** Optional Scoring V2 calibration strip — mounted only when the wire carries a valid `calibration`. */
+/** G3 Option A: sunken `.cal` bar on Tab 2 bottom; confidence and 4-dim averages collapsed by default. */
 export function CalibrationSummary({
   locale,
   calibration,
@@ -866,11 +970,9 @@ export function CalibrationSummary({
   locale: SpaBoot["locale"];
   calibration: InsightsCalibration;
 }) {
+  const [open, setOpen] = useState(false);
   const ratioPct = (ratio: number): string => `${(ratio * 100).toFixed(0)}%`;
-  const cells = [
-    calibration.avg_score_pct != null
-      ? { label: t(locale, "insights.calibration.avgScore"), value: String(calibration.avg_score_pct) }
-      : null,
+  const confidenceCells = [
     calibration.avg_confidence_pct != null
       ? { label: t(locale, "insights.calibration.avgConfidence"), value: ratioPct(calibration.avg_confidence_pct / 100) }
       : null,
@@ -887,86 +989,155 @@ export function CalibrationSummary({
       ? []
       : [
           statuses.beta > 0
-            ? {
-                status: "beta",
-                text: `${t(locale, "pullRequests.calibrationBeta")} · ${statuses.beta}`,
-              }
+            ? { status: "beta", text: `${t(locale, "pullRequests.calibrationBeta")} · ${statuses.beta}` }
             : null,
           statuses.calibrated > 0
-            ? {
-                status: "calibrated",
-                text: `${t(locale, "pullRequests.calibrationCalibrated")} · ${statuses.calibrated}`,
-              }
+            ? { status: "calibrated", text: `${t(locale, "pullRequests.calibrationCalibrated")} · ${statuses.calibrated}` }
             : null,
         ].filter((pill): pill is { status: string; text: string } => pill !== null);
+  const detailsId = "insights-calibration-details";
 
   return (
     <section
       data-slot="insights-calibration"
       aria-label={t(locale, "insights.calibration.heading")}
-      className="mt-3 flex flex-col gap-3 border-t border-(--border-subtle) pt-4"
+      className="rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) px-4 py-3"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-xs font-medium text-(--text-muted)">{t(locale, "insights.calibration.heading")}</h3>
-        {statusPills.length === 0 ? null : (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {statusPills.map((pill) => (
-              <span
-                key={pill.status}
-                data-slot="calibration-status"
-                data-status={pill.status}
-                className="inline-flex items-center rounded-full border border-(--border-subtle) bg-(--surface-recessed) px-2 py-0.5 font-mono text-xs text-(--text-secondary) tabular-nums"
-              >
-                {pill.text}
-              </span>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="text-xs text-(--text-muted)">{t(locale, "insights.calibration.avgScore")}</span>
+          {calibration.avg_score_pct !== null ? (
+            <strong
+              data-slot="insights-calibration-kpi"
+              className="font-mono text-lg font-semibold tabular-nums text-(--text-primary)"
+            >
+              {calibration.avg_score_pct}
+            </strong>
+          ) : (
+            <strong className="font-mono text-lg font-semibold text-(--text-muted)">—</strong>
+          )}
+          {statusPills.map((pill) => (
+            <span
+              key={pill.status}
+              data-slot="calibration-status"
+              data-status={pill.status}
+              className="inline-flex items-center rounded-(--radius-pill) border border-(--border-subtle) bg-(--surface-card) px-2 py-0.5 font-mono text-xs text-(--text-secondary) tabular-nums"
+            >
+              {pill.text}
+            </span>
+          ))}
+        </div>
+        <button
+          type="button"
+          data-slot="calibration-details-toggle"
+          aria-expanded={open}
+          aria-controls={detailsId}
+          onClick={() => setOpen((prev) => !prev)}
+          className="inline-flex cursor-pointer items-center gap-1 rounded-(--radius-control) px-2 py-1 text-xs font-medium text-(--text-muted) hover:bg-(--surface-card) hover:text-(--text-primary)"
+        >
+          {t(locale, "insights.calibration.details")}
+          <ChevronDown
+            aria-hidden="true"
+            className={cn("size-3.5 transition-transform", open && "rotate-180")}
+          />
+        </button>
+      </div>
+      <div
+        id={detailsId}
+        data-slot="calibration-details"
+        hidden={!open}
+        className="mt-3 flex flex-col gap-3 border-t border-(--border-subtle) pt-3"
+      >
+        {confidenceCells.length === 0 ? null : (
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            {confidenceCells.map((cell) => (
+              <div key={cell.label} className="flex items-baseline justify-between gap-2 sm:flex-col sm:items-start">
+                <span className="text-xs text-(--text-muted)">{cell.label}</span>
+                <strong className="font-mono text-sm font-semibold tabular-nums text-(--text-primary)">
+                  {cell.value}
+                </strong>
+              </div>
             ))}
           </div>
         )}
+        {calibration.capped_reviews !== undefined ? (
+          <p className="font-mono text-xs text-(--text-muted) tabular-nums">
+            {t(locale, "insights.calibration.cappedReviews", { count: calibration.capped_reviews })}
+          </p>
+        ) : null}
+        {calibration.dimensions === undefined ? null : (
+          <div
+            data-slot="insights-calibration-dimensions"
+            className="grid grid-cols-2 gap-3 border-t border-(--border-subtle) pt-3 sm:grid-cols-4"
+          >
+            {CALIBRATION_DIMENSION_LABELS.map(({ key, labelKey }) => {
+              const dim = calibration.dimensions?.[key];
+              if (dim === undefined) return null;
+              const value = dim.applicable_count > 0 && dim.avg_score !== null ? String(dim.avg_score) : "N/A";
+              return (
+                <div key={key} data-slot="calibration-dimension" data-dimension={key} className="flex flex-col gap-1">
+                  <span className="text-xs text-(--text-muted)">{t(locale, labelKey)}</span>
+                  <strong
+                    data-slot="calibration-dimension-value"
+                    className="font-mono text-sm font-semibold tabular-nums text-(--text-primary)"
+                  >
+                    {value}
+                  </strong>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
-      {cells.length === 0 ? null : (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          {cells.map((cell) => (
-            <div key={cell.label} data-slot="insights-calibration-kpi" className="flex flex-col gap-1">
-              <span className="text-xs text-(--text-muted)">{cell.label}</span>
-              <strong className="font-mono text-lg font-semibold tabular-nums text-(--text-primary)">
-                {cell.value}
-              </strong>
-            </div>
-          ))}
-        </div>
-      )}
-      {calibration.dimensions === undefined ? null : (
-        <div
-          data-slot="insights-calibration-dimensions"
-          className="grid grid-cols-2 gap-3 border-t border-(--border-subtle) pt-3 sm:grid-cols-4"
-        >
-          {CALIBRATION_DIMENSION_LABELS.map(({ key, labelKey }) => {
-            const dim = calibration.dimensions?.[key];
-            if (dim === undefined) return null;
-            const value = dim.applicable_count > 0 && dim.avg_score !== null ? String(dim.avg_score) : "N/A";
-            return (
-              <div key={key} data-slot="calibration-dimension" data-dimension={key} className="flex flex-col gap-1">
-                <span className="text-xs text-(--text-muted)">{t(locale, labelKey)}</span>
-                <strong
-                  data-slot="calibration-dimension-value"
-                  className="font-mono text-sm font-semibold tabular-nums text-(--text-primary)"
-                >
-                  {value}
-                </strong>
-              </div>
-            );
-          })}
-        </div>
-      )}
     </section>
   );
 }
 
-/**
- * Truthful quality metrics (`quality_metrics`) on the same hairline plane as
- * `InsightsRecordsView`. Mounted only when the independent parse succeeded;
- * pure `t()` + `DataTable` so tests can static-render a fixture directly.
- */
+const CATEGORY_BAR_CLASSES = [
+  "bg-(--chart-4)",
+  "bg-(--chart-3)",
+  "bg-(--chart-5)",
+  "bg-(--chart-6)",
+  "bg-(--chart-2)",
+  "bg-(--chart-1)",
+] as const;
+
+/** Category horizontal progress bars (p1 `.ctr` face). */
+function CategoryBars({
+  locale,
+  rows,
+}: {
+  locale: SpaBoot["locale"];
+  rows: readonly { category: string; count: number }[];
+}) {
+  const maxCount = Math.max(1, ...rows.map((row) => row.count));
+  return (
+    <ul className="flex flex-col gap-2.5">
+      {rows.map((row, index) => {
+        const label = formatCategoryLabel(locale, row.category);
+        const pct = Math.round((row.count / maxCount) * 100);
+        return (
+          <li key={row.category} className="flex items-center gap-2.5 text-xs" title={`${label}: ${row.count}`}>
+            <span className="w-20 shrink-0 truncate text-(--text-secondary)">{label}</span>
+            <span className="h-2 flex-1 overflow-hidden rounded-(--radius-pill) bg-(--surface-recessed)">
+              <span
+                data-slot="category-bar-fill"
+                className={cn(
+                  "block h-full rounded-(--radius-pill)",
+                  CATEGORY_BAR_CLASSES[index % CATEGORY_BAR_CLASSES.length],
+                )}
+                style={{ width: `${pct}%` }}
+              />
+            </span>
+            <span className="w-8 shrink-0 text-right font-mono text-(--text-muted) tabular-nums">{row.count}</span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/** Tab 2 (`quality`): 4 `.kp` cards, `.g2` cards, `.pn.tw` tables, feedback `.pn` and hover details. */
 export function QualityMetricsSection({
   locale,
   metrics,
@@ -979,80 +1150,103 @@ export function QualityMetricsSection({
   repo?: string;
 }) {
   const showRepo = scope?.kind === "workspace" && repo === "";
-  const reasons = topUnverifiableReasons(metrics.unverifiable_by_reason);
+  const reasons = topUnverifiableReasons(metrics.unverifiable_by_reason, 20);
+  const allReasons = topUnverifiableReasons(metrics.unverifiable_by_reason, Number.MAX_SAFE_INTEGER);
   const recheckTotal =
     metrics.verified_fix_count + metrics.non_fix_dismissal_count + metrics.unverifiable_count;
-  const kpis: Array<{ label: string; value: string | number; context: string; detail: string | null }> = [
+  const recheckRate = recheckTotal === 0 ? null : metrics.verified_fix_count / recheckTotal;
+  const recheckContext = t(locale, "insights.quality.recheckContext", {
+    verified: metrics.verified_fix_count,
+    nonFix: metrics.non_fix_dismissal_count,
+    unverifiable: metrics.unverifiable_count,
+  });
+  const costBreakdown = `${t(locale, "insights.quality.costPerAddressed")}: ${formatMicrosAsCredits(metrics.cost_per_addressed_finding_micros)} · ${t(locale, "insights.quality.totalCostContext", { cost: formatMicrosAsCredits(metrics.total_credit_micros) })}`;
+  const topReasonsLine =
+    reasons.length === 0
+      ? t(locale, "insights.quality.noUnverifiable")
+      : reasons.map((row) => `${formatUnverifiableReason(locale, row.reason)} (${row.count})`).join(" · ");
+
+  // Pairwise legacy fallback when the additive backend metrics are absent: addressed / dismissal / truthfulness / cost.
+  const legacyFallback = metrics.median_fix_cycle_ms == null && metrics.first_pass_rate == null;
+  const kpis = [
+    metrics.median_fix_cycle_ms != null
+      ? {
+          label: t(locale, "insights.quality.medianFixCycle"),
+          value: formatFixCycleMs(metrics.median_fix_cycle_ms),
+          valueClassName: undefined,
+          title: `${formatFixCycleMs(metrics.median_fix_cycle_ms)} (${Math.round(metrics.median_fix_cycle_ms)} ms) · ${costBreakdown}`,
+        }
+      : {
+          label: t(locale, "insights.quality.addressedRate"),
+          value: formatRate(metrics.addressed_rate),
+          valueClassName: undefined,
+          title: `${t(locale, "insights.quality.addressedContext", { addressed: metrics.addressed_count, total: metrics.total_findings })} · ${costBreakdown}`,
+        },
+    metrics.first_pass_rate != null
+      ? {
+          label: t(locale, "insights.quality.firstPassRate"),
+          value: formatRate(metrics.first_pass_rate),
+          valueClassName: undefined,
+          title:
+            metrics.first_pass_reviews !== undefined
+              ? t(locale, "insights.quality.firstPassContext", {
+                  passed: metrics.first_pass_passed ?? 0,
+                  reviews: metrics.first_pass_reviews,
+                })
+              : `${t(locale, "insights.quality.firstPassRate")}: ${formatRate(metrics.first_pass_rate)}`,
+        }
+      : {
+          label: t(locale, "insights.quality.dismissalRate"),
+          value: formatRate(metrics.dismissal_rate),
+          valueClassName: undefined,
+          title: t(locale, "insights.quality.dismissalContext", { count: metrics.dismissed_count }),
+        },
     {
-      label: t(locale, "insights.quality.addressedRate"),
-      value: formatRate(metrics.addressed_rate),
-      context: t(locale, "insights.quality.addressedContext", {
-        addressed: metrics.addressed_count,
-        total: metrics.total_findings,
-      }),
-      detail: null,
+      label: t(locale, legacyFallback ? "insights.quality.recheckTruthfulness" : "insights.quality.reverifyClosure"),
+      value: formatRate(recheckRate),
+      valueClassName: !legacyFallback && recheckRate !== null ? "text-(--tone-success-fg)" : undefined,
+      title: recheckContext,
     },
-    {
-      label: t(locale, "insights.quality.dismissalRate"),
-      value: formatRate(metrics.dismissal_rate),
-      context: t(locale, "insights.quality.dismissalContext", { count: metrics.dismissed_count }),
-      detail: null,
-    },
-    {
-      label: t(locale, "insights.quality.recheckTruthfulness"),
-      value: formatRate(recheckTotal === 0 ? null : metrics.verified_fix_count / recheckTotal),
-      context: t(locale, "insights.quality.recheckContext", {
-        verified: metrics.verified_fix_count,
-        nonFix: metrics.non_fix_dismissal_count,
-        unverifiable: metrics.unverifiable_count,
-      }),
-      detail:
-        reasons.length === 0
-          ? t(locale, "insights.quality.noUnverifiable")
-          : t(locale, "insights.quality.topReasons", {
-              reasons: reasons.map((row) => `${formatUnverifiableReason(locale, row.reason)} (${row.count})`).join(" · "),
-            }),
-    },
-    {
-      label: t(locale, "insights.quality.costPerAddressed"),
-      value: formatMicrosAsCredits(metrics.cost_per_addressed_finding_micros),
-      context: t(locale, "insights.quality.totalCostContext", {
-        cost: formatMicrosAsCredits(metrics.total_credit_micros),
-      }),
-      detail: null,
-    },
+    legacyFallback
+      ? {
+          label: t(locale, "insights.quality.costPerAddressed"),
+          value: formatMicrosAsCredits(metrics.cost_per_addressed_finding_micros),
+          valueClassName: undefined,
+          title: costBreakdown,
+        }
+      : {
+          label: t(locale, "insights.quality.unverifiable"),
+          value: metrics.unverifiable_count,
+          valueClassName: metrics.unverifiable_count > 0 ? "text-(--tone-warn-fg)" : undefined,
+          title:
+            reasons.length === 0
+              ? t(locale, "insights.quality.noUnverifiable")
+              : `${t(locale, "insights.quality.topReasons", { reasons: topReasonsLine })} · ${recheckContext}`,
+        },
   ];
-  const feedbackSummary = metrics.feedback_summary;
-  if (feedbackSummary !== undefined) {
-    kpis.push({
-      label: t(locale, "insights.quality.precision"),
-      value: formatRate(feedbackSummary.precision_rate),
-      context: t(locale, "insights.quality.precisionContext", {
-        helpful: feedbackSummary.helpful_count,
-        falsePositive: feedbackSummary.false_positive_count,
-        noisy: feedbackSummary.noisy_style_count,
-        intentional: feedbackSummary.intentional_count,
-      }),
-      detail: null,
-    });
-  }
-  const categoryColumns: DataTableColumn<QualityMetrics["top_categories"][number]>[] = [
-    { header: t(locale, "insights.quality.category"), cell: (row) => formatCategoryLabel(locale, row.category) },
-    { header: t(locale, "insights.quality.findingsCount"), cell: (row) => row.count, align: "right" },
-  ];
+
   const hotspotRepoColumn: DataTableColumn<QualityMetrics["hotspot_files"][number]> = {
     header: t(locale, "insights.quality.repo"),
-    cell: (row) => <span className="font-mono text-xs text-(--text-muted)">{row.repo ?? "—"}</span>,
+    cell: (row) => (
+      <StatusBadge tone="neutral" strength="soft" className="font-mono">
+        {row.repo ?? "—"}
+      </StatusBadge>
+    ),
   };
   const hotspotColumns: DataTableColumn<QualityMetrics["hotspot_files"][number]>[] = [
     ...(showRepo ? [hotspotRepoColumn] : []),
     {
       header: t(locale, "insights.quality.file"),
-      cell: (row) => <span className="font-mono text-xs text-(--text-primary)">{row.file_path}</span>,
+      cell: (row) => <span className="font-mono text-(--text-primary)">{row.file_path}</span>,
     },
-    { header: t(locale, "insights.quality.total"), cell: (row) => row.total, align: "right" },
-    { header: t(locale, "insights.quality.addressed"), cell: (row) => row.addressed, align: "right" },
-    { header: t(locale, "insights.quality.open"), cell: (row) => row.open, align: "right" },
+    { header: t(locale, "insights.quality.findingsCount"), cell: (row) => row.total, align: "right" },
+    {
+      header: t(locale, "insights.severityMustFix"),
+      cell: (row) => (
+        <span className="font-semibold text-(--tone-danger-fg)">{row.must_fix ?? row.open}</span>
+      ),
+      align: "right",
+    },
   ];
   const botColumns: DataTableColumn<QualityMetrics["by_bot"][number]>[] = [
     {
@@ -1084,93 +1278,137 @@ export function QualityMetricsSection({
     },
   ];
 
+  const feedbackSummary = metrics.feedback_summary;
+  const precisionContext =
+    feedbackSummary !== undefined
+      ? t(locale, "insights.quality.precisionContext", {
+          helpful: feedbackSummary.helpful_count,
+          falsePositive: feedbackSummary.false_positive_count,
+          noisy: feedbackSummary.noisy_style_count,
+          intentional: feedbackSummary.intentional_count,
+        })
+      : undefined;
+
   return (
-    <div data-slot="insights-quality" className="flex flex-col">
-      <FlowSection title={t(locale, "insights.quality.heading")} subtitle={t(locale, "insights.quality.subtitle")}>
-        <div
-          data-slot="insights-quality-kpis"
-          className="grid grid-cols-1 gap-4 border-b border-(--border-subtle) pb-4 sm:grid-cols-2 lg:grid-cols-4"
-        >
-          {kpis.map((cell) => (
-            <div key={cell.label} data-slot="insights-quality-kpi" className="flex flex-col items-center gap-1.5 px-(--spacing-4) text-center">
-              <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
-                {cell.label}
-              </span>
-              <span className="font-mono text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) tracking-(--typo-heading-24-tracking) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
-                {cell.value}
-              </span>
-              <span
-                data-slot="insights-quality-kpi-context"
-                className="max-w-full text-pretty font-mono text-xs text-(--text-muted) tabular-nums"
-              >
-                {cell.context.split(" · ").map((part, index) => (
-                  <Fragment key={`${part}-${index}`}>
-                    {index === 0 ? null : " · "}
-                    <span className="whitespace-nowrap">{part}</span>
-                  </Fragment>
-                ))}
-              </span>
-              {cell.detail !== null ? <span className="text-xs text-(--text-muted)">{cell.detail}</span> : null}
-            </div>
-          ))}
-        </div>
+    <div data-slot="insights-quality" className="flex flex-col gap-3.5">
+      <div data-slot="insights-quality-kpis" className="grid auto-rows-fr grid-cols-2 gap-3 lg:grid-cols-4">
+        {kpis.map((cell) => (
+          <KpiCard
+            key={cell.label}
+            slot="insights-quality-kpi"
+            label={cell.label}
+            value={cell.value}
+            valueClassName={cell.valueClassName}
+            title={cell.title}
+          />
+        ))}
+      </div>
+      <div className="grid grid-cols-1 items-stretch gap-3.5 lg:grid-cols-2">
         <section
           data-slot="insights-quality-categories"
-          className="flex flex-col gap-3 border-b border-(--border-subtle) py-3 last:border-b-0 last:pb-0"
+          className={PANEL_PAD_CLASS}
         >
-          <h3 className="text-sm font-medium text-(--text-primary)">{t(locale, "insights.quality.categoriesHeading")}</h3>
-          <DataTable
-            columns={categoryColumns}
-            rows={metrics.top_categories}
-            rowKey={(row) => row.category}
-            empty={<p className="text-sm text-(--text-muted)">{t(locale, "insights.quality.emptyCategories")}</p>}
-          />
+          <h3 className="mb-2.5 text-xs font-semibold text-(--text-primary)">
+            {t(locale, "insights.quality.categoriesHeading")}
+          </h3>
+          {metrics.top_categories.length === 0 ? (
+            <p className="text-xs text-(--text-muted)">{t(locale, "insights.quality.emptyCategories")}</p>
+          ) : (
+            <CategoryBars locale={locale} rows={metrics.top_categories} />
+          )}
         </section>
         <section
-          data-slot="insights-quality-hotspots"
-          className="flex flex-col gap-3 border-b border-(--border-subtle) py-3 last:border-b-0 last:pb-0"
+          data-slot="insights-quality-unverifiable"
+          className={PANEL_PAD_CLASS}
         >
-          <h3 className="text-sm font-medium text-(--text-primary)">{t(locale, "insights.quality.hotspotsHeading")}</h3>
-          <DataTable
-            columns={hotspotColumns}
-            rows={metrics.hotspot_files}
-            rowKey={(row) => `${row.repo ?? ""}:${row.file_path}`}
-            empty={<p className="text-sm text-(--text-muted)">{t(locale, "insights.quality.emptyHotspots")}</p>}
-          />
+          <h3 className="mb-1 text-xs font-semibold text-(--text-primary)">
+            {t(locale, "insights.quality.unverifiableHeading")}
+          </h3>
+          {allReasons.length === 0 ? (
+            <p className="text-xs text-(--text-muted)">{t(locale, "insights.quality.noUnverifiable")}</p>
+          ) : (
+            <>
+              <div>
+                {allReasons.map((row) => (
+                  <div
+                    key={row.reason}
+                    data-slot="unverifiable-reason-row"
+                    className="flex items-center justify-between gap-2 border-b border-(--border-subtle) py-2 text-xs last:border-b-0"
+                  >
+                    <span className="text-(--text-muted)">{formatUnverifiableReason(locale, row.reason)}</span>
+                    <span className="font-mono tabular-nums text-(--text-secondary)">{row.count}</span>
+                  </div>
+                ))}
+              </div>
+              <p className="mt-2 text-xs text-(--text-muted)">
+                {t(locale, "insights.quality.topReasons", { reasons: topReasonsLine })}
+              </p>
+            </>
+          )}
         </section>
-        <section
-          data-slot="insights-quality-bots"
-          className="flex flex-col gap-3 border-b border-(--border-subtle) py-3 last:border-b-0 last:pb-0"
-        >
-          <h3 className="text-sm font-medium text-(--text-primary)">{t(locale, "insights.quality.botsHeading")}</h3>
-          <DataTable
-            columns={botColumns}
-            rows={metrics.by_bot}
-            rowKey={(row) => row.bot_id}
-            empty={<p className="text-sm text-(--text-muted)">{t(locale, "insights.quality.emptyBots")}</p>}
-          />
-        </section>
-        {feedbackSummary === undefined ? null : (
-          <section
-            data-slot="insights-quality-false-positive-categories"
-            className="flex flex-col gap-3 border-b border-(--border-subtle) py-3 last:border-b-0 last:pb-0"
-          >
-            <h3 className="text-sm font-medium text-(--text-primary)">
-              {t(locale, "insights.quality.falsePositiveHeading")}
+      </div>
+      <InsightsCardTable
+        dataSlot="insights-quality-hotspots"
+        title={t(locale, "insights.quality.hotspotsHeading")}
+        columns={hotspotColumns}
+        rows={metrics.hotspot_files}
+        rowKey={(row) => `${row.repo ?? ""}:${row.file_path}`}
+        empty={t(locale, "insights.quality.emptyHotspots")}
+      />
+      <InsightsCardTable
+        dataSlot="insights-quality-bots"
+        title={t(locale, "insights.quality.botsHeading")}
+        columns={botColumns}
+        rows={metrics.by_bot}
+        rowKey={(row) => row.bot_id}
+        empty={t(locale, "insights.quality.emptyBots")}
+      />
+      <section
+        data-slot="insights-quality-feedback"
+        className={`flex flex-col ${PANEL_CLASS} p-3.5`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h3 className="text-xs font-semibold text-(--text-primary)">
+              {t(locale, "insights.quality.feedbackHeading")}
             </h3>
-            <DataTable
-              columns={categoryColumns}
-              rows={feedbackSummary.top_false_positive_categories}
-              rowKey={(row) => row.category}
-              empty={
-                <p className="text-sm text-(--text-muted)">
-                  {t(locale, "insights.quality.emptyFalsePositiveCategories")}
-                </p>
-              }
-            />
-          </section>
-        )}
-      </FlowSection>
+            {feedbackSummary !== undefined ? (
+              <span
+                data-slot="quality-precision-badge"
+                title={precisionContext}
+                className="inline-flex items-center rounded-(--radius-pill) border border-(--tone-accent-border) bg-(--tone-accent-bg) px-2 py-0.5 text-xs font-medium text-(--tone-accent-fg)"
+              >
+                {`${t(locale, "insights.quality.precision")} ${formatRate(feedbackSummary.precision_rate)}`}
+              </span>
+            ) : null}
+          </div>
+        </div>
+        <div data-slot="insights-quality-false-positive-categories" className="mt-2.5">
+          {feedbackSummary === undefined ||
+          feedbackSummary.total_feedback === 0 ||
+          feedbackSummary.top_false_positive_categories.length === 0 ? (
+            <p className="text-xs text-(--text-muted)">
+              {t(locale, "insights.quality.emptyFalsePositiveCategories")}
+            </p>
+          ) : (
+            <div>
+              <h4 className="mb-1 text-xs font-medium text-(--text-muted)">
+                {t(locale, "insights.quality.falsePositiveHeading")}
+              </h4>
+              {feedbackSummary.top_false_positive_categories.map((row) => (
+                <div
+                  key={row.category}
+                  data-slot="false-positive-row"
+                  className="flex items-center justify-between gap-2 border-b border-(--border-subtle) py-2 text-xs last:border-b-0"
+                >
+                  <span className="text-(--text-secondary)">{formatCategoryLabel(locale, row.category)}</span>
+                  <span className="font-mono tabular-nums text-(--text-muted)">{row.count}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

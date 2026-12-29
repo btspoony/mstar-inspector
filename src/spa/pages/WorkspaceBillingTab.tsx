@@ -10,6 +10,7 @@ import {
   useOptionalWorkspaceBilling,
   useWorkspaceBillingResources,
 } from "../workspace-billing";
+import { PageNotice } from "./PageNotice";
 import {
   formatCreditMicros,
   formatSignedCreditMicros,
@@ -95,20 +96,21 @@ function WorkspaceBillingContent({ locale }: { locale: Locale }) {
   return (
     <div data-slot="workspace-billing-tab" className="flex flex-col gap-(--spacing-4)">
       {bannerError !== null ? (
-        <div
-          data-slot="billing-banner"
-          role="alert"
-          className="flex flex-wrap items-center gap-(--spacing-3) rounded-sm border border-(--tone-danger-border) bg-(--tone-danger-bg) px-4 py-3 text-sm text-(--text-primary)"
-        >
-          <span className="min-w-0 flex-1">{bannerError}</span>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() => void billingResources.refreshBilling()}
-          >
-            {t(locale, "common.retry")}
-          </Button>
+        <div data-slot="billing-banner">
+          <PageNotice
+            kind="error"
+            message={bannerError}
+            action={
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void billingResources.refreshBilling()}
+              >
+                {t(locale, "common.retry")}
+              </Button>
+            }
+          />
         </div>
       ) : null}
       <LotsGroupCard locale={locale} pendingFreeGrant={pendingFreeGrant} />
@@ -174,16 +176,15 @@ function LotsGroupCard({
           <div
             role="group"
             aria-label={t(locale, "workspace.billingLotsFilterLabel")}
-            className="flex flex-wrap items-center gap-0.5 rounded-(--radius-control) border border-(--border-default) bg-(--surface-recessed) p-0.5"
+            className="inline-flex flex-wrap items-center overflow-hidden rounded-md border border-(--border-default) bg-(--surface-recessed)"
           >
             {LOTS_FILTERS.map((value) => (
-              <Button
+              <button
                 key={value}
                 type="button"
-                size="sm"
-                variant={filter === value ? "secondary" : "ghost"}
                 aria-pressed={filter === value}
                 data-filter={value}
+                className="border-r border-(--border-subtle) px-2.5 py-1 text-xs text-(--text-muted) last:border-r-0 aria-pressed:bg-(--surface-raised) aria-pressed:font-medium aria-pressed:text-(--text-primary) hover:text-(--text-primary)"
                 onClick={() => {
                   if (filter === value) return;
                   setItems([]);
@@ -195,7 +196,7 @@ function LotsGroupCard({
                 }}
               >
                 {t(locale, FILTER_COPY[value])}
-              </Button>
+              </button>
             ))}
           </div>
         }
@@ -218,6 +219,14 @@ function LotsGroupCard({
               </span>
             </div>
           ) : null}
+          {items.length > 0 ? (
+            <div className="hidden grid-cols-12 items-center gap-2 border-b border-(--border-subtle) pb-2 text-xs font-medium text-(--text-faint) sm:grid">
+              <span className="col-span-4">{t(locale, "workspace.billingColumnSource")}</span>
+              <span className="col-span-2">{t(locale, "workspace.billingColumnStatus")}</span>
+              <span className="col-span-3">{t(locale, "workspace.billingColumnExpires")}</span>
+              <span className="col-span-3 text-right">{t(locale, "workspace.billingColumnAmount")}</span>
+            </div>
+          ) : null}
           <LongListPagination<BillingLotPageRow>
             mode="load-more"
             items={items}
@@ -229,19 +238,23 @@ function LotsGroupCard({
               return (
                 <div
                   data-slot="lot-row"
-                  className="flex flex-wrap items-center gap-(--spacing-3) border-b border-(--border-subtle) py-(--spacing-3) last:border-b-0"
+                  className="grid grid-cols-12 items-center gap-2 border-b border-(--border-subtle) py-2.5 last:border-b-0"
                 >
                   <span
-                    className="min-w-0 max-w-full truncate text-sm text-(--text-primary)"
+                    className="col-span-6 min-w-0 truncate text-xs font-medium text-(--text-primary) sm:col-span-4"
                     title={sourceLabel}
                   >
                     {sourceLabel}
                   </span>
-                  <StatusBadge tone={statusFace.tone}>{t(locale, statusFace.copy)}</StatusBadge>
-                  <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">
+                  <span className="col-span-6 flex justify-start sm:col-span-2">
+                    <StatusBadge tone={statusFace.tone} strength="soft">
+                      {t(locale, statusFace.copy)}
+                    </StatusBadge>
+                  </span>
+                  <span className="col-span-6 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted) sm:col-span-3">
                     {`${t(locale, "workspace.billingLotExpires")} ${expiry}`}
                   </span>
-                  <span className="ml-auto text-right text-sm tabular-nums text-(--text-primary)">
+                  <span className="col-span-6 text-right text-xs tabular-nums text-(--text-primary) sm:col-span-3">
                     {t(locale, "workspace.billingLotAmounts", {
                       remaining: creditNumber(lot.remainingMicros),
                       granted: creditNumber(lot.grantedMicros),
@@ -320,6 +333,13 @@ function LedgerGroupCard({ locale }: { locale: Locale }) {
     <GroupCard aria-label={t(locale, "workspace.billingLedgerHeading")}>
       <GroupCardHeader title={t(locale, "workspace.billingLedgerHeading")} />
       <GroupCardBody>
+        {items.length > 0 ? (
+          <div className="hidden grid-cols-12 items-center gap-2 border-b border-(--border-subtle) pb-2 text-xs font-medium text-(--text-faint) sm:grid">
+            <span className="col-span-4">{t(locale, "workspace.billingColumnType")}</span>
+            <span className="col-span-5">{t(locale, "workspace.billingColumnTime")}</span>
+            <span className="col-span-3 text-right">{t(locale, "workspace.billingColumnAmount")}</span>
+          </div>
+        ) : null}
         <LongListPagination<BillingLedgerPageRow>
           mode="load-more"
           items={items}
@@ -333,30 +353,36 @@ function LedgerGroupCard({ locale }: { locale: Locale }) {
             return (
               <div
                 data-slot="ledger-row"
-                className="flex flex-wrap items-baseline gap-(--spacing-3) border-b border-(--border-subtle) py-(--spacing-3) last:border-b-0"
+                className="grid grid-cols-12 items-center gap-x-2 gap-y-1 border-b border-(--border-subtle) py-2.5 last:border-b-0"
               >
-                <span className="min-w-0 flex-1 truncate text-sm text-(--text-primary)" title={typeLabel}>
-                  {typeLabel}
-                </span>
+                <div className="col-span-7 flex min-w-0 flex-col gap-0.5 sm:col-span-4">
+                  <span className="truncate text-xs font-medium text-(--text-primary)" title={typeLabel}>
+                    {typeLabel}
+                  </span>
+                  {lotLabel !== null ? (
+                    <span
+                      data-slot="ledger-lot-source"
+                      className="truncate text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-muted)"
+                      title={lotLabel}
+                    >
+                      {t(locale, "workspace.billingLedgerLotSource", { source: lotLabel })}
+                    </span>
+                  ) : null}
+                </div>
                 <time
                   dateTime={row.createdAt}
-                  className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)"
+                  className="col-span-5 text-right text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted) sm:col-span-5 sm:text-left"
                 >
                   {formatAbsoluteUtc(row.createdAt)}
                 </time>
-                <span className="w-28 text-right text-sm font-medium tabular-nums text-(--text-primary)">
+                <span
+                  className={`col-span-12 text-right text-xs font-medium tabular-nums sm:col-span-3 ${
+                    row.amountMicros > 0 ? "text-(--tone-success-fg)" : "text-(--text-primary)"
+                  }`}
+                >
                   <span aria-hidden="true">{signedAmount}</span>
                   <span className="sr-only">{signedLabel}</span>
                 </span>
-                {lotLabel !== null ? (
-                  <span
-                    data-slot="ledger-lot-source"
-                    className="basis-full truncate text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-muted)"
-                    title={lotLabel}
-                  >
-                    {t(locale, "workspace.billingLedgerLotSource", { source: lotLabel })}
-                  </span>
-                ) : null}
               </div>
             );
           }}

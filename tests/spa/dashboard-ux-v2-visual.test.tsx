@@ -237,7 +237,7 @@ describe("dashboard-ux-v2 visual scenario table and measure contract", () => {
           expect(doc.querySelector('input[type="search"]')).not.toBeNull();
         } else if (entry.view === "pr-queue-empty") {
           expect(doc.querySelector('[data-slot="topbar-breadcrumb"]')).toBeNull();
-          expect(doc.querySelector('[data-slot="page-header"]')).toBeNull();
+          expect(doc.querySelector('[data-slot="page-header"] h1')?.textContent).toBe(t(locale, "pullRequests.queueTitle"));
           expect(doc.querySelector('[data-slot="pr-queue-stream"]')).toBeNull();
           expect(doc.querySelector("[data-filter]")).toBeNull();
           expect(doc.textContent ?? "").not.toContain(t(locale, "pullRequests.emptyTitle"));

@@ -104,7 +104,7 @@ describe("two stacked sections, no tabs", () => {
     expect(html).not.toContain('data-slot="tabs"');
   });
 
-  test("the page faces omit self-explanatory descriptions", async () => {
+  test("the page faces render the p1 subtitle without redundant extra descriptions", async () => {
     const html = render(payload([card()]));
     expect(html).toContain(t("en", "apps.heading"));
     expect(html).not.toContain("Install available Apps or manage ones created here.");
@@ -114,7 +114,9 @@ describe("two stacked sections, no tabs", () => {
     await withMarkup(html, (container) => {
       const header = container.querySelector('[data-slot="page-header"]');
       expect(header).not.toBeNull();
-      expect(header?.querySelector('[data-slot="page-header-subtitle"]')).toBeNull();
+      expect(header?.querySelector('[data-slot="page-header-subtitle"]')?.textContent).toBe(
+        t("en", "apps.subtitle"),
+      );
       // Neither a create control nor a metric figure stands in the header.
       expect(header?.querySelectorAll("button")).toHaveLength(0);
       expect(header?.querySelectorAll("form")).toHaveLength(0);

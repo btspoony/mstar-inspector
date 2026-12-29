@@ -111,8 +111,16 @@ describe("HomePage markup", () => {
         const card = hero!.querySelector('[data-slot="home-summary-card"]');
         expect(card).not.toBeNull();
         expect(card?.getAttribute("aria-hidden")).toBeNull();
-        expect(card?.querySelector("svg")).not.toBeNull();
+        // Only the hero lockup carries the brand Logo; the summary card has no duplicate.
+        expect(card?.querySelector("svg")).toBeNull();
+        expect(hero!.querySelectorAll('svg[viewBox="0 0 512 512"]')).toHaveLength(1);
         expect(hero!.querySelector("img")).toBeNull();
+        expect(card?.querySelector("ul")?.className).toContain("sm:grid-cols-3");
+        const featureCells = card?.querySelectorAll("ul > li") ?? [];
+        expect(featureCells).toHaveLength(3);
+        for (const cell of featureCells) {
+          expect(cell.getAttribute("class")).toContain("bg-(--surface-recessed)");
+        }
         expect(card?.textContent).toContain(t(locale, "home.summary.title"));
         expect(card?.textContent).toContain(t(locale, "home.summary.description"));
         for (const item of ["review", "fixPrompt", "insights"] as const) {
