@@ -94,8 +94,8 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(runnerInput.recheck.evidence.map((slice) => slice.id)).toContain("ev-1");
     expect(runnerInput.recheck.evidence.every((slice) => slice.path === "src/auth.ts")).toBe(true);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("addressed (verified-fix)");
-    expect(prepared.body).not.toContain("unverifiable (no-evidence)");
+    expect(prepared.body).toContain("fixed in diff, checked against current code");
+    expect(prepared.body).not.toContain("no supporting evidence found");
   });
 
   test("an empty capture with a non-empty numstat is a capture failure: context-incomplete, never no-evidence for every row", async () => {
@@ -116,9 +116,9 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     const writtenInput = await resolvedRunnerInput(h, db) as { recheck?: unknown };
     expect(writtenInput.recheck).toBeUndefined();
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (context-incomplete)");
-    expect(prepared.body).not.toContain("unverifiable (no-evidence)");
-    expect(prepared.body).toContain("context coverage: unavailable");
+    expect(prepared.body).toContain("review context was incomplete");
+    expect(prepared.body).not.toContain("no supporting evidence found");
+    expect(prepared.body).toContain("review context was incomplete");
     const findingRow = db.raw.query("SELECT last_assessed_ms FROM review_findings").get() as {
       last_assessed_ms: number | null;
     };
@@ -145,7 +145,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(writtenInput.recheck?.targets.map((t) => t.rowId)).toEqual([TARGET_ROW_ID]);
     expect(writtenInput.recheck?.evidence).toEqual([]);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).not.toContain("context-incomplete");
+    expect(prepared.body).not.toContain("review context was incomplete");
     const findingRow = db.raw.query("SELECT last_assessed_ms FROM review_findings").get() as {
       last_assessed_ms: number | null;
     };
@@ -170,10 +170,10 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     const writtenInput = await resolvedRunnerInput(h, db) as { recheck?: unknown };
     expect(writtenInput.recheck).toBeUndefined();
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("Reassessed 0/1 prior finding(s)");
-    expect(prepared.body).toContain("unverifiable (context-incomplete)");
-    expect(prepared.body).not.toContain("unverifiable (no-evidence)");
-    expect(prepared.body).toContain("context coverage: unavailable");
+    expect(prepared.body).toContain("assessed 0 of 1 prior finding(s) this round");
+    expect(prepared.body).toContain("review context was incomplete");
+    expect(prepared.body).not.toContain("no supporting evidence found");
+    expect(prepared.body).toContain("review context was incomplete");
     const findingRow = db.raw.query("SELECT last_assessed_ms FROM review_findings").get() as {
       last_assessed_ms: number | null;
     };
@@ -199,9 +199,9 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     const writtenInput = await resolvedRunnerInput(h, db) as { recheck?: unknown };
     expect(writtenInput.recheck).toBeUndefined();
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (context-incomplete)");
-    expect(prepared.body).not.toContain("unverifiable (no-evidence)");
-    expect(prepared.body).toContain("context coverage: unavailable");
+    expect(prepared.body).toContain("review context was incomplete");
+    expect(prepared.body).not.toContain("no supporting evidence found");
+    expect(prepared.body).toContain("review context was incomplete");
     expect(db.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
   });
 
@@ -227,8 +227,8 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(writtenInput.recheck?.targets.map((t) => t.rowId)).toEqual([TARGET_ROW_ID]);
     expect(writtenInput.recheck?.evidence).toEqual([]);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("Reassessed 0/1 prior finding(s)");
-    expect(prepared.body).not.toContain("unverifiable (budget)");
+    expect(prepared.body).toContain("assessed 0 of 1 prior finding(s) this round");
+    expect(prepared.body).not.toContain("left out for review budget");
     const findingRow = db.raw.query("SELECT last_assessed_ms FROM review_findings").get() as {
       last_assessed_ms: number | null;
     };
@@ -254,7 +254,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     const nullInput = await resolvedRunnerInput(h, dbNull) as { recheck?: unknown };
     expect(nullInput.recheck).toBeUndefined();
     const nullPrepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(nullPrepared.body).toContain("unverifiable (no-evidence)");
+    expect(nullPrepared.body).toContain("no supporting evidence found");
     expect(dbNull.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
   });
 
@@ -298,7 +298,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(runnerInput.recheck.evidence.every((slice) => slice.path === "src/auth.ts")).toBe(true);
     expect(runnerInput.recheck.evidence[0]!.id).toBe("ev-1");
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (budget)");
+    expect(prepared.body).toContain("left out for review budget");
   });
 
   test("a row the catalog byte budget drops is a budget exclusion, never no-evidence", async () => {
@@ -342,8 +342,8 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
       jsonBytes(runnerInput.recheck) + RECHECK_ASSIGNMENT_PROSE_BYTES,
     ).toBeLessThanOrEqual(RECHECK_ASSIGNMENT_MAX);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toMatch(/Budget row 12 \| unverifiable \(budget\)/);
-    expect(prepared.body).not.toContain("unverifiable (no-evidence)");
+    expect(prepared.body).toContain("Budget row 12 — left out for review budget");
+    expect(prepared.body).not.toContain("no supporting evidence found");
   });
 
   test("the rescued rotation head rides bounded with its OWN slices, never a dropped neighbour's", async () => {
@@ -410,8 +410,8 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(new Set(paths)).toEqual(new Set(["src/b01.ts"]));
     expect(paths).not.toContain("src/other.ts");
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("| Oversized neighbour | unverifiable (invalid-output) ");
-    expect(prepared.body).toContain("| Affordable row | unverifiable (budget) ");
+    expect(prepared.body).toContain("Oversized neighbour — could not be assessed from the model output");
+    expect(prepared.body).toContain("Affordable row — left out for review budget");
   });
 
   test("a candidate is measured against the FINAL input, never a dropped neighbour's slices", async () => {
@@ -492,8 +492,8 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(runnerInput.recheck.evidence.map((slice) => slice.path).sort()).toEqual(["src/head.ts", "src/other.ts"]);
     expect(runnerInput.recheck.evidence.map((slice) => slice.path)).not.toContain("src/b01.ts");
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("| Dropped neighbour | unverifiable (budget) ");
-    expect(prepared.body).toContain("| Affordable row | unverifiable (invalid-output) ");
+    expect(prepared.body).toContain("Dropped neighbour — left out for review budget");
+    expect(prepared.body).toContain("Affordable row — could not be assessed from the model output");
     const clocks = db.raw.query("SELECT id, last_scheduled_ms FROM review_findings").all() as {
       id: string;
       last_scheduled_ms: number | null;
@@ -551,7 +551,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(window.oldLines).not.toContain("const added = 1;");
     expect(runnerInput.recheck.evidence.map((slice) => slice.id)).toEqual(["ev-1", "ev-2", "ev-3"]);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("addressed (verified-fix)");
+    expect(prepared.body).toContain("fixed in diff, checked against current code");
   });
 
   test("windows are ordered nearest the concern first, so the third one is ev-1 with its own starts", async () => {
@@ -612,7 +612,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(nearest.oldLines).toHaveLength(39);
     expect(nearest.newLines[19]).toBe("const added = 1;");
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("addressed (verified-fix)");
+    expect(prepared.body).toContain("fixed in diff, checked against current code");
   });
 
   test("a structurally malformed recheck row is unverifiable at the Worker boundary", async () => {
@@ -633,8 +633,8 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (invalid-output)");
-    expect(prepared.body).not.toContain("addressed (verified-fix)");
+    expect(prepared.body).toContain("could not be assessed from the model output");
+    expect(prepared.body).not.toContain("fixed in diff, checked against current code");
   });
 
   test("the per-slice byte bound measures the slice AS SERIALIZED, id included", async () => {

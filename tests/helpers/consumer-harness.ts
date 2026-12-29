@@ -280,8 +280,8 @@ export type CoverageNumbers = {
  */
 export function coverageLine(coverage: CoverageNumbers): string {
   return (
-    `Reassessed ${coverage.assessed}/${coverage.selected} prior finding(s) this round` +
-    ` · ${coverage.invalidOutput} invalid-output · ${coverage.omitted} omitted`
+    `- **Coverage**: assessed ${coverage.assessed} of ${coverage.selected} prior finding(s) this round; ` +
+    `${coverage.invalidOutput} could not be assessed, ${coverage.omitted} not assessed, `
   );
 }
 
@@ -293,7 +293,7 @@ export function coverageLine(coverage: CoverageNumbers): string {
  */
 export function coverageLineNumbers(body: string): CoverageNumbers | null {
   const match =
-    /Reassessed (\d+)\/(\d+) prior finding\(s\) this round · (\d+) invalid-output · (\d+) omitted/.exec(body);
+    /assessed (\d+) of (\d+) prior finding\(s\) this round; (\d+) could not be assessed, (\d+) not assessed/.exec(body);
   if (match === null) return null;
   return {
     assessed: Number(match[1]),

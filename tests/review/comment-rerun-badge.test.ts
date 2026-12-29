@@ -150,10 +150,11 @@ describe("review body rerun badge", () => {
     ).toBe(baselineReview);
   });
 
-  test("appends the static link while markers, round parsing and comment detection stay intact", () => {
+  test("places the action bar while markers, round parsing and comment detection stay intact", () => {
     const body = buildPreparedReviewBody({ ...baseInput, rerunBadge: BADGE });
     expect(body).toContain(BADGE_URL);
     expect(body).toContain(buildRerunBadgeLine(BADGE));
+    expect(body).toContain("Open in Dashboard & mark feedback");
     expect(parsePublicationMarker(body)).toEqual({
       publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
       headSha: SHA,
@@ -164,10 +165,10 @@ describe("review body rerun badge", () => {
     const lines = body.split("\n");
     expect(lines[0]).toBe("<!-- mstar-inspector:review:v1 round=2 -->");
     expect(lines[lines.length - 1]).toBe(PUBLICATION_MARKER);
-    expect(lines[lines.length - 2]).toBe("Review 2 · commit 0123456");
+    expect(body).toContain("Round 2 · `0123456`");
   });
 
-  test("keeps the fix prompt section intact and places the badge after it", () => {
+  test("keeps the fix prompt section intact and places the action bar after it", () => {
     const section = buildAgentFixPromptSection({
       pr: directPr,
       findings: OUTPUT.findings,
@@ -184,16 +185,16 @@ describe("review body rerun badge", () => {
       BADGE,
     );
     expect(direct).toContain(section!);
-    expect(direct.endsWith(`${section!}\n\n${buildRerunBadgeLine(BADGE)}`)).toBe(true);
+    const directPromptAt = direct.indexOf(section!);
+    expect(direct.indexOf(BADGE_URL)).toBeGreaterThan(directPromptAt);
 
     const body = buildPreparedReviewBody({ ...baseInput, rerunBadge: BADGE });
-    const promptOpen = "<details><summary>Fix prompt for AI coding agents</summary>";
+    const promptOpen = "<details><summary>📋 Fix prompt for AI coding agents (1 item)</summary>";
     const promptStart = body.indexOf(promptOpen);
     expect(promptStart).toBeGreaterThan(-1);
     const promptEnd = body.indexOf("</details>", promptStart) + "</details>".length;
     const badgeAt = body.indexOf(BADGE_URL);
     expect(badgeAt).toBeGreaterThan(promptEnd);
-    expect(body.indexOf("Review 2 · commit 0123456")).toBeGreaterThan(badgeAt);
     expect(body.split("<details").length - 1).toBe(body.split("</details>").length - 1);
   });
 
@@ -211,7 +212,7 @@ describe("review body rerun badge", () => {
     expect(parseReviewRound(body)).toBe(2);
     expect(findReviewComment([{ id: 3, body, user: { type: "Bot" } }])).not.toBeNull();
     expect(body).toContain(BADGE_URL);
-    const promptStart = body.indexOf("<details><summary>Fix prompt for AI coding agents</summary>");
+    const promptStart = body.indexOf("<details><summary>📋 Fix prompt for AI coding agents");
     expect(promptStart).toBeGreaterThan(-1);
     const promptEnd = body.indexOf("</details>", promptStart) + "</details>".length;
     expect(body.indexOf(BADGE_URL)).toBeGreaterThan(promptEnd);

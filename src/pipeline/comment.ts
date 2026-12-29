@@ -16,7 +16,11 @@ import {
   type ReviewOutput,
 } from "../review/schema";
 import { redactSecrets } from "./redact";
-import { buildAgentFixPromptSection, type AgentFixPromptPr } from "./fix-prompt";
+import {
+  buildAgentFixPromptSection,
+  splitLegacyFindingBody,
+  type AgentFixPromptPr,
+} from "./fix-prompt";
 import { isBudgetRefusal } from "../contracts/recovery-budget";
 import type { Assessment, Coverage, Scope, Discussion } from "../../packages/shared/src/recheck-wire";
 import { ASSESSMENT_TARGET_CAP } from "../../packages/shared/src/recheck-wire";
@@ -161,6 +165,11 @@ export function buildRerunBadgeLine(badge: RerunBadge): string {
   return `[Rerun review](${buildRerunBadgeUrl(badge)})`;
 }
 
+/** Single-line action bar shown directly after the overview/fix prompt. */
+export function buildActionBarLine(badge: RerunBadge): string {
+  return `[Open in Dashboard & mark feedback](${buildDashboardPrUrl(badge)}) · ${buildRerunBadgeLine(badge)}`;
+}
+
 function openFoldCount(text: string): number {
   return (text.match(/<details>/g) ?? []).length - (text.match(/<\/details>/g) ?? []).length;
 }
@@ -278,6 +287,38 @@ function stripFactEcho(
  * degraded when it cannot fit alone. `limit` lets the prepared body pass its
  * marker-reserved ceiling, so the two clamps agree on what the tail may consume.
  */
+type CardRenderOptions = RenderReviewMarkdownOptions & { sinceSha?: string };
+
+/** Rebuild the top metadata line so `since` sits before `Gate`. */
+function applyCardMetadata(
+  body: string,
+  review: ReviewOutput,
+  options: CardRenderOptions | undefined,
+): string {
+  const sinceSha = options?.sinceSha;
+  if (sinceSha === undefined || sinceSha === "") return body;
+  const verdictHead = renderVerdictHead(review, undefined);
+  if (!body.startsWith(verdictHead)) return body;
+  const segments: string[] = [];
+  if (typeof options?.round === "number") segments.push(`Round ${options.round}`);
+  if (typeof options?.headSha === "string") {
+    const sha = options.headSha.replace(/[\r\n]+/g, " ").slice(0, 7);
+    if (sha !== "") segments.push(`\`${sha}\``);
+  }
+  const since = sinceSha.replace(/[\r\n]+/g, " ").slice(0, 7);
+  if (since !== "") segments.push(`since \`${since}\``);
+  if (typeof options?.gateFloor === "number") {
+    const score = typeof review.tally?.scorePct === "number" ? review.tally.scorePct : null;
+    const passed = score !== null && score >= options.gateFloor;
+    segments.push(`Gate ${options.gateFloor}${passed ? " passed" : ""}`);
+  }
+  const engineHead = renderVerdictHead(review, options);
+  const rest = body.startsWith(engineHead)
+    ? body.slice(engineHead.length)
+    : body.slice(verdictHead.length);
+  return `${verdictHead}\n\n${segments.join(" · ")}${rest}`;
+}
+
 export function buildReviewBody(
   output: ReviewOutput,
   omittedFindings = 0,
@@ -286,10 +327,8 @@ export function buildReviewBody(
   seatCoverage?: ReviewCoverage | null,
   fixPrompt?: { pr: AgentFixPromptPr; includeNit?: boolean; secretValues?: readonly string[] },
   rerunBadge?: RerunBadge | null,
-  renderOptions?: RenderReviewMarkdownOptions,
+  renderOptions?: CardRenderOptions,
 ): string {
-  const badge = rerunBadge == null ? "" : buildRerunBadgeLine(rerunBadge);
-  const badgeReserve = badge === "" ? 0 : badge.length + 2;
   let rendered = output;
   if (output.incomplete !== undefined) {
     const bounded = boundIncomplete(output.incomplete);
@@ -304,36 +343,58 @@ export function buildReviewBody(
   rendered = {
     ...rendered,
     summary_md: rendered.summary_md === undefined ? undefined : dropAllSuggestionFences(rendered.summary_md),
-    findings: rendered.findings.map((fnd) => ({
-      ...fnd,
-      body: dropAllSuggestionFences(fnd.body),
-      ...(fnd.fix === undefined ? {} : { fix: dropAllSuggestionFences(fnd.fix) }),
-    })),
+    findings: rendered.findings.map((fnd) => {
+      const body = dropAllSuggestionFences(fnd.body);
+      const fix = fnd.fix === undefined ? undefined : dropAllSuggestionFences(fnd.fix);
+      const legacy = splitLegacyFindingBody(body);
+      if (!legacy.hadLegacy) {
+        return { ...fnd, body, ...(fix === undefined ? {} : { fix }) };
+      }
+      const cleanedFix = fix !== undefined && fix.trim() !== "" ? fix : legacy.fixSketch;
+      return {
+        ...fnd,
+        body: legacy.why === "" ? body : legacy.why,
+        ...(cleanedFix.trim() === "" ? {} : { fix: cleanedFix }),
+      };
+    }),
   };
   if (rendered.summary_md !== undefined) {
     rendered = { ...rendered, summary_md: truncateSummary(rendered.summary_md) };
   }
-  let core = renderReviewMarkdown(rendered, renderOptions);
-  const closure = reportParts === undefined ? "" : reportParts.revalidated;
+  const engineCore = renderReviewMarkdown(rendered, renderOptions);
   const seatLine = partialSeatCoverageLine(seatCoverage);
   const footer = omittedFindings > 0 ? `*(+${omittedFindings} more findings omitted)*` : "";
-  const closureReserve = closure === "" ? 0 : closure.length + 2;
-  const seatReserve = seatLine === "" ? 0 : seatLine.length + 2;
-  const footerReserve = footer === "" ? 0 : footer.length + 2;
   const tail =
     reportParts === undefined
       ? ""
-      : buildReportTail(reportParts.report, limit - closureReserve - seatReserve - footerReserve);
-  if (reportParts !== undefined) {
-    core = insertReportFields(core, reportParts.report, rendered, renderOptions);
-  }
+      : mergeRejectedIntoFold(
+          reportParts.revalidated,
+          reportParts.report,
+          limit - (seatLine === "" ? 0 : seatLine.length + 2) - (footer === "" ? 0 : footer.length + 2),
+        );
   const reserved =
-    closureReserve + seatReserve + footerReserve + (tail === "" ? 0 : tail.length + 2) + badgeReserve;
-  const body = [clampKeepingHead(core, limit - reserved), seatLine, closure, footer, tail]
-    .filter((part) => part !== "")
-    .join("\n\n");
-  if (fixPrompt === undefined) return badge === "" ? body : `${body}\n\n${badge}`;
-  const remaining = limit - body.length - 2 - badgeReserve;
+    (seatLine === "" ? 0 : seatLine.length + 2) +
+    (footer === "" ? 0 : footer.length + 2) +
+    (tail === "" ? 0 : tail.length + 2);
+  const coreBudget = Math.max(0, limit - reserved);
+  const actionBar = rerunBadge == null ? "" : buildActionBarLine(rerunBadge);
+  const needsInsert =
+    reportParts !== undefined || actionBar !== "" || fixPrompt !== undefined;
+  const composeCore = (fixPromptSection: string): string => {
+    if (!needsInsert) return applyCardMetadata(engineCore, rendered, renderOptions);
+    const inserted = insertReportFields(engineCore, reportParts?.report ?? null, rendered, renderOptions, {
+      actionBar,
+      fixPromptSection,
+    });
+    return applyCardMetadata(inserted, rendered, renderOptions);
+  };
+  const assemble = (core: string): string =>
+    [clampKeepingHead(core, coreBudget), seatLine, footer, tail]
+      .filter((part) => part !== "")
+      .join("\n\n");
+  const baseBody = assemble(composeCore(""));
+  if (fixPrompt === undefined) return baseBody;
+  const remaining = limit - baseBody.length - 2;
   const section = buildAgentFixPromptSection({
     pr: fixPrompt.pr,
     findings: rendered.findings,
@@ -341,9 +402,8 @@ export function buildReviewBody(
     ...(fixPrompt.secretValues === undefined ? {} : { secretValues: fixPrompt.secretValues }),
     maxChars: remaining,
   });
-  if (section === null) return badge === "" ? body : `${body}\n\n${badge}`;
-  const withSection = `${body}\n\n${section}`;
-  return badge === "" ? withSection : `${withSection}\n\n${badge}`;
+  if (section === null) return baseBody;
+  return assemble(composeCore(section));
 }
 
 
@@ -374,82 +434,115 @@ export type ClosureCoverage = {
   contextCoverage: Coverage;
 };
 
-function closureCoverageLine(coverage: ClosureCoverage): string {
-  return (
-    `Reassessed ${coverage.assessed}/${coverage.selected} prior finding(s) this round` +
-    ` · ${coverage.invalidOutput} invalid-output · ${coverage.omitted} omitted` +
-    ` · ${coverage.capped} over cap · ${coverage.totalOpen} recheckable` +
-    ` · context coverage: ${coverage.contextCoverage}`
-  );
-}
-
-function priorFindingLines(rows: ClosureRow[]): string[] {
-  const shown = rows.slice(0, CLOSURE_MAX_ROWS);
-  const overflow = rows.length - shown.length;
-  const cell = (text: string): string =>
-    text.replace(/\n/g, " ").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replace(/\|/g, "\\|");
-  const lines: string[] = [];
-  if (shown.length > 0) {
-    lines.push(
-      "",
-      "| finding | disposition | evidence | thread |",
-      "|---|---|---|---|",
-      ...shown.map(
-        (row) =>
-          `| ${cell(row.title)} ` +
-          `| ${cell(row.disposition)} (${cell(row.reason)}) ` +
-          `| ${cell(row.evidenceKind ?? "-")} ` +
-          `| ${cell(row.thread)} |`,
-      ),
-    );
+/** Human-readable wording for one prior-assessment reason (no internal jargon). */
+function humanPriorReason(reason: Assessment["reason"], evidenceKind: string | null): string {
+  switch (reason) {
+    case "verified-fix":
+      return evidenceKind === "current-code" || evidenceKind === "removed-code" || evidenceKind === "replaced-code"
+        ? "fixed in diff, checked against current code"
+        : "fixed in diff";
+    case "non-fix-dismissal":
+      return "not a real issue";
+    case "conflict":
+      return "conflicts with another assessment";
+    case "identity-drift":
+      return "the finding no longer matches the code";
+    case "no-evidence":
+      return "no supporting evidence found";
+    case "omitted":
+      return "not assessed this round";
+    case "invalid-output":
+      return "could not be assessed from the model output";
+    case "budget":
+      return "left out for review budget";
+    case "context-incomplete":
+      return "review context was incomplete";
+    case "stale-head":
+      return "the reviewed head moved";
   }
-  if (overflow > 0) {
-    lines.push("", `*(+${overflow} more prior finding(s) over the ${CLOSURE_MAX_ROWS}-row display cap)*`);
-  }
-  return lines;
 }
-
 
 const FINDINGS_HEADING = "### Findings";
-const REVALIDATED_OPEN = "<details><summary>Revalidated findings</summary>";
-const REVALIDATED_CLOSE = "</details>";
+const REVALIDATED_TITLE = "Revalidated findings & rejected leads";
+
+/** Plain-text fold body lines for prior findings; no internal labels leak. */
+function buildRevalidatedFoldBody(coverage: ClosureCoverage, rows: ClosureRow[]): {
+  summary: string;
+  body: string;
+} {
+  const shown = rows.slice(0, CLOSURE_MAX_ROWS);
+  const lines: string[] = [];
+  let resolved = 0;
+  let dismissed = 0;
+  if (coverage.selected > 0 || coverage.totalOpen > 0) {
+    const context =
+      coverage.contextCoverage === "complete"
+        ? ""
+        : coverage.contextCoverage === "truncated"
+          ? " Review context was truncated."
+          : " Review context was unavailable.";
+    lines.push(
+      `- **Coverage**: assessed ${coverage.assessed} of ${coverage.selected} prior finding(s) this round; ` +
+        `${coverage.invalidOutput} could not be assessed, ${coverage.omitted} not assessed, ` +
+        `${coverage.capped} left out of this round.${context}`,
+    );
+  }
+  if (shown.length === 0) {
+    lines.push(
+      coverage.totalOpen === 0
+        ? "- **Prior rounds**: None — this is the first review round on this PR."
+        : `- **Prior rounds**: ${coverage.totalOpen} earlier finding${coverage.totalOpen === 1 ? "" : "s"} not shown this round.`,
+    );
+  } else {
+    for (const row of shown) {
+      const title = neutralizeReportText(row.title).replace(/\n/g, " ");
+      const detail = humanPriorReason(row.reason, row.evidenceKind);
+      const thread = row.thread === "-" || row.thread === "" ? "" : `, ${row.thread}`;
+      if (row.disposition === "addressed") {
+        resolved += 1;
+        lines.push(`- **Resolved**: ${title} — ${detail}${thread}.`);
+      } else if (row.disposition === "dismissed") {
+        dismissed += 1;
+        lines.push(`- **Dismissed**: ${title} — ${detail}${thread}.`);
+      } else {
+        lines.push(`- **Unverifiable**: ${title} — ${detail}${thread}.`);
+      }
+    }
+  }
+  if (rows.length > shown.length) {
+    lines.push(`- **Prior rounds**: ${rows.length - shown.length} more earlier finding(s) not shown.`);
+  }
+  const priorCount = rows.length > 0 ? rows.length : coverage.totalOpen;
+  const parts = [resolved > 0 ? `${resolved} resolved` : `${priorCount} prior`];
+  if (dismissed > 0) parts.push(`${dismissed} dismissed`);
+  return { summary: parts.join(" · "), body: lines.join("\n") };
+}
 
 /**
  * The body's ONE prior-findings rendering: a COLLAPSED `<details>` block (the
  * section sits after `### Findings`, so an expanded table would push the
- * current findings down) carrying the §7.10 coverage line and the round's
- * rows. `none` when the round had no prior finding at all, so a first round's
- * body stays clean.
+ * current findings down). Rejected leads from the report are merged into the
+ * same fold by `mergeRejectedIntoFold`.
  */
 export function buildRevalidatedSection(coverage: ClosureCoverage, rows: ClosureRow[]): string {
-  const lines = [REVALIDATED_OPEN];
-  if (rows.length === 0 && coverage.totalOpen === 0) {
-    lines.push("", "none");
-  } else {
-    lines.push("", closureCoverageLine(coverage), ...priorFindingLines(rows));
-  }
-  lines.push("", REVALIDATED_CLOSE);
-  return lines.join("\n");
-}
-
-function planBlock(planToFix: string | null, budget = Number.POSITIVE_INFINITY): string {
-  if (planToFix === null || planToFix === "none") return "none";
-  let longest = 2;
-  for (const run of planToFix.matchAll(/`+/g)) longest = Math.max(longest, run[0].length);
-  const fence = "`".repeat(longest + 1);
-  const prefix = `<details><summary>Expand fix plan</summary>\n\n${fence}md\n`;
-  const suffix = `\n${fence}\n\n</details>`;
-  const room = budget - prefix.length - suffix.length;
-  if (room < 1) return "none";
-  const plan =
-    planToFix.length <= room ? planToFix : `${sliceWithoutSplittingPair(planToFix, room - 1)}…`;
-  return `${prefix}${plan}${suffix}`;
+  const { summary, body } = buildRevalidatedFoldBody(coverage, rows);
+  return `<details><summary>${REVALIDATED_TITLE} (${summary})</summary>\n\n${body}\n\n</details>`;
 }
 
 
 
 const REPORT_STRUCTURE_LINE =
   /^( {0,3})(#{1,6}(?:\s|$)|(?=[^\n]*\|)(?=[^\n]*-)[-|: \t]*$|(?:[-*_][ \t]*){3,}$|(?:=+|-+)[ \t]*$|`{3,}|~{3,}|\||>|[-*+](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$))/;
+
+const REPORT_BULLET_LINE = /^( {0,3})- (.*)$/;
+
+function escapeStructureLine(line: string): string {
+  const match = REPORT_STRUCTURE_LINE.exec(line);
+  if (match === null) return line;
+  const marker = match[2]!;
+  const at = match[1]!.length + (/^\d/.test(marker) ? marker.length - 1 : 0);
+  return `${line.slice(0, at)}\\${line.slice(at)}`;
+}
 
 /**
  * Neutralize a raw report field so markdown reads it as text, not structure.
@@ -497,13 +590,113 @@ function neutralizeReportText(text: string): string {
     .replaceAll("<", "&lt;")
     .split("\n")
     .map((line) => {
-      const match = REPORT_STRUCTURE_LINE.exec(line);
-      if (match === null) return line;
-      const marker = match[2]!;
-      const at = match[1]!.length + (/^\d/.test(marker) ? marker.length - 1 : 0);
-      return `${line.slice(0, at)}\\${line.slice(at)}`;
+      const bullet = REPORT_BULLET_LINE.exec(line);
+      const thematicBreak = /^ {0,3}(?:-[ \t]*){3,}$/.test(line);
+      if (bullet !== null && !thematicBreak && bullet[2]!.trim() !== "") {
+        const content = escapeStructureLine(bullet[2]!);
+        // A nested bullet stays inert; the single-level `- ` bullet is preserved.
+        const safe = /^- ([^]*)$/.test(content) && content.trim() !== "" ? `\\${content}` : content;
+        return `${bullet[1]!}- ${safe}`;
+      }
+      return escapeStructureLine(line);
     })
     .join("\n");
+}
+
+function reportFieldText(value: string | undefined): string {
+  if (value === undefined || value.trim() === "" || value.trim().toLowerCase() === "none") return "";
+  return neutralizeReportText(value);
+}
+
+function reportBulletLines(value: string): string[] {
+  return value
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .map((line) => line.replace(/^[-*+]\s+/, ""))
+    .filter((line) => line !== "");
+}
+
+function decorateAcLine(line: string): string {
+  if (/^(?:[✅❌⚠️]|\[)/u.test(line)) return line;
+  if (/\bunmet\b/i.test(line)) return `❌ ${line}`;
+  if (/\bcut\b/i.test(line) || /\bpartial\b/i.test(line)) return `⚠️ ${line}`;
+  if (/\bmet\b/i.test(line)) return `✅ ${line}`;
+  return line;
+}
+
+/** Linked-issue AC Alert plus the Verified checks fold, rendered above the overview. */
+function buildLinkedIssueBlocks(report: ReportDoc | null, review: ReviewOutput): string[] {
+  if (report === null) return [];
+  const blocks: string[] = [];
+  const verifiedText = reportFieldText(report.verified);
+  const checkCount = verifiedText === "" ? 0 : reportBulletLines(verifiedText).length;
+  const checksLabel = `${checkCount} check${checkCount === 1 ? "" : "s"}`;
+  const verifiedBlock =
+    verifiedText === ""
+      ? ""
+      : `<details><summary>Verified checks (${checksLabel})</summary>\n\n${verifiedText}\n\n</details>`;
+  const acText = reportFieldText(report.linkedIssueAc);
+  if (acText === "") {
+    if (verifiedBlock !== "") blocks.push(verifiedBlock);
+    return blocks;
+  }
+  const acLines = reportBulletLines(acText);
+  let met = 0;
+  let unmet = 0;
+  let cut = 0;
+  for (const line of acLines) {
+    if (/\bunmet\b/i.test(line)) unmet += 1;
+    else if (/\bcut\b/i.test(line)) cut += 1;
+    else if (/\bmet\b/i.test(line)) met += 1;
+  }
+  const total = acLines.length;
+  const passed = met;
+  const clean = review.verdict === "ship it" && review.findings.length === 0 && unmet === 0 && cut === 0 && total > 0;
+  const decorated = acLines.map(decorateAcLine);
+  if (clean) {
+    const tip = [
+      "> [!TIP]",
+      `> **✅ All ${total} / ${total} linked-issue ACs verified** — ready to merge with 0 open findings.`,
+      ">",
+      ...decorated.map((line) => `> - ${line}`),
+    ].join("\n");
+    blocks.push(tip);
+    if (verifiedBlock !== "") blocks.push(verifiedBlock);
+    return blocks;
+  }
+  const remaining = Math.max(0, total - passed);
+  const warningTail =
+    remaining > 0
+      ? `${remaining} item${remaining === 1 ? "" : "s"} need${remaining === 1 ? "s" : ""} fixes before merge.`
+      : `${review.findings.length} open finding${review.findings.length === 1 ? "" : "s"} remain${review.findings.length === 1 ? "s" : ""}.`;
+  const warningLine =
+    total > 0
+      ? `> **Linked-issue AC: ${passed} / ${total} passed** — ${warningTail}`
+      : "> **Linked-issue AC: review required** — linked acceptance criteria need attention before merge.";
+  const checklist = decorated.map((line) => `- ${line}`).join("\n");
+  const scopeSummary =
+    total > 0
+      ? `${total} AC${total === 1 ? "" : "s"}${checkCount > 0 ? ` · ${checksLabel}` : ""}`
+      : `${checksLabel}`;
+  const foldBody = [
+    checklist,
+    ...(verifiedText === "" ? [] : ["", "**Verified checks:**", verifiedText]),
+  ]
+    .join("\n")
+    .trim();
+  const block = [
+    "> [!WARNING]",
+    warningLine,
+    "",
+    `<details><summary>AC checklist & verified scope (${scopeSummary})</summary>`,
+    "",
+    foldBody,
+    "",
+    "</details>",
+  ].join("\n");
+  blocks.push(block);
+  return blocks;
 }
 
 function insertReportFields(
@@ -511,12 +704,16 @@ function insertReportFields(
   report: ReportDoc | null,
   review: ReviewOutput,
   options: RenderReviewMarkdownOptions | undefined,
+  extras: { actionBar: string; fixPromptSection: string },
 ): string {
   let body = rendered;
-  if (report !== null) {
-    const overview = `**What this PR does**: ${neutralizeReportText(report.overview)}`;
-    // Gate Card V1: verdict head (+ metadata), incomplete facts, tally table,
-    // then summary_md / Findings; insert the overview before the latter two.
+  const sections: string[] = [...buildLinkedIssueBlocks(report, review)];
+  if (report !== null) sections.push(`**What this PR does**: ${neutralizeReportText(report.overview)}`);
+  if (extras.fixPromptSection !== "") sections.push(extras.fixPromptSection);
+  if (extras.actionBar !== "") sections.push(extras.actionBar);
+  if (sections.length > 0) {
+    // Gate Card V1.1: insert directly after the Score breakdown (tally fallback)
+    // and before summary_md / Findings.
     const head = renderVerdictHead(review, options);
     const tally = renderTallyTable(review.tally);
     let end = -1;
@@ -545,7 +742,8 @@ function insertReportFields(
       end = findingsAt < 0 ? body.length : findingsAt;
     }
     const tail = body.slice(end).replace(/^\n+/, "");
-    body = tail === "" ? `${body}\n\n${overview}` : `${body.slice(0, end)}\n\n${overview}\n\n${tail}`;
+    const inserted = sections.join("\n\n");
+    body = tail === "" ? `${body}\n\n${inserted}` : `${body.slice(0, end)}\n\n${inserted}\n\n${tail}`;
   }
   if (body.split("\n").includes(FINDINGS_HEADING)) return body;
   return `${body}\n\n${FINDINGS_HEADING}\n\nnone`;
@@ -554,43 +752,58 @@ function insertReportFields(
 /** What a section body becomes when the tail cannot afford its text. */
 export const TRUNCATION_MARKER = "[... truncated to fit the comment limit ...]";
 
-function buildReportTail(report: ReportDoc | null, limit = Number.POSITIVE_INFINITY): string {
-  const field = (value: string | undefined): string =>
-    value === undefined ? "none" : neutralizeReportText(value);
-  const headings = [
-    "### Linked-issue AC",
-    "### ✅ Verified",
-    "### 🗑️ Considered & rejected",
-    "## 🛠️ Plan to fix",
-  ];
-  const bodies = [
-    field(report?.linkedIssueAc),
-    field(report?.verified),
-    field(report?.rejected),
-    planBlock(report?.planToFix ?? null),
-  ];
-  const render = (count = headings.length): string =>
-    headings
-      .slice(0, count)
-      .map((heading, index) => `${heading}\n\n${bodies[index]!}`)
-      .join("\n\n");
-  const fits = (text: string): boolean => text.length + 3 <= limit;
+const MERGED_FOLD_RE = new RegExp(
+  `^<details><summary>${REVALIDATED_TITLE} \\(([^)]*)\\)</summary>\\n\\n([\\s\\S]*?)\\n\\n</details>$`,
+);
 
-  let tail = render();
-  if (fits(tail)) return tail;
-  const base = render(3);
-  bodies[3] = planBlock(report?.planToFix ?? null, limit - base.length - headings[3]!.length - 7);
-  tail = render();
-  if (fits(tail)) return tail;
-  for (const index of [2, 1, 0]) {
-    bodies[index] = TRUNCATION_MARKER;
-    tail = render();
-    if (fits(tail)) return tail;
-  }
-  bodies.fill("none");
-  tail = render();
-  return fits(tail) ? tail : "";
+function rejectedLeadLines(value: string | undefined): string[] {
+  const neutral = reportFieldText(value);
+  if (neutral === "") return [];
+  return neutral
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .map((line) => `- **Dismissed lead**: ${line.replace(/^[-*+]\s+/, "")}`);
 }
+
+function mergeRejectedIntoFold(revalidated: string, report: ReportDoc | null, limit: number): string {
+  const leads = rejectedLeadLines(report?.rejected);
+  const match = MERGED_FOLD_RE.exec(revalidated.trim());
+  let summary: string;
+  let body: string;
+  if (match !== null) {
+    summary = match[1]!;
+    body = match[2]!;
+  } else {
+    const stripped = revalidated
+      .replace(/^<details><summary>[^<]*<\/summary>\n\n?/, "")
+      .replace(/\n\n<\/details>$/, "")
+      .trim();
+    const resolved = (stripped.match(/^- \*\*Resolved\*\*:/gm) ?? []).length;
+    const dismissed = (stripped.match(/^- \*\*Dismissed\*\*:/gm) ?? []).length;
+    const summaryParts = [resolved > 0 ? `${resolved} resolved` : "0 prior"];
+    if (dismissed > 0) summaryParts.push(`${dismissed} dismissed`);
+    summary = summaryParts.join(" · ");
+    body = stripped === "" || stripped === "none" ? "- **Prior rounds**: None — this is the first review round on this PR." : stripped;
+  }
+  if (leads.length > 0) {
+    body = `${body}\n${leads.join("\n")}`;
+    const dismissedMatch = /(\d+) dismissed/.exec(summary);
+    if (dismissedMatch !== null) {
+      const total = Number(dismissedMatch[1]) + leads.length;
+      summary = summary.replace(/\d+ dismissed/, `${total} dismissed`);
+    } else {
+      summary = `${summary} · ${leads.length} dismissed`;
+    }
+  }
+  const render = (foldBody: string): string =>
+    `<details><summary>${REVALIDATED_TITLE} (${summary})</summary>\n\n${foldBody}\n\n</details>`;
+  const tail = render(body);
+  if (tail.length + 2 <= limit) return tail;
+  const degraded = render(TRUNCATION_MARKER);
+  return degraded.length + 2 <= limit ? degraded : "";
+}
+
 
 
 /**
@@ -643,10 +856,7 @@ export function buildPreparedReviewBody(input: {
   emptyFindingsText?: string;
 }): string {
   const roundMarker = `<!-- mstar-inspector:review:v1 round=${input.round} -->`;
-  const header =
-    `Review ${input.round} · commit ${input.headSha.slice(0, 7)}` +
-    (input.sinceSha === undefined ? "" : ` · since ${input.sinceSha.slice(0, 7)}`);
-  const reserve = roundMarker.length + header.length + input.publicationMarker.length + 8;
+  const reserve = roundMarker.length + input.publicationMarker.length + 4;
   const budget = REVIEW_BODY_LIMIT - reserve;
   const fixPromptContext =
     input.pr === undefined
@@ -656,11 +866,12 @@ export function buildPreparedReviewBody(input: {
           ...(input.fixPrompt?.includeNit === undefined ? {} : { includeNit: input.fixPrompt.includeNit }),
           ...(input.fixPrompt?.secretValues === undefined ? {} : { secretValues: input.fixPrompt.secretValues }),
         };
-  const renderOptions: RenderReviewMarkdownOptions = {
+  const renderOptions: CardRenderOptions = {
     round: input.round,
     headSha: input.headSha,
     ...(input.gateFloor === undefined ? {} : { gateFloor: input.gateFloor }),
     ...(input.emptyFindingsText === undefined ? {} : { emptyFindingsText: input.emptyFindingsText }),
+    ...(input.sinceSha === undefined ? {} : { sinceSha: input.sinceSha }),
   };
   const core = stripInspectorMarkerSyntax(
     buildReviewBody(
@@ -674,7 +885,7 @@ export function buildPreparedReviewBody(input: {
       renderOptions,
     ),
   );
-  return `${roundMarker}\n\n${clampKeepingHead(core, budget)}\n\n${header}\n${input.publicationMarker}`;
+  return `${roundMarker}\n\n${clampKeepingHead(core, budget)}\n\n${input.publicationMarker}`;
 }
 
 /**

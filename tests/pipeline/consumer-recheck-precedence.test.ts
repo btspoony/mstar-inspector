@@ -41,8 +41,8 @@ describe("recheck conservative precedence (§7.4)", () => {
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (conflict)");
-    expect(prepared.body).not.toContain("addressed (verified-fix)");
+    expect(prepared.body).toContain("conflicts with another assessment");
+    expect(prepared.body).not.toContain("fixed in diff, checked against current code");
     expect(h.commenterCalls.some((c) => c.op === "resolve")).toBe(false);
     const round = db.raw
       .query(`SELECT assessment_json FROM review_finding_rounds WHERE finding_row_id = ?`)
@@ -63,8 +63,8 @@ describe("recheck conservative precedence (§7.4)", () => {
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (conflict)");
-    expect(prepared.body).not.toContain("addressed (verified-fix)");
+    expect(prepared.body).toContain("conflicts with another assessment");
+    expect(prepared.body).not.toContain("fixed in diff, checked against current code");
     expect(h.commenterCalls.some((c) => c.op === "resolve")).toBe(false);
     const row = db.raw.query("SELECT state FROM review_findings").get() as { state: string };
     expect(row.state).toBe("open");
@@ -72,8 +72,8 @@ describe("recheck conservative precedence (§7.4)", () => {
 
   test("an in-range related index on a non-closure row is not a conflict: the guard only bites `addressed`", async () => {
     for (const verdict of [
-      { disposition: "dismissed", reason: "non-fix-dismissal", expected: "dismissed (non-fix-dismissal)" },
-      { disposition: "unverifiable", reason: "no-evidence", expected: "unverifiable (no-evidence)" },
+      { disposition: "dismissed", reason: "non-fix-dismissal", expected: "not a real issue" },
+      { disposition: "unverifiable", reason: "no-evidence", expected: "no supporting evidence found" },
     ] as const) {
       h = createConsumerHarness();
       h.sandbox.diffStdout = VALID_DIFF;
@@ -94,7 +94,7 @@ describe("recheck conservative precedence (§7.4)", () => {
 
       const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
       expect(prepared.body).toContain(verdict.expected);
-      expect(prepared.body).not.toContain("unverifiable (conflict)");
+      expect(prepared.body).not.toContain("conflicts with another assessment");
       const round = db.raw
         .query(`SELECT assessment_json FROM review_finding_rounds WHERE finding_row_id = ?`)
         .get(TARGET_ROW_ID) as { assessment_json: string } | null;
@@ -140,7 +140,7 @@ describe("recheck conservative precedence (§7.4)", () => {
     const coverage = coverageLineNumbers(prepared.body)!;
     expect(coverage).toEqual(expectedCoverage);
     expect(coverage.assessed + coverage.invalidOutput + coverage.omitted).toBe(coverage.selected);
-    expect(prepared.body).not.toContain("addressed (verified-fix)");
+    expect(prepared.body).not.toContain("fixed in diff, checked against current code");
     expect(h.commenterCalls.some((c) => c.op === "resolve")).toBe(false);
     const thread = db.raw.query("SELECT resolution_state FROM review_threads").get() as {
       resolution_state: string;

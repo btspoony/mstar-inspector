@@ -70,6 +70,13 @@ describe("reportAssignment", () => {
     expect(reportAssignment(input)).toBe(reportAssignment(input));
   });
 
+  test("asks for a 1-2 sentence overview and planToFix literal none", () => {
+    const assignment = reportAssignment({ envelopeJson: "{}", revalidated: "none", prContext: PR_CONTEXT });
+    expect(assignment).toContain("1-2 sentences on what this PR does");
+    expect(assignment).toContain('planToFix`: always write the literal string "none"');
+    expect(assignment).not.toContain("2-3 sentences");
+  });
+
   test("renders every character budget from REPORT_FIELD_MAX_CHARS — the validator's own numbers", () => {
     const assignment = reportAssignment({ envelopeJson: "{}", revalidated: "none", prContext: PR_CONTEXT });
     for (const [field, max] of Object.entries(REPORT_FIELD_MAX_CHARS)) {

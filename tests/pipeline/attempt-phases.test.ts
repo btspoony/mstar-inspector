@@ -595,6 +595,38 @@ describe("prepareAttempt", () => {
     const step = await prepareAttempt(deps, makeRef(payload));
     if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
     expect(step.prepared.reviewPolicy).toBeUndefined();
+    expect(step.prepared.gateFloor).toBeUndefined();
+  });
+
+  test("gateFloor resolves from the target override and workspace default, and omits fail-open when absent", async () => {
+    const { deps, db } = await makeDeps();
+    db.raw.prepare("UPDATE workspaces SET check_min_score = 70 WHERE id = 'default'").run();
+    db.raw
+      .prepare(
+        `UPDATE review_targets
+            SET follow_workspace_defaults = 1, review_config_override_mask = 0
+          WHERE app_id = ?`,
+      )
+      .run(TEST_APP_ID);
+    const inheritedPayload = makePayload();
+    registerGitOpsCommands(h.sandbox, inheritedPayload);
+    h.sandbox.resolvedSha = SHA;
+    const inherited = await prepareAttempt(deps, makeRef(inheritedPayload));
+    if (inherited.kind !== "prepared") throw new Error(`prepare did not hand off: ${inherited.kind}`);
+    expect(inherited.prepared.gateFloor).toBe(70);
+
+    db.raw
+      .prepare(
+        `UPDATE review_targets
+            SET follow_workspace_defaults = 0, review_config_override_mask = 63, check_min_score = 65
+          WHERE app_id = ?`,
+      )
+      .run(TEST_APP_ID);
+    const overridePayload = makePayload();
+    registerGitOpsCommands(h.sandbox, overridePayload);
+    const overridden = await prepareAttempt(deps, makeRef(overridePayload));
+    if (overridden.kind !== "prepared") throw new Error(`prepare did not hand off: ${overridden.kind}`);
+    expect(overridden.prepared.gateFloor).toBe(65);
   });
 
   test("repo-base rules fetched from the PR base SHA merge with the workspace review policy", async () => {

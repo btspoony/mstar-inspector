@@ -136,7 +136,7 @@ describe("incremental review rounds: the compare gate", () => {
       `since ${PREVIOUS_SHA}`,
       "3\t1\tsrc/auth.ts",
     ]);
-    expect(preparedBody()).toContain(`Review 1 · commit ${SHA.slice(0, 7)} · since ${PREVIOUS_SHA.slice(0, 7)}`);
+    expect(preparedBody()).toContain(`Round 1 · \`${SHA.slice(0, 7)}\` · since \`${PREVIOUS_SHA.slice(0, 7)}\``);
   });
 
   for (const [status, exitCode] of [
@@ -167,7 +167,7 @@ describe("incremental review rounds: the compare gate", () => {
         "10\t2\tsrc/auth.ts",
         "5\t0\tdocs/readme.md",
       ]);
-      expect(preparedBody()).toContain(`Review 1 · commit ${SHA.slice(0, 7)}`);
+      expect(preparedBody()).toContain(`Round 1 · \`${SHA.slice(0, 7)}\``);
       expect(preparedBody()).not.toContain(" · since ");
       expect(h.logLines.filter((l) => l.fields.increment_status === (exitCode === 0 ? status : `exit ${exitCode}`))).toHaveLength(1);
     });
