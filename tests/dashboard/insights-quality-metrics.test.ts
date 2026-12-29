@@ -1077,10 +1077,11 @@ describe("createInsightsStore qualityMetrics", () => {
     const excluded = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
     expect(excluded.qualityMetrics.median_fix_cycle_ms).toBe(0);
 
+    seed("f-must", "must-fix", 100);
     seed("f-should", "should-fix", 300);
     seed("f-nit", "nit", 200);
     const flattened = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
-    expect(flattened.qualityMetrics.median_fix_cycle_ms).toBe(200);
+    expect(flattened.qualityMetrics.median_fix_cycle_ms).toBe(150);
   });
 
   test("hotspot_files counts must-fix findings in total/addressed/open buckets", async () => {

@@ -1380,6 +1380,7 @@ describe("applyFindingGrounding", () => {
       ...synthesizeReview({ findings: [], scoring }),
       findings: [
         finding({
+          mergeClass: "should-fix",
           file_path: null,
           title: "Fallback anchor",
           body: "- **Evidence**: `src/a.ts:1` leaks a handle.",
