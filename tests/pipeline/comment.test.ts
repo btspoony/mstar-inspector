@@ -1640,6 +1640,53 @@ describe("report sections (mstar.report/v1 side document)", () => {
     }
   });
 
+  test("AC parsing takes the first explicit status segment when later segments mention met", () => {
+    const body = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "e7c109b",
+          overview: "Fixes it.",
+          linkedIssueAc: "- AC-1 — unmet: met on Linux only - check macOS",
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(body).not.toContain("> [!TIP]");
+    expect(body).not.toContain("✅ AC-1");
+    expect(body).toContain("> [!WARNING]");
+    expect(body).toContain("Linked-issue AC: 0 / 1 passed");
+    expect(body).toContain("- ❌ AC-1 — unmet: met on Linux only - check macOS");
+  });
+
+  test("AC parsing leaves met prose as unknown", () => {
+    const body = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "e7c109b",
+          overview: "Fixes it.",
+          linkedIssueAc: "- AC-1 — met the goal",
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(body).not.toContain("> [!TIP]");
+    expect(body).toContain("> [!WARNING]");
+    expect(body).toContain("Linked-issue AC: 0 / 1 passed");
+    expect(body).toContain("- ❌ AC-1 — met the goal");
+  });
+
   test("sinceSha merges into the top metadata line between the sha and the gate", () => {
     const publicationMarker = buildPublicationMarker({
       publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",

@@ -647,23 +647,20 @@ const AC_SEPARATOR_RE = /—|–| - |: /;
 
 function classifyAcSegment(segment: string): AcStatus {
   if (AC_PARTIAL_RE.test(segment)) return "partial";
-  if (/\bunmet\b/i.test(segment) || AC_DISQUALIFIER_RE.test(segment)) return "unmet";
-  if (/\bmet\b/i.test(segment)) return "met";
+  if (/\bunmet\b/i.test(segment)) return "unmet";
+  if (AC_DISQUALIFIER_RE.test(segment) && /\bmet\b/i.test(segment)) return "unmet";
+  if (/^[\p{P}\p{S}\s]*met[\p{P}\p{S}\s]*$/iu.test(segment)) return "met";
   return "unknown";
 }
 
 /**
- * The trailing segment wins when it carries a status token (`;` never splits).
- * When it only holds a reason (`met: tests pass`), use the last status segment
- * instead, keeping any negation in that same segment (`not met: fails`).
+ * Scan left to right and return the first explicit status segment (`;` never
+ * splits). Criterion prose and reasons are skipped, so no explicit status
+ * segment means unknown, never met.
  */
 function acLineStatus(line: string): AcStatus {
-  const segments = line.split(AC_SEPARATOR_RE);
-  const trailing = segments[segments.length - 1] ?? "";
-  const trailingStatus = classifyAcSegment(trailing);
-  if (trailingStatus !== "unknown") return trailingStatus;
-  for (let index = segments.length - 2; index >= 0; index -= 1) {
-    const status = classifyAcSegment(segments[index] ?? "");
+  for (const segment of line.split(AC_SEPARATOR_RE)) {
+    const status = classifyAcSegment(segment);
     if (status !== "unknown") return status;
   }
   return "unknown";
