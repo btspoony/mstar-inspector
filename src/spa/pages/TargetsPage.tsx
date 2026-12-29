@@ -353,7 +353,7 @@ export function TargetsView({
                 key={number}
                 className="rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-3"
               >
-                <div className="font-mono text-xs font-semibold text-(--brand-mark-gold)">{number}</div>
+                <div className="font-mono text-xs font-semibold text-(--tone-accent-fg)">{number}</div>
                 <div className="mt-1 text-sm font-medium text-(--text-primary)">{label}</div>
               </div>
             ))}

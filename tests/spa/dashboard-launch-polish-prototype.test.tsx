@@ -64,7 +64,7 @@ describe("dashboard-launch-polish tracked prototype fixture", () => {
     ]);
     expect(FIXTURE.cardGrammar.containers).toEqual([".pn", ".mbd", ".kp", ".fc", ".dt"]);
     expect(FIXTURE.cardGrammar.settingsRowForbiddenClasses).toContain("md:border-l");
-    expect(FIXTURE.insights.tabs).toEqual(["trends", "hotspots", "usage"]);
+    expect(FIXTURE.insights.tabs).toEqual(["trends", "quality", "usage"]);
     expect(FIXTURE.insights.tab1.kpiCount).toBe(3);
     expect(FIXTURE.insights.tab1.chartCards).toBe(2);
     expect(FIXTURE.insights.tab1.chartBottomDeltaPx).toBe(1);
@@ -105,6 +105,11 @@ describe("dashboard-launch-polish tracked prototype fixture", () => {
     expect(PROTOTYPE).toContain(".gml");
     expect(PROTOTYPE).toContain("Gate 80");
     expect(PROTOTYPE).toContain(".cal");
+    for (const tab of FIXTURE.insights.tabs) {
+      expect(PROTOTYPE).toContain(`data-section="${tab}"`);
+    }
+    expect(PROTOTYPE).toContain("<svg");
+    expect(PROTOTYPE).toContain("Provider / model");
   });
 
   test("prototype carries no local process identifiers", () => {

@@ -306,7 +306,7 @@ export function ScoreGateBar({
         </div>
       </section>
 
-      {dimensionItems.length === 0 ? null : (
+      {dimensionItems.length === 0 && !hasMeta ? null : (
         <section
           data-slot="score-dimensions"
           className="overflow-hidden rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card)"

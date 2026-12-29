@@ -27,10 +27,10 @@ const qualityMetricsSchema = z.object({
   unverifiable_count: z.number(),
   unverifiable_by_reason: z.record(z.string(), z.number()),
   top_categories: z.array(z.object({ category: z.string(), count: z.number() })),
-  first_pass_rate: z.number().nullable().optional(),
-  first_pass_reviews: z.number().optional(),
-  first_pass_passed: z.number().optional(),
-  median_fix_cycle_ms: z.number().nullable().optional(),
+  first_pass_rate: z.number().nullable().optional().catch(null),
+  first_pass_reviews: z.number().optional().catch(undefined),
+  first_pass_passed: z.number().optional().catch(undefined),
+  median_fix_cycle_ms: z.number().nullable().optional().catch(null),
   hotspot_files: z.array(
     z.object({
       file_path: z.string(),
@@ -38,7 +38,7 @@ const qualityMetricsSchema = z.object({
       total: z.number(),
       addressed: z.number(),
       open: z.number(),
-      must_fix: z.number().optional(),
+      must_fix: z.number().optional().catch(undefined),
     }),
   ),
   total_credit_micros: z.number(),

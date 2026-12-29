@@ -60,7 +60,7 @@
     "settingsRowForbiddenClasses": ["md:border-l"]
   },
   "insights": {
-    "tabs": ["trends", "hotspots", "usage"],
+    "tabs": ["trends", "quality", "usage"],
     "tab1": {
       "kpiCount": 3,
       "chartCards": 2,

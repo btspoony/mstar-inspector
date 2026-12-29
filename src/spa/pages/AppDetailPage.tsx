@@ -48,6 +48,7 @@ import { spaClick } from "../spa-click";
 import { loadUsableBots } from "./AppsPage";
 import { creditAmount, effectiveMultiplier } from "./credits";
 import { apiBase } from "../workspace-base";
+import { BREADCRUMB_LABELS_EVENT } from "../shell";
 import { NoticeRegion, PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
@@ -248,6 +249,16 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
       cancelledRef.current = true;
     };
   }, [load]);
+  useEffect(() => {
+    if (payload === null) return;
+    const label = appDisplayName(payload.app);
+    if (label === "" || label === appId) return;
+    window.dispatchEvent(
+      new window.CustomEvent(BREADCRUMB_LABELS_EVENT, {
+        detail: { appId, appLabel: label },
+      }),
+    );
+  }, [payload, appId]);
   useEffect(() => {
     if (refreshedRef.current) return;
     if (payload === null || payload.can_manage !== true || payload.blocked) return;

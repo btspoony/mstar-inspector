@@ -72,7 +72,8 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   const [pushedLabels, setPushedLabels] = useState<{
     repos: Record<string, string>;
     bots: Record<string, string>;
-  }>({ repos: {}, bots: {} });
+    apps: Record<string, string>;
+  }>({ repos: {}, bots: {}, apps: {} });
 
   const workspaceRef = workspaceRefOf(pathname);
   const membership = workspaceMembershipForRef(
@@ -82,7 +83,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   const canManage = membership?.role === "owner" || membership?.role === "admin";
   const base = apiBase(pathname);
   const listUrl = scopedPullRequestsUrl(base, { kind: "workspace" });
-  let entityLabels: { repoLabel?: string | null; botLabel?: string | null } = {};
+  let entityLabels: { repoLabel?: string | null; botLabel?: string | null; appLabel?: string | null } = {};
   if (routeMatch?.page === "repos" && routeMatch.targetId !== undefined) {
     const targetId = routeMatch.targetId;
     entityLabels = {
@@ -98,6 +99,8 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
         pushedLabels.bots[botId] ??
         botNameLabelOf(cachedApiJson<unknown>(`${base}/api/review-bots`).snapshot, botId),
     };
+  } else if (routeMatch?.page === "app-detail") {
+    entityLabels = { appLabel: pushedLabels.apps[routeMatch.appId] ?? null };
   }
   const breadcrumb = buildBreadcrumbModel(boot.locale, pathname, search, entityLabels);
   const collapseLabel = t(
@@ -129,6 +132,10 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
           detail.botId !== undefined && detail.botLabel
             ? { ...prev.bots, [detail.botId]: detail.botLabel }
             : prev.bots,
+        apps:
+          detail.appId !== undefined && detail.appLabel
+            ? { ...prev.apps, [detail.appId]: detail.appLabel }
+            : prev.apps,
       }));
     };
     window.addEventListener(BREADCRUMB_LABELS_EVENT, onLabels);
@@ -173,14 +180,6 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
           // workspace change or losing canManage (effect re-run) resets it.
         },
       );
-      void fetch(`${apiBase()}/api/targets`, { credentials: "same-origin" })
-        .then((response) => (response.ok ? response.json() : null))
-        .then((data) => {
-          if (!active || mine !== stamp) return;
-          const rows = parseTargets(data);
-          if (rows !== null) setReposCount(rows.length);
-        })
-        .catch(() => {});
     };
     read(false);
     const onRefresh = () => read(true);
@@ -193,6 +192,23 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
       window.removeEventListener("popstate", onRefresh);
     };
   }, [canManage, listUrl]);
+
+  useEffect(() => {
+    setReposCount(0);
+    if (boot.needsWorkspace === true || boot.supportOnly === true) return;
+    let active = true;
+    void fetch(`${apiBase()}/api/targets`, { credentials: "same-origin" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (!active) return;
+        const rows = parseTargets(data);
+        if (rows !== null) setReposCount(rows.length);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [boot.needsWorkspace, boot.supportOnly, workspaceRef]);
 
   function onNavOpenChange(open: boolean): void {
     if (open) openedPathname.current = window.location.pathname;

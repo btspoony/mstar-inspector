@@ -199,6 +199,10 @@ button,input,select{font:inherit;color:inherit}button{background:0;border:0;padd
           <div class="tbar">
             <div class="ts"><button class="tbt on">Findings 2</button><button class="tbt">Reviews 2</button><button class="tbt">Failures 0</button></div>
           </div>
+          <div class="pn" style="margin-bottom:14px">
+            <div class="swr"><div><div class="mono sm">R2 · 2026-12-28</div><div class="xs mu">claude-sonnet-4-5 · anthropic</div></div><div></div><div class="row"><span class="sc ok">94</span></div></div>
+            <div class="swr"><div><div class="mono sm">R1 · 2026-12-27</div><div class="xs mu">claude-sonnet-4-5 · anthropic</div></div><div></div><div class="row"><span class="sc warn">54</span></div></div>
+          </div>
           <div class="fc s">
             <div class="fr">
               <input type="checkbox" checked aria-label="Select finding">
@@ -218,6 +222,34 @@ button,input,select{font:inherit;color:inherit}button{background:0;border:0;padd
 
         <section id="insights" aria-label="Quality Insights">
           <div class="ph"><div><h1 class="pt">Quality Insights</h1><p class="pds">Throughput, hotspots, and model costs.</p></div></div>
+          <div class="tbar">
+            <div class="ts">
+              <button class="tbt on" data-section="trends">Review trends</button>
+              <button class="tbt" data-section="quality">Quality &amp; hotspots</button>
+              <button class="tbt" data-section="usage">Usage &amp; cost</button>
+            </div>
+          </div>
+          <div class="g2">
+            <div class="pn pad">
+              <div class="bt" style="margin-bottom:7px"><strong>Findings by severity</strong></div>
+              <svg viewBox="0 0 460 184" width="460" height="184" role="img" aria-label="Findings by severity">
+                <rect x="40" y="120" width="18" height="40" fill="var(--chart-4)"></rect>
+                <rect x="80" y="96" width="18" height="64" fill="var(--chart-3)"></rect>
+                <rect x="120" y="72" width="18" height="88" fill="var(--chart-6)"></rect>
+                <rect x="160" y="112" width="18" height="48" fill="var(--chart-5)"></rect>
+              </svg>
+              <div class="lg"><span><span class="lsw" style="background:var(--chart-4)"></span>Must fix</span><span><span class="lsw" style="background:var(--chart-3)"></span>Should fix</span><span><span class="lsw" style="background:var(--chart-6)"></span>May fix</span><span><span class="lsw" style="background:var(--chart-5)"></span>Nit</span></div>
+            </div>
+            <div class="pn pad">
+              <div class="bt" style="margin-bottom:7px"><strong>Reviews by verdict</strong></div>
+              <svg viewBox="0 0 460 184" width="460" height="184" role="img" aria-label="Reviews by verdict">
+                <rect x="40" y="88" width="18" height="72" fill="var(--chart-2)"></rect>
+                <rect x="80" y="120" width="18" height="40" fill="var(--chart-3)"></rect>
+                <rect x="120" y="136" width="18" height="24" fill="var(--chart-4)"></rect>
+              </svg>
+              <div class="lg"><span><span class="lsw" style="background:var(--chart-2)"></span>Ship it</span><span><span class="lsw" style="background:var(--chart-3)"></span>Needs fixes</span><span><span class="lsw" style="background:var(--chart-4)"></span>Blocked</span></div>
+            </div>
+          </div>
           <div class="kps c3">
             <div class="kp"><div class="sm mu">Reviews</div><div class="kpv">42</div></div>
             <div class="kp"><div class="sm mu">Findings</div><div class="kpv">90</div></div>
@@ -241,6 +273,13 @@ button,input,select{font:inherit;color:inherit}button{background:0;border:0;padd
             <div><div class="sm mu">Avg delivery score</div><div class="kpv">86</div></div>
             <div><div class="sm mu">Calibration</div><div>Beta · 42</div></div>
             <div><div class="sm mu">Capped reviews</div><div class="mono">3</div></div>
+          </div>
+          <div class="pn tw" style="margin-top:14px">
+            <table class="dt"><thead><tr><th>Provider / model</th><th class="num">Reviews</th><th class="num">Tokens</th><th class="num">Cost (USD)</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">Anthropic / claude-sonnet-4-5</td><td class="num">26</td><td class="num">462,000</td><td class="num">$3.84</td></tr>
+                <tr><td class="mono">OpenAI / gpt-5.1-codex</td><td class="num">11</td><td class="num">198,000</td><td class="num">$1.48</td></tr>
+              </tbody></table>
           </div>
         </section>
 

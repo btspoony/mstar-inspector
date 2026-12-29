@@ -798,6 +798,7 @@ export const en = {
     selectionSelectAll: "Select all",
     selectionClear: "Clear",
     resolvedInRound: "Resolved in R{round}",
+    resolvedNoRound: "Resolved",
     factorLabels: {
       mustFixFinding: "Must-fix findings",
       shouldFixFinding: "Should-fix findings",

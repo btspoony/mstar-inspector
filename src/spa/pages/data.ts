@@ -2099,7 +2099,10 @@ function parseRowLatestReview(value: unknown): PullRequestRow["latest_review"] {
     }
   }
   const hasCounts = Object.keys(severityCounts).length > 0;
-  const score = typeof value.score === "number" && Number.isFinite(value.score) ? value.score : null;
+  const score =
+    typeof value.score === "number" && Number.isFinite(value.score) && value.score >= 0 && value.score <= 100
+      ? value.score
+      : null;
   const confidencePct =
     typeof value.confidence_pct === "number" &&
     Number.isFinite(value.confidence_pct) &&
@@ -2432,7 +2435,8 @@ function parseScoreDimensions(raw: unknown): PullRequestScoreDimensions | null {
     const score = entry.score === null ? null : finiteCount(entry.score);
     if (score === null && entry.score !== null) continue;
     if (score !== null && (score < 0 || score > 100)) continue;
-    const weight = finiteCount(entry.weight);
+    const rawWeight = finiteCount(entry.weight);
+    const weight = rawWeight !== null && rawWeight >= 0 && rawWeight <= 100 ? rawWeight : null;
     const factors = Array.isArray(entry.factors)
       ? entry.factors.filter(
           (factor): factor is PullRequestScoreFactor => typeof factor === "string" || isRecord(factor),

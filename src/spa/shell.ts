@@ -9,6 +9,7 @@ export { BREADCRUMB_LABELS_EVENT } from "./pages/data";
 export type BreadcrumbEntityLabels = {
   repoLabel?: string | null;
   botLabel?: string | null;
+  appLabel?: string | null;
 };
 
 export type BreadcrumbLabelsEventDetail = {
@@ -16,6 +17,8 @@ export type BreadcrumbLabelsEventDetail = {
   repoLabel?: string | null;
   botId?: string;
   botLabel?: string | null;
+  appId?: string;
+  appLabel?: string | null;
 };
 
 export type ShellNavItem = { href: string; label: string; current: boolean };
@@ -208,10 +211,16 @@ export function buildBreadcrumbModel(
   }
   if (route?.page === "app-detail") {
     const listLabel = t(locale, "nav.apps");
-    if (isOpaqueEntityId(route.appId)) return [{ label: listLabel, current: true }];
+    const appLabel =
+      entityLabels?.appLabel != null && entityLabels.appLabel !== "" && !isOpaqueEntityId(entityLabels.appLabel)
+        ? entityLabels.appLabel
+        : isOpaqueEntityId(route.appId)
+          ? null
+          : route.appId;
+    if (appLabel === null) return [{ label: listLabel, current: true }];
     return [
       { label: listLabel, href: navHref("/dashboard/apps", wsRef), current: false },
-      { label: route.appId, current: true },
+      { label: appLabel, current: true },
     ];
   }
   if (route?.page === "settings") {

@@ -738,6 +738,7 @@ export const zhCN: WorkspaceDictionary = {
     selectionSelectAll: "全选",
     selectionClear: "清空",
     resolvedInRound: "已在 R{round} 修复",
+    resolvedNoRound: "已修复",
     factorLabels: {
       mustFixFinding: "存在必须修复问题",
       shouldFixFinding: "存在建议修复问题",

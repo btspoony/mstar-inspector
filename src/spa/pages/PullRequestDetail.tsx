@@ -65,7 +65,6 @@ import {
   COPY_OUTCOME_MS,
   copyOutcomeLabel,
   defaultFamily,
-  foldLabel,
   formatReviewDuration,
   recordId,
   reviewAttribution,
@@ -1475,9 +1474,14 @@ export function PullRequestDetailView({
                                       className={resolved ? RESOLVED_PILL : SEVERITY_PILL[group.tone]}
                                     >
                                       {resolved
-                                        ? t(locale, "pullRequests.resolvedInRound", {
-                                            round: finding.last_seen_round ?? finding.review_round ?? 1,
-                                          })
+                                        ? (() => {
+                                            const resolvedRound = finding.last_seen_round ?? finding.review_round;
+                                            return resolvedRound === null
+                                              ? t(locale, "pullRequests.resolvedNoRound")
+                                              : t(locale, "pullRequests.resolvedInRound", {
+                                                  round: resolvedRound,
+                                                });
+                                          })()
                                         : group.label}
                                     </span>
                                     {location === "" ? null : (
@@ -1507,7 +1511,7 @@ export function PullRequestDetailView({
                                       className="self-start text-xs font-medium text-(--tone-accent-fg) hover:underline"
                                       aria-expanded={open}
                                       aria-controls={id}
-                                      aria-label={foldLabel(locale, open, finding.title, position + 1)}
+                                      aria-label={`${t(locale, open ? "pullRequests.hideDetails" : "pullRequests.showWhyFix")} — ${finding.title === "" ? `#${position + 1}` : `${finding.title} · #${position + 1}`}`}
                                       onClick={() =>
                                         setOpenFindings((previous) => ({ ...previous, [findingKey]: !open }))
                                       }

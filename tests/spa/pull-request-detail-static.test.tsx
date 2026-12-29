@@ -731,8 +731,8 @@ describe("pull request detail face (static SSR)", () => {
       { expanded: false, hidden: true },
     ]);
     expect(read.otherLabels).toEqual([
-      `${t("en", "pullRequests.expand")} — Drop the unsafe default · #1`,
-      `${t("en", "pullRequests.expand")} — #2`,
+      `${t("en", "pullRequests.showWhyFix")} — Drop the unsafe default · #1`,
+      `${t("en", "pullRequests.showWhyFix")} — #2`,
     ]);
 
     const legacyOnly = face({ findings: page(outOfSet) }, {}, DETAIL.latest_review, 0);
@@ -762,9 +762,9 @@ describe("pull request detail face (static SSR)", () => {
     expect(pairs.filter((pair) => pair.expanded)).toHaveLength(1);
     expect(pairs.filter((pair) => !pair.expanded)).toHaveLength(2);
     expect(labels).toEqual([
-      `${t("en", "pullRequests.collapse")} — Use a parameterized query · #1`,
-      `${t("en", "pullRequests.expand")} — Session cookie lacks HttpOnly · #1`,
-      `${t("en", "pullRequests.expand")} — Rename tmp to pending · #1`,
+      `${t("en", "pullRequests.hideDetails")} — Use a parameterized query · #1`,
+      `${t("en", "pullRequests.showWhyFix")} — Session cookie lacks HttpOnly · #1`,
+      `${t("en", "pullRequests.showWhyFix")} — Rename tmp to pending · #1`,
     ]);
   });
 
@@ -797,8 +797,8 @@ describe("pull request detail face (static SSR)", () => {
       ),
     );
     expect(labels).toEqual([
-      `${t("en", "pullRequests.collapse")} — Guard the write · #1`,
-      `${t("en", "pullRequests.collapse")} — Guard the write · #2`,
+      `${t("en", "pullRequests.hideDetails")} — Guard the write · #1`,
+      `${t("en", "pullRequests.hideDetails")} — Guard the write · #2`,
     ]);
     expect(new Set(labels).size).toBe(2);
   });
@@ -816,8 +816,8 @@ describe("pull request detail face (static SSR)", () => {
       ),
     );
     expect(findingLabels).toEqual([
-      `${t("en", "pullRequests.collapse")} — #1`,
-      `${t("en", "pullRequests.expand")} — #1`,
+      `${t("en", "pullRequests.hideDetails")} — #1`,
+      `${t("en", "pullRequests.showWhyFix")} — #1`,
     ]);
   });
 

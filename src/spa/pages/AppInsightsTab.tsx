@@ -719,6 +719,7 @@ export function TokenUsageCharts({
             series={costSeries}
             formatTick={(value: number) => `$${value.toFixed(2)}`}
             formatValue={formatUsd}
+            allowDecimals
             axisWidth={40}
           />
         </ChartCard>

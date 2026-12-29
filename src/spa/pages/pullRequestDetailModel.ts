@@ -96,15 +96,44 @@ export function parseFindingBlocks(text: string): FindingBlock[] {
     const segments = textSegments(chunk);
     if (segments.length > 0) blocks.push({ kind: "text", segments });
   };
-  const fence = /```[^\n`]*\n([\s\S]*?)(?:\n?```|$)/g;
-  let last = 0;
-  for (const match of normalized.matchAll(fence)) {
-    const index = match.index ?? 0;
-    pushText(normalized.slice(last, index));
-    blocks.push({ kind: "code", code: match[1] ?? "" });
-    last = index + match[0].length;
+  const lines = normalized.split("\n");
+  let textLines: string[] = [];
+  const flushText = (): void => {
+    if (textLines.length === 0) return;
+    pushText(textLines.join("\n"));
+    textLines = [];
+  };
+  let cursor = 0;
+  while (cursor < lines.length) {
+    const opening = /^(`{3,})[^`]*$/.exec(lines[cursor] ?? "");
+    if (opening === null) {
+      textLines.push(lines[cursor] ?? "");
+      cursor += 1;
+      continue;
+    }
+    const fenceLength = opening[1]?.length ?? 3;
+    const start = cursor;
+    cursor += 1;
+    const codeLines: string[] = [];
+    let closed = false;
+    while (cursor < lines.length) {
+      const closing = /^(`{3,})\s*$/.exec(lines[cursor] ?? "");
+      if (closing !== null && (closing[1]?.length ?? 0) >= fenceLength) {
+        closed = true;
+        cursor += 1;
+        break;
+      }
+      codeLines.push(lines[cursor] ?? "");
+      cursor += 1;
+    }
+    if (!closed) {
+      textLines.push(...lines.slice(start, cursor));
+      continue;
+    }
+    flushText();
+    blocks.push({ kind: "code", code: codeLines.join("\n") });
   }
-  pushText(normalized.slice(last));
+  flushText();
   return blocks;
 }
 

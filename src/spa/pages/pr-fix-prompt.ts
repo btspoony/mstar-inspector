@@ -166,7 +166,8 @@ function renderChecklist(items: readonly PreparedFinding[]): string[] {
     const location = locationOf(item);
     const locationPart = location === "" ? "" : `\`${location}\` `;
     const title = item.title.replace(/\s+/g, " ").trim();
-    return `- [ ] ${locationPart}(${item.mergeClass}): ${title}`;
+    const fix = item.fix.replace(/\s+/g, " ").trim();
+    return `- [ ] ${locationPart}(${item.mergeClass}): ${title}${fix === "" ? "" : ` — Fix: ${fix}`}`;
   });
 }
 
