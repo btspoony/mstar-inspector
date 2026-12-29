@@ -1522,12 +1522,42 @@ describe("report sections (mstar.report/v1 side document)", () => {
     expect(mixed).toContain("⚠️ AC-3 — partially met");
   });
 
+  test("AC parsing counts negative-phrased criteria ending in met as passed", () => {
+    for (const ac of [
+      "- No breaking API changes — met",
+      "- Failed publication does not insert a result — met",
+    ] as const) {
+      const body = buildReviewBody(
+        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+        0,
+        {
+          report: {
+            schema: "mstar.report/v1",
+            headSha: "e7c109b",
+            overview: "Fixes it.",
+            linkedIssueAc: ac,
+            verified: "none",
+            rejected: "none",
+            planToFix: "none",
+          },
+          revalidated: "none",
+        },
+      );
+      expect(body).toContain("> [!TIP]");
+      expect(body).toContain("All 1 / 1 linked-issue ACs verified");
+      expect(body).toContain(`> - ✅ ${ac.slice(2)}`);
+      expect(body).not.toContain("> [!WARNING]");
+    }
+  });
+
   test("AC parsing fails safe on qualified or pre-decorated lines", () => {
     for (const [ac, rendered] of [
       ["- AC-1 — not ready; unit tests met", "- ❌ AC-1 — not ready; unit tests met"],
       ["- AC-1 — partly met", "- ⚠️ AC-1 — partly met"],
       ["- AC-1 — met in part", "- ⚠️ AC-1 — met in part"],
       ["✅ AC-1 — not fully met", "- ❌ AC-1 — not fully met"],
+      ["- AC-1 — not fully met", "- ❌ AC-1 — not fully met"],
+      ["- AC-1 — never met", "- ❌ AC-1 — never met"],
     ] as const) {
       const body = buildReviewBody(
         { schema: "mstar.review/v1", verdict: "ship it", findings: [] },

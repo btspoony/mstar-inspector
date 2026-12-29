@@ -642,13 +642,21 @@ type AcStatus = "met" | "partial" | "unmet" | "unknown";
 
 const AC_PARTIAL_RE = /\b(?:cut|partial(?:ly)?|partly)\b|\bin part\b/i;
 const AC_DISQUALIFIER_RE =
-  /\b(?:unmet|cut|partial|partially|partly|in part|not|never|no|without|pending|unverified|missing|failed|blocked|skipped)\b/i;
+  /\b(?:not|never|no|without|pending|unverified|missing|failed|blocked|skipped)\b/i;
+const AC_SEPARATOR_RE = /—|–| - |: /g;
 
-/** `met` counts only when no disqualifying or partial wording appears anywhere. */
+/** Only the status segment after the last separator counts; `;` never splits. */
+function acStatusSegment(line: string): string {
+  let start = 0;
+  for (const match of line.matchAll(AC_SEPARATOR_RE)) start = match.index + match[0].length;
+  return line.slice(start);
+}
+
 function acLineStatus(line: string): AcStatus {
-  if (AC_PARTIAL_RE.test(line)) return "partial";
-  if (AC_DISQUALIFIER_RE.test(line)) return "unmet";
-  if (/\bmet\b/i.test(line)) return "met";
+  const segment = acStatusSegment(line);
+  if (AC_PARTIAL_RE.test(segment)) return "partial";
+  if (/\bunmet\b/i.test(segment) || AC_DISQUALIFIER_RE.test(segment)) return "unmet";
+  if (/\bmet\b/i.test(segment)) return "met";
   return "unknown";
 }
 
