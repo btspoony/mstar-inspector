@@ -485,6 +485,7 @@ describe("Task 4 D1 wave and statement budgets", () => {
         workspaceId: "ws-acme",
       });
       expect(list.rows).toHaveLength(1);
+      expect(list.rows[0]!.author_login).toBeNull();
       expect(list.rows[0]!.latest_review?.verdict).toBe("ship it");
       expect(list.rows[0]!.latest_review?.score).toBeNull();
       expect(list.rows[0]!.latest_review?.confidence_pct).toBeNull();
@@ -514,20 +515,37 @@ describe("Task 4 D1 wave and statement budgets", () => {
         envFor(observed),
       );
       expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        pull_request: { author_login: string | null; check_min_score: number | null };
+        latest_review: { round: number | null; caps: string | null; score_version: string | null };
+      };
+      expect(body.pull_request.author_login).toBeNull();
+      expect(body.pull_request.check_min_score).toBe(60);
+      expect(body.latest_review.round).toBeNull();
+      expect(body.latest_review.caps).toBeNull();
+      expect(body.latest_review.score_version).toBeNull();
       const routeEvents = events.slice(1);
       // 1 wave for head+counts batch (+ liveReviewLocks in parallel)
       expect(routeEvents.filter((e) => e.kind === "batch")).toHaveLength(1);
       expect(routeEvents.length).toBeLessThanOrEqual(2);
     }
 
-    // Zero scores must survive as non-null 0, while the batch budget stays unchanged.
+    // Zero scores and beta.3 caps must survive through the same budget.
     db.raw
       .prepare(
         `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict, summary_md, envelope, target_id)
          VALUES ('rev-pr-43', 1, 'acme', 'api', 42, 'abc124', datetime('now'), 'ship it', 'ok', ?, ?)`,
       )
       .run(
-        JSON.stringify({ tally: { scorePct: 0, confidence: { pct: 0, tier: "low" }, calibration_status: "beta" } }),
+        JSON.stringify({
+          tally: {
+            scorePct: 0,
+            confidence: { pct: 0, tier: "low" },
+            calibration_status: "beta",
+            caps: ["partial-seat-coverage"],
+            score_version: "scoring-v2.0-beta.3",
+          },
+        }),
         targetId,
       );
     {
@@ -538,11 +556,21 @@ describe("Task 4 D1 wave and statement budgets", () => {
       );
       expect(res.status).toBe(200);
       const body = (await res.json()) as {
-        latest_review: { score: number | null; confidence_pct: number | null; confidence_tier: string | null };
+        latest_review: {
+          score: number | null;
+          confidence_pct: number | null;
+          confidence_tier: string | null;
+          round: number | null;
+          caps: string | null;
+          score_version: string | null;
+        };
       };
       expect(body.latest_review.score).toBe(0);
       expect(body.latest_review.confidence_pct).toBe(0);
       expect(body.latest_review.confidence_tier).toBe("low");
+      expect(body.latest_review.round).toBeNull();
+      expect(body.latest_review.caps).toBe('["partial-seat-coverage"]');
+      expect(body.latest_review.score_version).toBe("scoring-v2.0-beta.3");
       const routeEvents = events.slice(1);
       expect(routeEvents.filter((e) => e.kind === "batch")).toHaveLength(1);
       expect(routeEvents.length).toBeLessThanOrEqual(2);

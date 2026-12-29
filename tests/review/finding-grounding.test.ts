@@ -1334,6 +1334,82 @@ describe("applyFindingGrounding", () => {
     expect(validateMstarReviewV1(enriched).ok).toBe(true);
   });
 
+  test("recomputes partial-seat-coverage cap and capped scorePct through enrichment and drop re-synthesis", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const scoring = {
+      reviewLevel: "default" as const,
+      hasSpec: true,
+      hasExecutableChanges: true,
+      coverage: {
+        seatsTotal: 2,
+        seatsCompleted: 1,
+        stoppedReason: null,
+        unreviewed: [{ seat: "review", scope: ["src/a.ts"], reason: "omitted" }],
+      },
+    };
+    const valid = finding({
+      mergeClass: "should-fix",
+      file_path: "src/a.ts",
+      title: "Real",
+      body: "Real.",
+      confidence: "high",
+      evidence_tier: "executed",
+    });
+    const ghost = finding({
+      mergeClass: "nit",
+      file_path: "src/ghost.ts",
+      title: "Ghost",
+      body: "Ghost.",
+      confidence: "low",
+      evidence_tier: "single-file-static",
+    });
+    const envelope = synthesizeReview({ findings: [valid, ghost], scoring });
+    expect(envelope.tally?.caps).toContain("partial-seat-coverage");
+    expect(envelope.tally?.scorePct).toBeLessThanOrEqual(85);
+
+    const dropped = captureErrorEvents(() =>
+      applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff(), scoring }),
+    ).result;
+    expect(dropped.findings).toEqual([valid]);
+    expect(dropped.tally?.caps).toContain("partial-seat-coverage");
+    expect(dropped.tally?.scorePct).toBeLessThanOrEqual(85);
+    expect(dropped.tally?.score_version).toBe(SCORING_V2_SCORE_VERSION);
+    expect(validateMstarReviewV1(dropped).ok).toBe(true);
+
+    const enrichOnly = {
+      ...synthesizeReview({ findings: [], scoring }),
+      findings: [
+        finding({
+          mergeClass: "should-fix",
+          file_path: null,
+          title: "Fallback anchor",
+          body: "- **Evidence**: `src/a.ts:1` leaks a handle.",
+          confidence: "low",
+          evidence_tier: "single-file-static",
+        }),
+      ],
+    };
+    const enriched = captureErrorEvents(() =>
+      applyFindingGrounding(enrichOnly, { worktreePath: root, diffPath: missingDiff(), scoring }),
+    ).result;
+    expect(enriched.findings[0]!.file_path).toBe("src/a.ts");
+    expect(enriched.tally?.caps).toContain("partial-seat-coverage");
+    expect(enriched.tally?.scorePct).toBeLessThanOrEqual(85);
+    expect(enriched.tally?.score_version).toBe(SCORING_V2_SCORE_VERSION);
+    expect(validateMstarReviewV1(enriched).ok).toBe(true);
+  });
+
+  test("caps the delivery score for an incomplete verdict", () => {
+    const envelope = synthesizeReview({
+      findings: [],
+      incomplete: { reason: "budget stopped the run", unscanned: ["second half"] },
+      scoring: {},
+    });
+    expect(envelope.verdict).toBe("incomplete");
+    expect(envelope.tally?.caps).toContain("incomplete-verdict");
+    expect(envelope.tally?.scorePct).toBeLessThanOrEqual(80);
+  });
+
   test("bounds droppedPaths to 10 entries of 200 chars and leaks no finding body text", () => {
     const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
     const longPath = `src/${"a".repeat(240)}.ts`;

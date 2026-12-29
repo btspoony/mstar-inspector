@@ -1,4 +1,4 @@
-# image-inputs: 824dbe0173f41e4f327ae6b54d5b5c6a
+# image-inputs: 9e46c08f4e86cdcacbe7317492ae1440
 # mstar-inspector review sandbox image (review-runner containerization).
 #
 # IMAGE INPUTS: this Dockerfile COPYs packages/{runner,shared}/src, but the
@@ -131,7 +131,7 @@ RUN curl --retry 8 --retry-delay 5 --retry-all-errors -fsSL https://cli.github.c
     && { echo "bun $(/usr/local/bin/bun --version)"; gh --version | head -1; } > /etc/mstar-image-versions \
     && cat /etc/mstar-image-versions
 
-# mstar-harness plugin, pinned ref 19e6e7ecbd5ededf221fd5f840acc181b61c6455 (tag v7.0.0-rc.2, bumped 2026-12-29).
+# mstar-harness plugin, pinned ref dbf90319fc9225c68b5acfb5429d5ae287764795 (tag v7.0.0-rc.3, bumped 2026-12-29).
 # Choice: build-time shallow clone (NOT a git submodule, NOT COPY):
 #   - the harness is a separate PUBLIC repo — a submodule would couple this
 #     repo's git metadata to it and require submodule state inside the build
@@ -142,13 +142,13 @@ RUN curl --retry 8 --retry-delay 5 --retry-all-errors -fsSL https://cli.github.c
 # .git is removed after checkout to keep the image lean.
 RUN git init /opt/mstar-harness \
     && git -C /opt/mstar-harness remote add origin https://github.com/btspoony/mstar-harness.git \
-    && git -C /opt/mstar-harness fetch --depth 1 origin 19e6e7ecbd5ededf221fd5f840acc181b61c6455 \
+    && git -C /opt/mstar-harness fetch --depth 1 origin dbf90319fc9225c68b5acfb5429d5ae287764795 \
     && git -C /opt/mstar-harness checkout FETCH_HEAD \
     && git -C /opt/mstar-harness rev-parse HEAD > /opt/mstar-harness-ref \
     && rm -rf /opt/mstar-harness/.git
 # The build proves the pinned tree serves the review flow it is pinned for:
-# `verify-seat-supervision.sh` asserts the cloned pr-review reference carries
-# `## Seat supervision`, naming the checked-out commit on failure.
+# `verify-seat-supervision.sh` asserts the cloned pr-review-operations reference
+# carries `## Seat supervision`, naming the checked-out commit on failure.
 # COPYed below the clone layer so editing the script never invalidates it.
 COPY sandbox-image/verify-seat-supervision.sh /opt/verify-seat-supervision.sh
 RUN sh /opt/verify-seat-supervision.sh

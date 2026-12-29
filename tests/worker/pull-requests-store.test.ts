@@ -925,6 +925,9 @@ describe("pull request detail reads", () => {
       provider: "p1",
       reviewed_at: "2026-01-02 00:00:00",
       head_sha: "sha-r1",
+      round: null,
+      caps: null,
+      score_version: null,
       score: null,
       confidence_pct: null,
       confidence_tier: null,
@@ -953,6 +956,9 @@ describe("pull request detail reads", () => {
         body: "guard it",
         fix: null,
         review_round: 1,
+        state: "open",
+        last_seen_round: 1,
+        resolution_summary: null,
       },
     ]);
 
@@ -1267,6 +1273,171 @@ describe("pull request detail reads", () => {
       targetId: "target-other-app",
     });
     expect(await createReviewBotsStore(db).getPullRequestHead(SCOPE, "acme", "widgets", 131)).toBeNull();
+  });
+
+  test("author_login and effective check_min_score project across list, head and detail", async () => {
+    const db = await detailFixture();
+    const store = createReviewBotsStore(db);
+    await store.upsertPullRequest({ ...PR, authorLogin: "octocat" });
+    db.raw.prepare("UPDATE workspaces SET check_min_score = 72 WHERE id = ?").run(WORKSPACE);
+    expect((await store.listPullRequests(SCOPE)).rows[0]!.author_login).toBe("octocat");
+    expect((await store.getPullRequestDetail(SCOPE, "acme", "widgets", 131))!.head).toMatchObject({
+      author_login: "octocat",
+      check_min_score: 60,
+    });
+    // Inheriting target reads the live workspace floor.
+    db.raw.prepare("UPDATE review_targets SET follow_workspace_defaults = 1, review_config_override_mask = 0 WHERE id = ?").run(TARGET_ID);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(72);
+    // Override target reads its own floor.
+    db.raw
+      .prepare("UPDATE review_targets SET follow_workspace_defaults = 0, review_config_override_mask = 4, check_min_score = 85 WHERE id = ?")
+      .run(TARGET_ID);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(85);
+    // The floor 0 is a valid integer override, never coerced to null or the default.
+    db.raw
+      .prepare("UPDATE review_targets SET follow_workspace_defaults = 0, review_config_override_mask = 4, check_min_score = 0 WHERE id = ?")
+      .run(TARGET_ID);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(0);
+    expect((await store.getPullRequestDetail(SCOPE, "acme", "widgets", 131))!.head.check_min_score).toBe(0);
+    // An inherited floor 0 also survives as 0.
+    db.raw.prepare("UPDATE workspaces SET check_min_score = 0 WHERE id = ?").run(WORKSPACE);
+    db.raw.prepare("UPDATE review_targets SET follow_workspace_defaults = 1, review_config_override_mask = 0 WHERE id = ?").run(TARGET_ID);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(0);
+    // A missing workspace floor falls back to the shared default.
+    db.raw.prepare("UPDATE workspaces SET check_min_score = NULL WHERE id = ?").run(WORKSPACE);
+    db.raw.prepare("UPDATE review_targets SET review_config_override_mask = 0, follow_workspace_defaults = 1 WHERE id = ?").run(TARGET_ID);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(60);
+    // An invalid stored target floor falls back to the shared default too.
+    db.raw.run("PRAGMA ignore_check_constraints = ON");
+    db.raw
+      .prepare("UPDATE review_targets SET follow_workspace_defaults = 0, review_config_override_mask = 4, check_min_score = 150 WHERE id = ?")
+      .run(TARGET_ID);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(60);
+    db.raw.run("PRAGMA ignore_check_constraints = OFF");
+  });
+
+  test("latest_review and reviews carry round, raw caps JSON and score_version with guarded extraction", async () => {
+    const db = await detailFixture();
+    const store = createReviewBotsStore(db);
+    const envelopes: Array<[string, string | null]> = [
+      ["r-v1", JSON.stringify({ tally: { caps: ["partial-seat-coverage"], score_version: "scoring-v2.0-beta.3" } })],
+      ["r-empty", JSON.stringify({ tally: { caps: [], score_version: "   " } })],
+      ["r-wrong", JSON.stringify({ tally: { caps: "nope", score_version: 7 } })],
+      ["r-badjson", "{not json"],
+      ["r-null", null],
+    ];
+    db.raw.run("PRAGMA ignore_check_constraints = ON");
+    envelopes.forEach(([id, envelope], index) => {
+      seedReview(db, id, `2026-01-03 00:00:0${index + 1}`, "approve", 2);
+      db.raw.prepare("UPDATE reviews SET envelope = ? WHERE id = ?").run(envelope, id);
+    });
+    db.raw.run("PRAGMA ignore_check_constraints = OFF");
+    const head = await store.getPullRequestHead(SCOPE, "acme", "widgets", 131);
+    expect(head!.latest_review).toMatchObject({
+      round: 2,
+      caps: null,
+      score_version: null,
+    });
+    const page = await store.listPullRequestReviews(SCOPE, "acme", "widgets", 131, { offset: 0, limit: 10 });
+    expect(page!.items.map((item) => [item.round, item.caps, item.score_version])).toEqual([
+      [2, null, null],
+      [2, null, null],
+      [2, null, null],
+      [2, "[]", null],
+      [2, '["partial-seat-coverage"]', "scoring-v2.0-beta.3"],
+    ]);
+    db.raw.prepare("UPDATE reviews SET reviewed_at = '2026-01-04 00:00:00' WHERE id = 'r-v1'").run();
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.latest_review).toMatchObject({
+      round: 2,
+      caps: '["partial-seat-coverage"]',
+      score_version: "scoring-v2.0-beta.3",
+    });
+  });
+
+  test("a legacy NULL override mask falls back to follow_workspace_defaults for the gate floor", async () => {
+    const db = await detailFixture();
+    const store = createReviewBotsStore(db);
+    await store.upsertPullRequest(PR);
+    for (const trigger of db.raw
+      .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'review_targets'")
+      .all() as Array<{ name: string }>) {
+      db.raw.run(`DROP TRIGGER "${trigger.name}"`);
+    }
+    db.raw.run("ALTER TABLE review_targets DROP COLUMN review_config_override_mask");
+    db.raw.run(
+      "ALTER TABLE review_targets ADD COLUMN review_config_override_mask INTEGER DEFAULT 0 CHECK (review_config_override_mask BETWEEN 0 AND 63)",
+    );
+    db.raw.prepare("UPDATE workspaces SET check_min_score = 72 WHERE id = ?").run(WORKSPACE);
+    db.raw
+      .prepare(
+        "UPDATE review_targets SET check_min_score = 85, review_config_override_mask = NULL, follow_workspace_defaults = 1 WHERE id = ?",
+      )
+      .run(TARGET_ID);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(72);
+    db.raw
+      .prepare("UPDATE review_targets SET review_config_override_mask = NULL, follow_workspace_defaults = 0 WHERE id = ?")
+      .run(TARGET_ID);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(85);
+    expect((await store.getPullRequestDetail(SCOPE, "acme", "widgets", 131))!.head.check_min_score).toBe(85);
+  });
+
+  test("includeResolved widens findings to addressed/dismissed with state, last_seen_round and resolution_summary", async () => {
+    const db = await detailFixture();
+    const store = createReviewBotsStore(db);
+    const base = { mergeClass: "may-fix", title: "t", filePath: "src/a.ts", lineStart: 1, body: "b" };
+    seedFinding(db, { ...base, findingId: "F-addressed" }, "row-add", "addressed", 1, 3);
+    seedFinding(db, { ...base, findingId: "F-dismissed" }, "row-dis", "dismissed", 1, 2);
+    seedFinding(db, { ...base, findingId: "F-reason" }, "row-reason", "addressed", 1, 4);
+    seedFinding(db, { ...base, findingId: "F-disposition" }, "row-disp", "dismissed", 1, 1);
+    seedFinding(db, { ...base, findingId: "F-blank" }, "row-blank", "addressed", 1, 5);
+    db.raw
+      .prepare("UPDATE review_findings SET last_assessment_json = ? WHERE id = ?")
+      .run(JSON.stringify({ disposition: "addressed", reason: "verified-fix" }), "row-add");
+    db.raw
+      .prepare("UPDATE review_findings SET last_assessment_json = ? WHERE id = ?")
+      .run(JSON.stringify({ disposition: "dismissed", reason: "" }), "row-dis");
+    db.raw
+      .prepare("UPDATE review_findings SET last_assessment_json = ? WHERE id = ?")
+      .run(JSON.stringify({ disposition: "", reason: "duplicate-finding" }), "row-reason");
+    db.raw
+      .prepare("UPDATE review_findings SET last_assessment_json = ? WHERE id = ?")
+      .run(JSON.stringify({ disposition: "unverifiable", reason: 42 }), "row-disp");
+    db.raw.prepare("UPDATE review_findings SET last_assessment_json = ? WHERE id = ?").run("{not json", "row-blank");
+
+    const openOnly = await store.listPullRequestFindings(SCOPE, "acme", "widgets", 131, { offset: 0, limit: 10 });
+    expect(openOnly!.total).toBe(1);
+    expect(openOnly!.items.map((item) => item.finding_id)).toEqual(["F-1"]);
+
+    const all = await store.listPullRequestFindings(SCOPE, "acme", "widgets", 131, {
+      offset: 0,
+      limit: 10,
+      includeResolved: true,
+    });
+    expect(all!.total).toBe(6);
+    const byId = new Map(all!.items.map((item) => [item.finding_id, item]));
+    expect(byId.get("F-addressed")).toMatchObject({
+      state: "addressed",
+      last_seen_round: 3,
+      resolution_summary: "addressed: verified-fix",
+    });
+    expect(byId.get("F-dismissed")).toMatchObject({
+      state: "dismissed",
+      last_seen_round: 2,
+      resolution_summary: "dismissed",
+    });
+    expect(byId.get("F-reason")).toMatchObject({ state: "addressed", last_seen_round: 4, resolution_summary: "duplicate-finding" });
+    expect(byId.get("F-disposition")).toMatchObject({ state: "dismissed", resolution_summary: "unverifiable" });
+    expect(byId.get("F-blank")).toMatchObject({ state: "addressed", resolution_summary: null });
+    expect(byId.get("F-1")).toMatchObject({ state: "open", last_seen_round: 1, resolution_summary: null });
+
+    const severity = await store.listPullRequestFindings(SCOPE, "acme", "widgets", 131, {
+      offset: 0,
+      limit: 10,
+      includeResolved: true,
+      severity: "must-fix",
+    });
+    expect(severity!.total).toBe(1);
+    expect(severity!.items.map((item) => item.finding_id)).toEqual(["F-1"]);
   });
 });
 

@@ -132,6 +132,7 @@ describe("GET /api/targets/:targetId/pull-requests", () => {
       title: "Add a thing",
       state: "open",
       head_sha: "sha-1",
+      author_login: null,
       latest_review: null,
       failure_count: 0,
       reviewing: { state: "none" },
@@ -236,6 +237,8 @@ function seedFindings(
     fixedJson?: string;
     firstSeenRound?: number;
     lastSeenRound?: number;
+    state?: "open" | "addressed" | "dismissed";
+    lastAssessmentJson?: string | null;
   }>,
 ): void {
   db.raw
@@ -251,8 +254,8 @@ function seedFindings(
         `INSERT INTO review_findings
            (id, app_id, installation_id, owner, repo, pr_number, finding_id, original_json,
             first_publication_id, last_publication_id, first_seen_sha, last_seen_sha,
-            first_seen_round, last_seen_round, state, created_ms, updated_ms, target_id)
-         VALUES (?, 'app-acme', 77, 'acme', 'widgets', 131, ?, ?, 'p1', 'p1', 'sha-1', 'sha-1', ?, ?, 'open', 1, 1, 'target-app-acme')`,
+            first_seen_round, last_seen_round, state, last_assessment_json, created_ms, updated_ms, target_id)
+         VALUES (?, 'app-acme', 77, 'acme', 'widgets', 131, ?, ?, 'p1', 'p1', 'sha-1', 'sha-1', ?, ?, ?, ?, 1, 1, 'target-app-acme')`,
       )
       .run(
         entry.id,
@@ -271,6 +274,8 @@ function seedFindings(
           }),
         entry.firstSeenRound ?? 1,
         entry.lastSeenRound ?? entry.firstSeenRound ?? 1,
+        entry.state ?? "open",
+        entry.lastAssessmentJson ?? null,
       );
   }
 }
@@ -316,6 +321,7 @@ describe("GET /api/targets/:targetId/pull-requests/:owner/:repo/:number", () => 
     ]);
     expect(Object.keys(body.items[0]!).sort()).toEqual([
       "calibration_status",
+      "caps",
       "confidence_pct",
       "confidence_tier",
       "dimensions",
@@ -326,6 +332,7 @@ describe("GET /api/targets/:targetId/pull-requests/:owner/:repo/:number", () => 
       "reviewed_at",
       "round",
       "score",
+      "score_version",
       "severity_counts",
       "verdict",
     ]);
@@ -352,6 +359,128 @@ describe("GET /api/targets/:targetId/pull-requests/:owner/:repo/:number", () => 
     expect(body.items.map((item) => item.round)).toEqual([2, 1]);
     expect(JSON.parse(body.items[0]!.severity_counts)).toEqual({ "must-fix": 2, "should-fix": 1 });
     expect(body.items[1]!.severity_counts).toBe("{}");
+  });
+
+  test("detail carries author_login, effective check_min_score and latest_review round/caps/score_version", async () => {
+    const db = await fixture();
+    seedInstallation(db);
+    db.raw
+      .prepare("UPDATE pull_requests SET author_login = 'octocat' WHERE app_id = 'app-acme' AND pr_number = 131")
+      .run();
+    db.raw
+      .prepare("UPDATE workspaces SET check_min_score = 88 WHERE id = 'ws-acme'")
+      .run();
+    db.raw
+      .prepare("UPDATE review_targets SET follow_workspace_defaults = 1, review_config_override_mask = 0 WHERE id = 'target-app-acme'")
+      .run();
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, verdict, reviewed_at, app_id, bot_id, target_id, envelope)
+         VALUES ('r-env', 77, 'acme', 'widgets', 131, 'sha-1', 'ship it', '2026-01-02 00:00:00', 'app-acme', 'app-acme', 'target-app-acme', ?)`,
+      )
+      .run(
+        JSON.stringify({
+          tally: {
+            caps: ["partial-seat-coverage"],
+            score_version: "scoring-v2.0-beta.3",
+          },
+        }),
+      );
+    syncReviewBotColumn(db);
+
+    const res = await getFace(detailPath, db);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      pull_request: Record<string, unknown>;
+      latest_review: Record<string, unknown>;
+    };
+    expect(body.pull_request).toMatchObject({
+      author_login: "octocat",
+      check_min_score: 88,
+    });
+    expect(body.latest_review).toMatchObject({
+      round: null,
+      caps: '["partial-seat-coverage"]',
+      score_version: "scoring-v2.0-beta.3",
+    });
+
+    const reviews = (await (await getFace(sectionPath("reviews"), db)).json()) as {
+      items: Array<Record<string, unknown>>;
+    };
+    expect(reviews.items[0]).toMatchObject({
+      caps: '["partial-seat-coverage"]',
+      score_version: "scoring-v2.0-beta.3",
+    });
+
+    const list = (await (await getFace(`/dashboard/acme/api/targets/target-app-acme/pull-requests`, db)).json()) as {
+      pull_requests: Array<Record<string, unknown>>;
+    };
+    expect(list.pull_requests[0]!.author_login).toBe("octocat");
+  });
+
+  test("findings default open-only; ?include_resolved=1 adds addressed/dismissed with state and summary", async () => {
+    const db = await fixture();
+    seedInstallation(db);
+    seedFindings(db, [
+      { id: "row-open", findingId: "F-open", mergeClass: "must-fix", filePath: "src/a.ts", lineStart: 1 },
+      {
+        id: "row-addressed",
+        findingId: "F-addressed",
+        mergeClass: "nit",
+        filePath: "src/a.ts",
+        lineStart: 2,
+        state: "addressed",
+        lastSeenRound: 3,
+        lastAssessmentJson: JSON.stringify({ disposition: "addressed", reason: "verified-fix" }),
+      },
+      {
+        id: "row-dismissed",
+        findingId: "F-dismissed",
+        mergeClass: "nit",
+        filePath: "src/a.ts",
+        lineStart: 3,
+        state: "dismissed",
+        lastSeenRound: 2,
+        lastAssessmentJson: JSON.stringify({ disposition: "dismissed", reason: "not actionable" }),
+      },
+    ]);
+
+    const open = (await (await getFace(sectionPath("findings"), db)).json()) as {
+      items: Array<Record<string, unknown>>;
+      total: number;
+    };
+    expect(open.total).toBe(1);
+    expect(open.items[0]).toMatchObject({
+      finding_id: "F-open",
+      state: "open",
+      last_seen_round: 1,
+      resolution_summary: null,
+    });
+
+    const all = (await (await getFace(`${sectionPath("findings")}?include_resolved=1`, db)).json()) as {
+      items: Array<Record<string, unknown>>;
+      total: number;
+    };
+    expect(all.total).toBe(3);
+    const byId = new Map(all.items.map((item) => [item.finding_id, item]));
+    expect(byId.get("F-addressed")).toMatchObject({
+      state: "addressed",
+      last_seen_round: 3,
+      resolution_summary: "addressed: verified-fix",
+    });
+    expect(byId.get("F-dismissed")).toMatchObject({
+      state: "dismissed",
+      last_seen_round: 2,
+      resolution_summary: "dismissed: not actionable",
+    });
+
+    for (const bad of ["=0", "=true", "=yes"]) {
+      const res = await getFace(`${sectionPath("findings")}?include_resolved${bad}`, db);
+      expect(res.status, bad).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid filter" });
+    }
+    const empty = await getFace(`${sectionPath("findings")}?include_resolved=`, db);
+    expect(empty.status).toBe(200);
   });
 
   test("a repo-wide finding (null file_path) round-trips as ''", async () => {
@@ -391,6 +520,8 @@ describe("GET /api/targets/:targetId/pull-requests/:owner/:repo/:number", () => 
       number: 131,
       owner: "acme",
       repo: "widgets",
+      author_login: null,
+      check_min_score: 60,
     });
     expect(body.pull_request).not.toHaveProperty("failure_count");
     expect(body.pull_request).not.toHaveProperty("latest_review");
@@ -400,6 +531,9 @@ describe("GET /api/targets/:targetId/pull-requests/:owner/:repo/:number", () => 
       provider: "",
       reviewed_at: "2026-01-02 00:00:00",
       head_sha: "sha-1",
+      round: null,
+      caps: null,
+      score_version: null,
       score: null,
       confidence_pct: null,
       confidence_tier: null,
