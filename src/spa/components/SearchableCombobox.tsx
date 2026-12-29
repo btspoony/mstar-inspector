@@ -128,7 +128,7 @@ export function SearchableCombobox({
       <div
         data-disabled={String(disabled)}
         className={cn(
-          "flex h-7.5 items-center gap-1.5 rounded-md border border-(--field-border) bg-(--field-bg) px-2.5 transition-colors duration-(--duration-fast) ease-(--ease-out)",
+          "flex h-(--control-h-md) items-center gap-1.5 rounded-(--radius-control) border border-(--field-border) bg-(--field-bg) px-2.5 transition-colors duration-(--duration-fast) ease-(--ease-out)",
           disabled
             ? "cursor-not-allowed bg-(--surface-inset) opacity-60"
             : "focus-within:border-(--focus-ring) focus-within:ring-2 focus-within:ring-(--focus-ring)",

@@ -1079,7 +1079,7 @@ describe("workspace settings tabs", () => {
       expect(tabsList?.className).toContain("flex-wrap");
       expect(tabsList?.className).toContain("sm:flex-nowrap");
       expect(tabsList?.className).toContain("group-data-[orientation=horizontal]/tabs:h-auto");
-      expect(tabsList?.className).toContain("sm:group-data-[orientation=horizontal]/tabs:h-10");
+      expect(tabsList?.className).toContain("sm:group-data-[orientation=horizontal]/tabs:h-(--tab-h)");
     } finally {
       await page.close();
     }

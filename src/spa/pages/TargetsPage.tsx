@@ -1969,7 +1969,7 @@ function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: s
           <div className="relative w-full min-w-0">
             <TabsList
               variant="line"
-              className="group-data-[orientation=horizontal]/tabs:h-10 w-full min-w-0 justify-start gap-4 overflow-x-auto border-b border-(--border-subtle) p-0"
+              className="group-data-[orientation=horizontal]/tabs:h-(--tab-h) w-full min-w-0 justify-start gap-4 overflow-x-auto border-b border-(--border-subtle) p-0"
             >
               <TabsTrigger value="pull-requests">{t(locale, "targets.tabPullRequests")}</TabsTrigger>
               <TabsTrigger value="insights">{t(locale, "targets.tabInsights")}</TabsTrigger>

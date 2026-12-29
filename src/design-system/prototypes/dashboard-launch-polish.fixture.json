@@ -2,7 +2,7 @@
   "version": 1,
   "prototype": "src/design-system/prototypes/dashboard-launch-polish.html",
   "prototypeRevision": "p1",
-  "theme": "Dawn Brass v0.8",
+  "theme": "Dawn Brass v0.9",
   "singleScore": {
     "range": [0, 100],
     "defaultGate": 80,

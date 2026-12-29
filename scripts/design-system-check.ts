@@ -74,6 +74,7 @@ import {
   scanRetiredPrimitives,
   scanSaveLabels,
   scanSoftDrift,
+  scanSingleSourceSizing,
   scanStaleTenantCopy,
   scanTableGroupCounts,
   scanUnitInCells,
@@ -189,6 +190,15 @@ function walkUxFiles(dir: string, files: string[]): void {
       files.push(rel);
     }
   }
+}
+
+function readSizingSources(): UxSourceFile[] {
+  const files: string[] = [];
+  walkUxFiles(path.join(ROOT, "src/spa"), files);
+  walkUxFiles(path.join(ROOT, "src/design-system"), files);
+  return [...new Set(files)]
+    .sort()
+    .map((file) => ({ file, text: readFileSync(path.join(ROOT, file), "utf8") }));
 }
 
 function readUxSources(): UxSourceFile[] {
@@ -765,6 +775,7 @@ if (import.meta.main) {
       { label: "units in cells", report: scanUnitInCells(sources) },
       { label: "list page metric bands", report: scanListPageMetricBand(sources) },
       { label: "stale tenant copy", report: scanStaleTenantCopy(sources) },
+      { label: "single-source sizing", report: scanSingleSourceSizing(readSizingSources()) },
     ];
     const sortedFindings = reports
       .flatMap(({ report }) => report.findings)

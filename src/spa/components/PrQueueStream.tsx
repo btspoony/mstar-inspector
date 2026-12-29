@@ -293,7 +293,7 @@ export function PrQueueStream({
                   onChange={(event) => setQuery(event.target.value)}
                   placeholder={t(locale, "pullRequests.searchPlaceholder")}
                   aria-label={t(locale, "pullRequests.searchPlaceholder")}
-                  className="h-7.5 w-48 max-w-full bg-(--surface-recessed) pl-8 text-xs md:text-xs"
+                  className="w-48 max-w-full bg-(--surface-recessed) pl-8 text-xs md:text-xs"
                 />
               </div>
             </>

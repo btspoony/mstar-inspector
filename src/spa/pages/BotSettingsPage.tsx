@@ -663,23 +663,23 @@ export function BotQuotaOverridesEditor({
       )}
       <div className="flex flex-wrap items-end gap-2">
         <Input
-          className="h-7.5 w-56 bg-(--surface-recessed)"
+          className="w-56 bg-(--surface-recessed)"
           aria-label={t(locale, "bots.overrideWorkspace")}
           placeholder={t(locale, "bots.overrideWorkspace")}
           value={workspaceId}
           onChange={(event) => setWorkspaceId(event.target.value)}
         />
         <Input
-          className="h-7.5 w-48 bg-(--surface-recessed) tabular-nums"
+          className="w-48 bg-(--surface-recessed) tabular-nums"
           aria-label={`${t(locale, "botDetail.share.monthlyCap")} (${t(locale, "credits.unit")})`}
           placeholder={`${t(locale, "botDetail.share.monthlyCap")} (${t(locale, "credits.unit")})`}
           value={ceiling}
           onChange={(event) => setCeiling(event.target.value)}
         />
-        <Button type="button" variant="outline" size="sm" className="h-7.5" disabled={busy} onClick={cancel}>
+        <Button type="button" variant="outline" size="sm" disabled={busy} onClick={cancel}>
           {t(locale, "common.cancel")}
         </Button>
-        <Button type="button" size="sm" className="h-7.5" disabled={busy || !dirty} onClick={submit}>
+        <Button type="button" size="sm" disabled={busy || !dirty} onClick={submit}>
           {t(locale, "common.save")}
         </Button>
       </div>

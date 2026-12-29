@@ -13,7 +13,8 @@ export type RuleId =
   | "table-group-count"
   | "unit-in-cell"
   | "list-page-metric-band"
-  | "stale-tenant-copy";
+  | "stale-tenant-copy"
+  | "single-source-sizing";
 
 type UxFinding = {
   rule: RuleId;
@@ -1160,6 +1161,64 @@ export function scanStaleTenantCopy(files: readonly UxSourceFile[]): UxRuleRepor
   return reportOf(findings, checkedFiles);
 }
 
+const SIZING_SCAN_FILE = /^src\/(?:spa|design-system)\/.*\.(?:tsx?|jsx?)$/;
+const CORE_SIZING_PRIMITIVES: Readonly<Record<string, true>> = {
+  "src/design-system/primitives/button.tsx": true,
+  "src/design-system/primitives/input.tsx": true,
+  "src/design-system/primitives/select.tsx": true,
+  "src/design-system/primitives/tabs.tsx": true,
+  "src/design-system/primitives/table.tsx": true,
+  "src/design-system/patterns/status-badge.tsx": true,
+};
+const H_7_5_TOKEN = /(?:^|[\s"'`])((?:[a-z0-9-]+:)*h-7\.5)(?=[\s"'`]|$)/g;
+const HARDCODED_CONTROL_TOKEN = /(?:^|[\s"'`])((?:[a-z0-9-]+:)*(?:h-9|h-10|text-sm))(?=[\s"'`]|$)/g;
+
+/**
+ * Rule 9: density and control sizing stay on the single-source tokens.
+ * Flags `h-7.5` page overrides anywhere in `src/spa` / `src/design-system`,
+ * and hardcoded `h-9` / `h-10` / `text-sm` inside the core DS primitives
+ * (`file:` pseudo-element classes stay legal).
+ */
+export function scanSingleSourceSizing(files: readonly UxSourceFile[]): UxRuleReport {
+  const map = sourceMap(files);
+  const findings: UxFinding[] = [];
+  let checkedFiles = 0;
+  for (const [file, raw] of map) {
+    if (!SIZING_SCAN_FILE.test(file)) continue;
+    checkedFiles += 1;
+    const text = stripBlockComments(raw);
+    const core = CORE_SIZING_PRIMITIVES[file] === true;
+    const lines = text.split("\n");
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index] ?? "";
+      const trimmed = line.trim();
+      if (trimmed.startsWith("//") || trimmed.startsWith("*")) continue;
+      for (const match of line.matchAll(H_7_5_TOKEN)) {
+        findings.push({
+          rule: "single-source-sizing",
+          file,
+          line: index + 1,
+          key: match[1] as string,
+          message: `${match[1]} overrides the single-source control height; consume the control token instead`,
+        });
+      }
+      if (!core) continue;
+      for (const match of line.matchAll(HARDCODED_CONTROL_TOKEN)) {
+        const token = match[1] as string;
+        if (token.includes("file:")) continue;
+        findings.push({
+          rule: "single-source-sizing",
+          file,
+          line: index + 1,
+          key: token,
+          message: `core primitive hardcodes ${token}; consume the semantic token instead`,
+        });
+      }
+    }
+  }
+  return reportOf(findings, checkedFiles);
+}
+
 /** Six-page drift counts plus the reproducible core admin noise count. */
 export function buildDriftReport(files: readonly UxSourceFile[]): DriftReport {
   const map = sourceMap(files);
@@ -1172,6 +1231,7 @@ export function buildDriftReport(files: readonly UxSourceFile[]): DriftReport {
     ...scanUnitInCells(files).findings,
     ...scanListPageMetricBand(files).findings,
     ...scanStaleTenantCopy(files).findings,
+    ...scanSingleSourceSizing(files).findings,
   ];
   const soft = scanSoftDrift(files);
   const pages = DRIFT_PAGES.map((page) => {

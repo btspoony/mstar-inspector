@@ -652,7 +652,7 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
         expect(chip.className).toContain("px-2");
       }
       const search = container.querySelector('input[type="search"]') as HTMLElement;
-      expect(search.className).toContain("h-7.5");
+      expect(search.className).toContain("h-(--control-h-md)");
       expect(search.parentElement?.querySelector("svg")).not.toBeNull();
     });
   });
@@ -1046,7 +1046,7 @@ describe("AC-4 PR Queue hero polish", () => {
       expect(open.container.querySelector('[data-slot="combobox-search-icon"]')).toBeNull();
       await press(open.win, open.container.querySelector('[role="combobox"]'));
       expect(open.container.querySelector('[data-slot="combobox-search-icon"]')).not.toBeNull();
-      expect(open.container.querySelector('[data-slot="searchable-combobox"] > div')?.className).toContain("h-7.5");
+      expect(open.container.querySelector('[data-slot="searchable-combobox"] > div')?.className).toContain("h-(--control-h-md)");
     } finally {
       await open.unmount();
     }
