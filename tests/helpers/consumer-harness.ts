@@ -274,18 +274,6 @@ export type CoverageNumbers = {
 };
 
 /**
- * The exact published coverage sentence for these numbers — the ONE place the
- * wording is spelled, so a suite pins the user-visible text without restating
- * it (and a wording change edits this helper, not every assertion).
- */
-export function coverageLine(coverage: CoverageNumbers): string {
-  return (
-    `Reassessed ${coverage.assessed}/${coverage.selected} prior finding(s) this round` +
-    ` · ${coverage.invalidOutput} invalid-output · ${coverage.omitted} omitted`
-  );
-}
-
-/**
  * The published §7.10 coverage line's numbers, so a test can assert the
  * partition identity `assessed + invalid-output + omitted === selected` as
  * arithmetic instead of restating the line's literals. `null` when the body
@@ -293,7 +281,7 @@ export function coverageLine(coverage: CoverageNumbers): string {
  */
 export function coverageLineNumbers(body: string): CoverageNumbers | null {
   const match =
-    /Reassessed (\d+)\/(\d+) prior finding\(s\) this round · (\d+) invalid-output · (\d+) omitted/.exec(body);
+    /assessed (\d+) of (\d+) prior finding\(s\) this round; (\d+) could not be assessed, (\d+) not assessed/.exec(body);
   if (match === null) return null;
   return {
     assessed: Number(match[1]),

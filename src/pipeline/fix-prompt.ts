@@ -24,8 +24,63 @@ export type AgentFixPromptInput = {
 const VERIFICATION_INSTRUCTION =
   "Fix the root cause of each item, add or update targeted regression tests, and run relevant checks without weakening existing assertions.";
 
-const SECTION_OPEN = "<details><summary>Fix prompt for AI coding agents</summary>\n\n";
+const SECTION_TITLE = "📋 Fix prompt for AI coding agents";
 const SECTION_CLOSE = "\n\n</details>";
+
+const LEGACY_LABEL_RE =
+  /^\s*(?:[-*+]\s+)?\*\*(Evidence|Impact|Effort|Risk|Confidence|Evidence tier|Merge class|Fix sketch|Verification|Proposed diff|Suggested|Proposed fix|Recommendation|Remediation|Fix)\*\*\s*:?\s*(.*)$/i;
+
+/**
+ * Split legacy nested finding sections out of `body`: Evidence/Impact remain
+ * the Why text (labels stripped), Fix sketch/fix labels move to the fix, and
+ * confidence/effort/risk/merge-class metadata is dropped.
+ */
+export function splitLegacyFindingBody(raw: string): {
+  hadLegacy: boolean;
+  why: string;
+  fixSketch: string;
+} {
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  let sawLabel = false;
+  let section: "why" | "fix" | "drop" | "none" = "none";
+  const why: string[] = [];
+  const fix: string[] = [];
+  for (const line of lines) {
+    const match = LEGACY_LABEL_RE.exec(line);
+    if (match !== null) {
+      sawLabel = true;
+      const label = match[1]!.toLowerCase();
+      const rest = match[2]!.trim();
+      if (
+        label === "fix sketch" ||
+        label === "fix" ||
+        label === "suggested" ||
+        label === "proposed fix" ||
+        label === "recommendation" ||
+        label === "remediation"
+      ) {
+        section = "fix";
+        if (rest !== "") fix.push(rest);
+      } else if (label === "evidence" || label === "impact") {
+        section = "why";
+        if (rest !== "") why.push(rest);
+      } else {
+        section = "drop";
+      }
+      continue;
+    }
+    if (section === "why") why.push(line);
+    else if (section === "fix") fix.push(line);
+    else if (section === "drop") continue;
+    else why.push(line);
+  }
+  if (!sawLabel) return { hadLegacy: false, why: raw, fixSketch: "" };
+  return {
+    hadLegacy: true,
+    why: why.join("\n").replace(/\n{3,}/g, "\n\n").trim(),
+    fixSketch: fix.join("\n").trim(),
+  };
+}
 
 const BODY_EXCERPT_MAX = 600;
 
@@ -62,6 +117,11 @@ function sanitizeMetadata(text: string, secretValues: readonly string[]): string
 }
 
 function prepareFinding(finding: ReviewFinding, secretValues: readonly string[]): PreparedFinding {
+  const legacy = splitLegacyFindingBody(finding.body);
+  const why = sanitizeFindingText(legacy.hadLegacy ? legacy.why : finding.body, secretValues).trim();
+  const preferredFix =
+    finding.fix !== undefined && finding.fix.trim() !== "" ? finding.fix : legacy.fixSketch;
+  const fix = sanitizeFindingText(preferredFix, secretValues).trim();
   return {
     mergeClass: finding.mergeClass,
     category: sanitizeFindingText(finding.category ?? "", secretValues).trim(),
@@ -69,7 +129,7 @@ function prepareFinding(finding: ReviewFinding, secretValues: readonly string[])
     lineStart: finding.line_start ?? null,
     lineEnd: finding.line_end ?? null,
     title: sanitizeFindingText(finding.title, secretValues).trim(),
-    body: sanitizeFindingText(finding.body, secretValues).trim(),
+    body: fix !== "" ? fix : why,
   };
 }
 
@@ -128,18 +188,19 @@ function renderPrompt(header: string, items: readonly PreparedFinding[], bodyLim
   return `${fence}\n${content}\n${fence}`;
 }
 
-function renderWithinBudget(input: AgentFixPromptInput, budget: number): string | null {
+function renderWithinBudget(input: AgentFixPromptInput, budget: number): { prompt: string; count: number } | null {
   if (!(budget > 0)) return null;
   const secretValues = input.secretValues ?? [];
   const ordered = orderedFindings(input.findings, input.includeNit === true);
   if (ordered.length === 0) return null;
-  const header = `Fix prompt for ${sanitizeMetadata(input.pr.owner, secretValues)}/${sanitizeMetadata(input.pr.repo, secretValues)}#${input.pr.prNumber} (head ${sanitizeMetadata(input.pr.headSha, secretValues)})`;
+  const head = sanitizeMetadata(input.pr.headSha, secretValues).trim().slice(0, 7);
+  const header = `Fix prompt for ${sanitizeMetadata(input.pr.owner, secretValues)}/${sanitizeMetadata(input.pr.repo, secretValues)}#${input.pr.prNumber} (head ${head})`;
   const prepared = ordered.map((finding) => prepareFinding(finding, secretValues));
 
   // Drop lowest-priority tail items first; the fence length is recomputed per render.
   for (let kept = prepared.length; kept >= 1; kept -= 1) {
     const candidate = renderPrompt(header, prepared.slice(0, kept), BODY_EXCERPT_MAX);
-    if (candidate.length <= budget) return candidate;
+    if (candidate.length <= budget) return { prompt: candidate, count: kept };
   }
 
   const first = prepared.slice(0, 1);
@@ -151,16 +212,21 @@ function renderWithinBudget(input: AgentFixPromptInput, budget: number): string 
     if (renderPrompt(header, first, mid).length <= budget) low = mid;
     else high = mid - 1;
   }
-  return renderPrompt(header, first, low);
+  return { prompt: renderPrompt(header, first, low), count: 1 };
 }
 
 export function buildAgentFixPrompt(input: AgentFixPromptInput): string | null {
-  return renderWithinBudget(input, input.maxChars ?? GITHUB_COMMENT_MAX_CHARS);
+  return renderWithinBudget(input, input.maxChars ?? GITHUB_COMMENT_MAX_CHARS)?.prompt ?? null;
 }
 
 export function buildAgentFixPromptSection(input: AgentFixPromptInput): string | null {
   const maxChars = input.maxChars ?? GITHUB_COMMENT_MAX_CHARS;
-  const prompt = renderWithinBudget(input, maxChars - SECTION_OPEN.length - SECTION_CLOSE.length);
-  if (prompt === null) return null;
-  return `${SECTION_OPEN}${prompt}${SECTION_CLOSE}`;
+  const total = orderedFindings(input.findings, input.includeNit === true).length;
+  if (total === 0) return null;
+  const open = (count: number): string =>
+    `<details><summary>${SECTION_TITLE} (${count} ${count === 1 ? "item" : "items"})</summary>\n\n`;
+  // Reserve the longest heading (all items); the actual count only shortens it.
+  const rendered = renderWithinBudget(input, maxChars - open(total).length - SECTION_CLOSE.length);
+  if (rendered === null) return null;
+  return `${open(rendered.count)}${rendered.prompt}${SECTION_CLOSE}`;
 }

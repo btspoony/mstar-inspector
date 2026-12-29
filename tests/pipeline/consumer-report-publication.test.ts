@@ -28,10 +28,10 @@ describe("report publication", () => {
     await consumer(h.makeBatch(makePayload()));
 
     const body = preparedBody();
-    expect(body).toContain("### Linked-issue AC\n\nnone");
-    expect(body).toContain("### ✅ Verified\n\nnone");
-    expect(body).toContain("### 🗑️ Considered & rejected\n\nnone");
-    expect(body).toContain("## 🛠️ Plan to fix\n\nnone");
+    expect(body).not.toContain("Linked-issue AC");
+    expect(body).not.toContain("Verified checks");
+    expect(body).not.toContain("Plan to fix");
+    expect(body).toContain("<summary>Revalidated findings & rejected leads");
     expect(h.sandbox.calls.some((c) => c.cmd.includes("--report-out"))).toBe(false);
   });
 
@@ -55,7 +55,7 @@ describe("report publication", () => {
     await consumer(h.makeBatch(makePayload()));
 
     const body = preparedBody();
-    expect(body).toContain("### Linked-issue AC\n\nnone");
+    expect(body).not.toContain("Linked-issue AC");
     expect(h.sandbox.calls.some((c) => c.cmd.includes("--report-out"))).toBe(true);
     const warn = h.logLines.find((l) => l.fields.report_doc === "invalid-document");
     expect(warn?.fields.report_doc_error).toContain("overview");
@@ -88,7 +88,7 @@ describe("report publication", () => {
     expect(warns[0]!.msg).toContain(SHA);
     const body = preparedBody();
     expect(body).not.toContain("The earlier round's narrative.");
-    expect(body).toContain("### Linked-issue AC\n\nnone");
+    expect(body).not.toContain("Linked-issue AC");
   });
 
   for (const [cause, arrange] of [
@@ -111,7 +111,7 @@ describe("report publication", () => {
 
       const warns = h.logLines.filter((l) => l.level === "warn" && l.fields.report_doc === cause);
       expect(warns).toHaveLength(1);
-      expect(preparedBody()).toContain("### Linked-issue AC\n\nnone");
+      expect(preparedBody()).not.toContain("Linked-issue AC");
     });
   }
 
@@ -137,7 +137,7 @@ describe("report publication", () => {
 
     const body = preparedBody();
     expect(body).not.toContain(marker);
-    expect(body).toContain("### Linked-issue AC\n\nnone");
+    expect(body).not.toContain("Linked-issue AC");
     expect(
       h.logLines.find((l) => l.fields.report_doc === "invalid-document")?.fields.report_doc_error,
     ).toContain("over its");

@@ -323,7 +323,12 @@ import {
 } from "./comment";
 import { readWorkspaceRerunBadgeSettings } from "../store/workspace-rerun-badge";
 import { deploymentModeOf, type DeploymentMode } from "../worker/env";
-import { createTargetsStore } from "../dashboard/targets-store";
+import {
+  createTargetsStore,
+  reviewConfigOverrideMask,
+  REVIEW_CONFIG_OVERRIDE_BITS,
+} from "../dashboard/targets-store";
+import { DEFAULT_CHECK_MIN_SCORE, isCheckMinScoreValue } from "../contracts/review-gate";
 import {
   getLlmProxyEnabled,
   getLlmProxyPolicy,
@@ -2975,6 +2980,8 @@ export type PreparedAttempt = {
   observedChangedLines: number | null;
   seatSelection?: AttemptSeatSelection;
   reviewPolicy?: ReviewPolicyInput;
+  /** Effective Check gate floor resolved during prepare; omitted when unavailable. */
+  gateFloor?: number;
   reconFacts: string[];
   recheckInput: RecheckInput | undefined;
   recheckAssignmentMaxBytes: number | undefined;
@@ -5499,6 +5506,13 @@ async function preparePhase(
           repo: payload.repo,
           prNumber: payload.pr_number,
         });
+  let gateFloor: number | undefined;
+  if (targetRow !== null) {
+    const overridden =
+      (reviewConfigOverrideMask(targetRow) & REVIEW_CONFIG_OVERRIDE_BITS.check_min_score) !== 0;
+    const raw = overridden ? targetRow.check_min_score : targetRow.workspace_check_min_score;
+    gateFloor = isCheckMinScoreValue(raw) ? raw : DEFAULT_CHECK_MIN_SCORE;
+  }
   const admittedSnapshot: PreparedAttempt = {
       headSha,
       runnerDeadlineMs: anchor.execDeadlineMs,
@@ -5516,6 +5530,7 @@ async function preparePhase(
       observedChangedLines,
       seatSelection,
       ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
+      ...(gateFloor === undefined ? {} : { gateFloor }),
       reconFacts,
       recheckInput,
       recheckAssignmentMaxBytes,
@@ -6907,6 +6922,7 @@ async function collectPhase(
     pr: { owner: payload.owner, repo: payload.repo, prNumber: payload.pr_number },
     fixPrompt: { secretValues: progress.secretValues },
     rerunBadge,
+    ...(prepared.gateFloor === undefined ? {} : { gateFloor: prepared.gateFloor }),
   });
   const bodySha256 = await sha256Hex(preparedBody);
 
@@ -9444,6 +9460,9 @@ export function decodeWorkflowInput(
       if (!policy.ok) return null;
       prepared.reviewPolicy = policy.value;
     }
+  if (prepared.gateFloor !== undefined) {
+    if (!isCheckMinScoreValue(prepared.gateFloor)) return null;
+  }
   if (prepared.priorFindings !== undefined) {
     const priorFindings = validatePriorFindings(prepared.priorFindings);
     if (!priorFindings.ok) return null;

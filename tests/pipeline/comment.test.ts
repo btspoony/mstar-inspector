@@ -41,7 +41,6 @@ import {
   REVIEW_BODY_LIMIT,
   safeDeploymentMode,
   SUMMARY_MD_LIMIT,
-  TRUNCATION_MARKER,
   truncateSummary,
   type ClosureCoverage,
   type ClosureRow,
@@ -166,6 +165,35 @@ describe("buildReviewBody", () => {
     expect(body).toContain("#### 🟠 `src/auth.ts:21` — Fractional expiry comparison");
     expect(body).toContain("- **Why**: `Fractional expiry comparison` body. (`bug`)");
     expect(body).toBe(renderReviewMarkdown(output));
+  });
+
+  test("multi-line finding.body collapses into a single Why bullet", () => {
+    const body = buildReviewBody({
+      ...output,
+      findings: [
+        {
+          ...finding("must-fix", "Timing leak"),
+          body: "compares with ===\ntiming leak",
+        },
+      ],
+    });
+    expect(body).toContain("- **Why**: compares with === timing leak (`bug`)");
+    expect(body).not.toContain("- **Why**:\n");
+  });
+
+  test("a metadata-only legacy finding body renders none instead of falling back to raw labels", () => {
+    const body = buildReviewBody({
+      ...output,
+      findings: [
+        {
+          ...finding("must-fix", "Legacy shape"),
+          body: "- **Confidence**: HIGH\n- **Evidence tier**: direct\n- **Merge class**: must-fix",
+        },
+      ],
+    });
+    expect(body).toContain("- **Why**: none (`bug`)");
+    expect(body).not.toContain("Confidence");
+    expect(body).not.toContain("Evidence tier");
   });
 
   test("a finding's suggestion fence renders only in the inline path, never in the summary", () => {
@@ -627,7 +655,7 @@ describe("review comment upsert (T5)", () => {
       kind: "review",
     });
 
-    test("round marker first, body, then the header as the trailer above the publication marker", () => {
+    test("round marker first, merged metadata line, publication marker last with no visible bottom trailer", () => {
       const body = buildPreparedReviewBody({
         output,
         omittedFindings: 0,
@@ -639,13 +667,10 @@ describe("review comment upsert (T5)", () => {
       expect(lines[0]).toBe("<!-- mstar-inspector:review:v1 round=2 -->");
       expect(lines[1]).toBe("");
       expect(lines[lines.length - 1]).toBe(publicationMarker);
-      expect(lines[lines.length - 2]).toBe("Review 2 · commit 0123456");
+      expect(body).toContain("Round 2 · `0123456`");
       expect(body).toContain("## ⛔ Verdict: `blocked`");
       expect(body).toContain("One must-fix blocks the merge.");
-      expect(body.indexOf("One must-fix blocks the merge.")).toBeLessThan(
-        body.indexOf("Review 2 · commit 0123456"),
-      );
-      expect(body.indexOf("Review 2 · commit 0123456")).toBeLessThan(body.indexOf(publicationMarker));
+      expect(body.indexOf("One must-fix blocks the merge.")).toBeLessThan(body.indexOf(publicationMarker));
     });
 
     test("omitted-findings footer still renders before the publication marker", () => {
@@ -676,7 +701,7 @@ describe("review comment upsert (T5)", () => {
       expect(body).not.toContain("id=00000000-0000-4000-8000-000000000000");
     });
 
-    test("round + header structure is unchanged when previous fingerprints are provided (D4 lock)", () => {
+    test("round marker and metadata structure is unchanged when previous fingerprints are provided (D4 lock)", () => {
       const body = buildPreparedReviewBody({
         output,
         omittedFindings: 0,
@@ -686,7 +711,8 @@ describe("review comment upsert (T5)", () => {
       });
       const lines = body.split("\n");
       expect(lines[0]).toBe("<!-- mstar-inspector:review:v1 round=3 -->");
-      expect(lines[lines.length - 2]).toBe("Review 3 · commit 0123456");
+      expect(lines[lines.length - 1]).toBe(publicationMarker);
+      expect(body).toContain("Round 3 · `0123456`");
       expect(parseReviewRound(body)).toBe(3);
     });
   });
@@ -712,7 +738,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
     contextCoverage: "complete",
   };
 
-  test("buildRevalidatedSection carries the coverage line, the rows and their thread state", () => {
+  test("buildRevalidatedSection renders one merged human-readable fold with resolved/dismissed counts", () => {
     const rows: ClosureRow[] = [
       {
         title: "A | b",
@@ -725,14 +751,13 @@ describe("report sections (mstar.report/v1 side document)", () => {
       { title: "D", disposition: "unverifiable", reason: "no-evidence", evidenceKind: null, thread: "-" },
     ];
     const md = buildRevalidatedSection(coverage, rows);
-    expect(md.startsWith("<details><summary>Revalidated findings</summary>\n\nReassessed 1/2 prior finding(s) this round")).toBe(true);
-    expect(md).toContain("| finding | disposition | evidence | thread |");
-    expect(md).toContain("| A \\| b | addressed (verified-fix) | current-code | not yet resolved |");
-    expect(md).toContain("| C | dismissed (non-fix-dismissal) | - | - |");
-    expect(md).toContain("| D | unverifiable (no-evidence) | - | - |");
-    expect(buildRevalidatedSection({ ...coverage, invalidOutput: 1, omitted: 0 }, rows)).toContain(
-      "Reassessed 1/2 prior finding(s) this round · 1 invalid-output · 0 omitted",
-    );
+    expect(md.startsWith("<details><summary>Revalidated findings & rejected leads (1 resolved · 1 dismissed)</summary>")).toBe(true);
+    expect(md).toContain("- **Resolved**: A | b — fixed in diff, checked against current code, not yet resolved.");
+    expect(md).toContain("- **Dismissed**: C — not a real issue.");
+    expect(md).toContain("- **Unverifiable**: D — no supporting evidence found.");
+    for (const banned of ["invalid-output", "recheckable", "over cap", "context coverage", "Bot-PR", "RP"]) {
+      expect(md).not.toContain(banned);
+    }
   });
 
   test("a prior-finding title cannot open an HTML fold around the later sections", () => {
@@ -769,21 +794,14 @@ describe("report sections (mstar.report/v1 side document)", () => {
       0,
       { report: { ...report, planToFix: "none" }, revalidated },
     );
-    expect(body.match(/<details/g)).toHaveLength(1);
-    expect(body.match(/<\/details>/g)).toHaveLength(1);
+    expect(body.match(/<details><summary>Revalidated findings & rejected leads/g)).toHaveLength(1);
     const injected = body.indexOf("&lt;details>");
     expect(injected).toBeGreaterThan(-1);
     expect(body.indexOf("### Findings")).toBeLessThan(
-      body.indexOf("<summary>Revalidated findings</summary>"),
+      body.indexOf("<summary>Revalidated findings & rejected leads"),
     );
-    for (const section of [
-      "### Linked-issue AC",
-      "### ✅ Verified",
-      "### 🗑️ Considered & rejected",
-      "## 🛠️ Plan to fix",
-    ]) {
-      expect(body.indexOf(section)).toBeGreaterThan(injected);
-    }
+    expect(body.indexOf("- **Dismissed lead**:")).toBeGreaterThan(injected);
+    expect(body).not.toContain("<details><summary>prior");
   });
 
   test("a dismissed row never claims the defect still stands", () => {
@@ -792,7 +810,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
     ];
     const revalidated = buildRevalidatedSection(coverage, rows);
     expect(revalidated).not.toContain("still present");
-    expect(revalidated).toContain("| C | dismissed (non-fix-dismissal) |");
+    expect(revalidated).toContain("- **Dismissed**: C — not a real issue.");
   });
 
   test("buildRevalidatedSection marks rows past the display cap", () => {
@@ -804,8 +822,8 @@ describe("report sections (mstar.report/v1 side document)", () => {
       thread: "-",
     }));
     const md = buildRevalidatedSection(coverage, rows);
-    expect(md).toContain(`*(+2 more prior finding(s) over the ${CLOSURE_MAX_ROWS}-row display cap)*`);
-    expect(md).not.toContain(`| finding ${CLOSURE_MAX_ROWS} |`);
+    expect(md).toContain("- **Prior rounds**: 2 more earlier finding(s) not shown.");
+    expect(md).not.toContain(`- **Unverifiable**: finding ${CLOSURE_MAX_ROWS}`);
   });
 
   test("buildRevalidatedSection writes `none` when the round had no prior finding", () => {
@@ -818,7 +836,10 @@ describe("report sections (mstar.report/v1 side document)", () => {
       capped: 0,
       contextCoverage: "complete",
     };
-    expect(buildRevalidatedSection(firstRound, [])).toBe("<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>");
+    expect(buildRevalidatedSection(firstRound, [])).toContain(
+      "<details><summary>Revalidated findings & rejected leads (0 prior)</summary>",
+    );
+    expect(buildRevalidatedSection(firstRound, [])).toContain("- **Prior rounds**: None");
   });
 
   test("rows all over the cap still state the coverage, table or not", () => {
@@ -832,10 +853,8 @@ describe("report sections (mstar.report/v1 side document)", () => {
       contextCoverage: "complete",
     };
     const md = buildRevalidatedSection(overCap, []);
-    expect(md).toContain(
-      "Reassessed 0/0 prior finding(s) this round · 0 invalid-output · 0 omitted · 4 over cap · 4 recheckable",
-    );
-    expect(md).not.toContain("| Prior finding |");
+    expect(md).toContain("- **Prior rounds**: 4 earlier findings not shown this round.");
+    expect(md).not.toContain("invalid-output");
   });
 
   test("a body with report parts carries exactly ONE prior-findings table", () => {
@@ -853,9 +872,30 @@ describe("report sections (mstar.report/v1 side document)", () => {
       0,
       { report, revalidated: buildRevalidatedSection(coverage, rows) },
     );
-    expect(body.match(/\| finding \| disposition \| evidence \| thread \|/g)).toHaveLength(1);
-    expect(body.match(/Reassessed /g)).toHaveLength(1);
-    expect(body).toContain("| Fractional expiry comparison | addressed (verified-fix) | diff | - |");
+    expect(body.match(/<summary>Revalidated findings & rejected leads/g)).toHaveLength(1);
+    expect(body).toContain("- **Resolved**: Fractional expiry comparison — fixed in diff.");
+    expect(body).not.toContain("thread resolved");
+  });
+
+  test("a complete context fold drops the Coverage line and a truncated context keeps it", () => {
+    const rows: ClosureRow[] = [
+      { title: "Resolved one", disposition: "addressed", reason: "verified-fix", evidenceKind: "diff", thread: "-" },
+    ];
+    const completeCoverage: ClosureCoverage = {
+      totalOpen: 1,
+      selected: 1,
+      assessed: 1,
+      invalidOutput: 0,
+      omitted: 0,
+      capped: 0,
+      contextCoverage: "complete",
+    };
+    const complete = buildRevalidatedSection(completeCoverage, rows);
+    expect(complete).not.toContain("- **Coverage**");
+    expect(complete).toContain("- **Resolved**: Resolved one — fixed in diff.");
+    const truncated = buildRevalidatedSection({ ...completeCoverage, contextCoverage: "truncated" }, rows);
+    expect(truncated).toContain("- **Coverage**: assessed 1 of 1 prior finding(s) this round");
+    expect(truncated).toContain("Review context was truncated.");
   });
 
   test("buildReviewBody places every section at its template anchor", () => {
@@ -880,56 +920,57 @@ describe("report sections (mstar.report/v1 side document)", () => {
     );
     const order = [
       "## ⚠️ Verdict: `needs fixes`",
+      "> [!WARNING]",
+      "Linked-issue AC",
+      "AC checklist & verified scope",
       "**What this PR does**",
       "Two issues found.",
       "### Findings",
       "#### 🟠 `src/auth.ts:21` — Fractional expiry",
-      "<summary>Revalidated findings</summary>",
-      "### Linked-issue AC",
-      "### ✅ Verified",
-      "### 🗑️ Considered & rejected",
-      "## 🛠️ Plan to fix",
+      "<summary>Revalidated findings & rejected leads",
     ];
     const positions = order.map((needle) => body.indexOf(needle));
     expect(positions.every((position) => position >= 0)).toBe(true);
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
-    expect(body).toContain(
-      "<details><summary>Expand fix plan</summary>\n\n```md\n1. Add the guard.\n2. Rerun the suite.\n```\n\n</details>",
-    );
+    expect(body).not.toContain("## 🛠️ Plan to fix");
+    expect(body).not.toContain("Expand fix plan");
   });
 
-  test("the fix-plan fence outruns the longest backtick run inside the plan", () => {
+  test("planToFix is never rendered and the merged fold carries rejected leads", () => {
     const plan = "Use `a` then ```` a four-backtick block";
     const body = buildReviewBody(
       { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
       0,
       { report: { ...report, planToFix: plan }, revalidated: "none" },
     );
-    expect(body).toContain("`````md\n" + plan + "\n`````");
+    expect(body).not.toContain("Plan to fix");
+    expect(body).not.toContain(plan);
+    expect(body).toContain("- **Dismissed lead**: **Retry loop**: rejected — the diff never touches it.");
   });
 
   test("a zero-finding envelope: the engine's `### Findings` stays before the revalidated table, exactly once", () => {
     const output: ReviewOutput = { schema: "mstar.review/v1", verdict: "ship it", findings: [] };
     expect(renderReviewMarkdown(output)).toContain("### Findings");
     const body = buildReviewBody(output, 0, { report, revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>" });
-    expect(body).toContain("<summary>Revalidated findings</summary>");
+    expect(body).toContain("<summary>Revalidated findings & rejected leads");
     expect(body.match(/^### Findings$/gm)).toHaveLength(1);
-    expect(body.indexOf("### Findings")).toBeLessThan(body.indexOf("<summary>Revalidated findings</summary>"));
-    expect(body).toContain("### Linked-issue AC");
+    expect(body.indexOf("### Findings")).toBeLessThan(body.indexOf("<summary>Revalidated findings & rejected leads"));
+    expect(body).toContain("linked-issue ACs");
   });
 
-  test("a null report keeps every heading and writes `none` under each", () => {
+  test("a null report omits the AC/overview blocks and keeps one clean fold", () => {
     const body = buildReviewBody(
       { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
       0,
       { report: null, revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>" },
     );
     expect(body).not.toContain("**What this PR does**");
-    expect(body).toContain("### Linked-issue AC\n\nnone");
-    expect(body).toContain("### ✅ Verified\n\nnone");
-    expect(body).toContain("### 🗑️ Considered & rejected\n\nnone");
-    expect(body).toContain("## 🛠️ Plan to fix\n\nnone");
-    expect(body).not.toContain("<details><summary>Expand fix plan");
+    expect(body).not.toContain("Linked-issue AC");
+    expect(body).not.toContain("<summary>Verified checks");
+    expect(body).not.toContain("> [!WARNING]");
+    expect(body).not.toContain("> [!TIP]");
+    expect(body).not.toContain("Plan to fix");
+    expect(body).toContain("- **Prior rounds**: None");
   });
 
   test("a report field cannot forge the findings anchor: `### Findings` stays text", () => {
@@ -955,10 +996,6 @@ describe("report sections (mstar.report/v1 side document)", () => {
       "## ⚠️ Verdict: `needs fixes`",
       "### Findings",
       "#### 🟠 `src/auth.ts:21` — Fractional expiry",
-      "### Linked-issue AC",
-      "### ✅ Verified",
-      "### 🗑️ Considered & rejected",
-      "## 🛠️ Plan to fix",
     ]);
   });
 
@@ -974,14 +1011,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
     expect(body).toContain("   \\### Findings");
     expect(body).toContain("   \\#### 🟠 Injected");
     const headings = body.split("\n").filter((line) => /^ {0,3}#{1,6} /.test(line));
-    expect(headings).toEqual([
-      "## ✅ Verdict: `ship it`",
-      "### Findings",
-      "### Linked-issue AC",
-      "### ✅ Verified",
-      "### 🗑️ Considered & rejected",
-      "## 🛠️ Plan to fix",
-    ]);
+    expect(headings).toEqual(["## ✅ Verdict: `ship it`", "### Findings"]);
   });
 
   test("a report field cannot fork the layout: `## 📋 Review` and a `---` fence stay text", () => {
@@ -1020,8 +1050,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
       expect(body).toContain("&lt;details");
       expect(body.match(/<details/g)).toHaveLength(2);
       expect(body.match(/<\/details>/g)).toHaveLength(2);
-      expect(body.indexOf("### 🗑️ Considered & rejected")).toBeGreaterThan(body.indexOf("&lt;details"));
-      expect(body.indexOf("## 🛠️ Plan to fix")).toBeGreaterThan(body.indexOf("### 🗑️ Considered & rejected"));
+      expect(body.indexOf("- **Dismissed lead**:")).toBeGreaterThan(body.indexOf("&lt;details"));
       expect(body.trimEnd().endsWith(publicationMarker)).toBe(true);
       expect(body).toContain("R&amp;D &amp;lt;details&amp;gt;");
     }
@@ -1039,10 +1068,6 @@ describe("report sections (mstar.report/v1 side document)", () => {
       );
       expect(body).toContain(`\n\\${fence}\ntail\n`);
       expect(body.split("\n").filter((line) => /^ {0,3}(`{3,}|~{3,})/.test(line))).toHaveLength(0);
-      const escaped = body.indexOf(`\\${fence}`);
-      for (const section of ["### 🗑️ Considered & rejected", "## 🛠️ Plan to fix"]) {
-        expect(body.indexOf(section)).toBeGreaterThan(escaped);
-      }
     }
   });
 
@@ -1106,14 +1131,15 @@ describe("report sections (mstar.report/v1 side document)", () => {
         { report: { ...report, verified: field, planToFix: "none" }, revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>" },
       );
       expect(body).toContain(`\n${escaped}\ntail\n`);
-      expect(body.split("\n").filter((line) => /^ {0,3}([-=]+[ \t]*$|[-*+](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$))/.test(line))).toHaveLength(0);
+      const unexpectedList = body
+        .split("\n")
+        .filter((line) => /^ {0,3}([-=]+[ \t]*$|[-*+](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$))/.test(line))
+        .filter((line) => !/^[-] (?:✅|❌|⚠️|unit suite|suite green)/u.test(line))
+        .filter((line) => !/^[-] \*\*/.test(line));
+      expect(unexpectedList).toHaveLength(0);
       expect(body.split("\n").filter((line) => /^ {0,3}#{1,6} /.test(line))).toEqual([
         "## ✅ Verdict: `ship it`",
         "### Findings",
-        "### Linked-issue AC",
-        "### ✅ Verified",
-        "### 🗑️ Considered & rejected",
-        "## 🛠️ Plan to fix",
       ]);
     }
   });
@@ -1122,7 +1148,9 @@ describe("report sections (mstar.report/v1 side document)", () => {
     const cases: Array<[string, string[]]> = [
       ["| a | b |\n|---||---|\ntail", ["\\| a | b |", "\\|---||---|"]],
       ["> quoted\nabsorbed", ["\\> quoted"]],
-      ["- bullet\nabsorbed", ["\\- bullet"]],
+      ["- bullet\nabsorbed", ["- bullet"]],
+      ["- 1. item\nabsorbed", ["- 1\\. item"]],
+      ["  - nested\nabsorbed", ["  \\- nested"]],
       ["* bullet\nabsorbed", ["\\* bullet"]],
       ["+ bullet\nabsorbed", ["\\+ bullet"]],
       ["1. step\nabsorbed", ["1\\. step"]],
@@ -1138,19 +1166,24 @@ describe("report sections (mstar.report/v1 side document)", () => {
         { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
         0,
         {
-          report: { ...report, verified: field, planToFix: "none" },
+          report: { ...report, linkedIssueAc: "Expiry rejected: unmet", verified: field, planToFix: "none" },
           revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>",
         },
       );
       for (const line of escaped) expect(body).toContain(`\n${line}\n`);
-      expect(body.split("\n").filter((line) => /^ {0,3}([|>]|[-*+](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$))/.test(line))).toHaveLength(0);
+      const payloadStart = body.indexOf("**Verified checks:**");
+      const payloadEnd = body.indexOf("**What this PR does**");
+      expect(payloadStart).toBeGreaterThanOrEqual(0);
+      expect(payloadEnd).toBeGreaterThan(payloadStart);
+      const payloadLines = body.slice(payloadStart, payloadEnd).split("\n");
+      expect(payloadLines.length).toBeGreaterThan(0);
+      const unexpectedBlock = payloadLines
+        .filter((line) => /^ {0,3}([|>]|[-*+](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$))/.test(line))
+        .filter((line) => !/^- /.test(line));
+      expect(unexpectedBlock).toHaveLength(0);
       expect(body.split("\n").filter((line) => /^ {0,3}#{1,6} /.test(line))).toEqual([
         "## ✅ Verdict: `ship it`",
         "### Findings",
-        "### Linked-issue AC",
-        "### ✅ Verified",
-        "### 🗑️ Considered & rejected",
-        "## 🛠️ Plan to fix",
       ]);
     }
   });
@@ -1172,10 +1205,6 @@ describe("report sections (mstar.report/v1 side document)", () => {
       expect(body.split("\n").filter((line) => /^#{2,4} /.test(line))).toEqual([
         "## ✅ Verdict: `ship it`",
         "### Findings",
-        "### Linked-issue AC",
-        "### ✅ Verified",
-        "### 🗑️ Considered & rejected",
-        "## 🛠️ Plan to fix",
       ]);
     }
   });
@@ -1193,21 +1222,21 @@ describe("report sections (mstar.report/v1 side document)", () => {
       expect(body.startsWith("## ✅ Verdict: `ship it`")).toBe(true);
       expect(body.indexOf("**What this PR does**")).toBeGreaterThan(body.indexOf("## ✅ Verdict: `ship it`"));
       expect(body.indexOf("**What this PR does**")).toBeLessThan(body.indexOf("### Findings"));
-      expect(body).toContain("### Linked-issue AC");
+      expect(body).toContain("linked-issue ACs");
       expect(warns).toEqual([]);
     } finally {
       console.warn = originalWarn;
     }
   });
 
-  test("a fix plan containing a fence gets a longer outer fence", () => {
+  test("a plan containing a fence is not rendered", () => {
     const body = buildReviewBody(
       { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
       0,
       { report: { ...report, planToFix: "```ts\nx\n```" }, revalidated: "none" },
     );
-    expect(body).toContain("````md");
-    expect(body).toContain("````");
+    expect(body).not.toContain("````md");
+    expect(body).not.toContain("```ts\nx\n```");
   });
 
   test("buildPreparedReviewBody + reportParts: the sections land inside the trusted frame", () => {
@@ -1227,10 +1256,10 @@ describe("report sections (mstar.report/v1 side document)", () => {
     expect(body.startsWith("<!-- mstar-inspector:review:v1 round=1 -->")).toBe(true);
     expect(body.trimEnd().endsWith(publicationMarker)).toBe(true);
     expect(body).toContain("**What this PR does**: Adds an expiry guard");
-    expect(body).toContain("### Linked-issue AC");
+    expect(body).toContain("linked-issue ACs");
   });
 
-  test("buildPreparedReviewBody without reportParts is byte-identical to the pre-report body", () => {
+  test("buildPreparedReviewBody without reportParts keeps the merged metadata line and no bottom trailer", () => {
     const publicationMarker = buildPublicationMarker({
       publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
       headSha: "0123456789abcdef0123456789abcdef01234567",
@@ -1244,12 +1273,446 @@ describe("report sections (mstar.report/v1 side document)", () => {
       publicationMarker,
     } satisfies Parameters<typeof buildPreparedReviewBody>[0];
     const body = buildPreparedReviewBody(input);
-    expect(body).not.toContain("### Linked-issue AC");
-    expect(body).not.toContain("<summary>Revalidated findings</summary>");
-    expect(body).toContain("Review 1 · commit 0123456\n");
+    expect(body).not.toContain("Linked-issue AC");
+    expect(body).not.toContain("<summary>Revalidated findings");
+    expect(body).toContain("Round 1 · `0123456`");
+    expect(body.trimEnd().endsWith(publicationMarker)).toBe(true);
   });
 
-  test("sinceSha appends the 7-char marker on the header only", () => {
+  test("safety: report payloads stay text while legitimate single-level bullets render clean", () => {
+    const payloads = [
+      "<details><summary>inject</summary>",
+      "### Findings",
+      "```\ncode",
+      "~~~",
+      "| a | b |\n|---|---|",
+      "> quote",
+      "1. ordered",
+      "---",
+    ];
+    for (const payload of payloads) {
+      const body = buildReviewBody(
+        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+        0,
+        {
+          report: {
+            schema: "mstar.report/v1",
+            headSha: "abc1234",
+            overview: "Adds a guard.",
+            linkedIssueAc: "none",
+            verified: `- legitimate bullet\n- ${payload}`,
+            rejected: "none",
+            planToFix: "none",
+          },
+          revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>",
+        },
+      );
+      expect(body).toContain("- legitimate bullet");
+      expect(body).not.toMatch(/^- bullet/);
+      expect(body.split("\n").filter((line) => /^ {0,3}(`{3,}|~{3,}|> |\|)/.test(line))).toHaveLength(0);
+      if (payload.startsWith("<details")) expect(body).toContain("&lt;details");
+    }
+    const nested = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "abc1234",
+          overview: "Adds a guard.",
+          linkedIssueAc: "none",
+          verified: "- outer\n- nested\n",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(nested).toContain("- outer");
+
+    const indented = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "abc1234",
+          overview: "Adds a guard.",
+          linkedIssueAc: "none",
+          verified: "- outer\n  - nested\n",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(indented).toContain("- outer");
+    expect(indented).toContain("  \\- nested");
+    expect(indented.split("\n").filter((line) => /^ {0,3}- nested$/.test(line))).toHaveLength(0);
+  });
+
+  test("AC alert: clean TIP renders expanded ACs with a separate Verified fold; absent AC omits the block", () => {
+    const clean = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "e7c109b",
+          overview: "Fixes it.",
+          linkedIssueAc: "- AC-1 — met\n- AC-2 — met",
+          verified: "- suite green",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(clean).toContain("> [!TIP]");
+    expect(clean).toContain("All 2 / 2 linked-issue ACs verified");
+    expect(clean).toContain("<details><summary>Verified checks (1 check)</summary>");
+    expect(clean.indexOf("**What this PR does**")).toBeGreaterThan(clean.indexOf("Verified checks"));
+
+    const noAc = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "c81e42a",
+          overview: "Cleans helpers.",
+          linkedIssueAc: "none",
+          verified: "- checked",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(noAc).not.toContain("Linked-issue AC");
+    expect(noAc).toContain("<details><summary>Verified checks (1 check)</summary>");
+  });
+
+  test("S1: alert renders directly below the Score breakdown when the tally carries scorePct", () => {
+    const body = buildReviewBody(
+      {
+        schema: "mstar.review/v1",
+        verdict: "needs fixes",
+        summary_md: "Two regressions remain.",
+        findings: [finding("must-fix", "Non-constant-time HMAC comparison")],
+        tally: {
+          verdict: "needs fixes",
+          scorePct: 52,
+          tally: { mustFix: 1, shouldFix: 1, mayFix: 0, nit: 0 },
+          chatHeader: "needs fixes · 52%",
+          confidence: { pct: 76, tier: "medium" },
+          dimensions: {
+            correctness: { applicable: true, weight: 45, score: 52, factors: ["must-fix-finding", "should-fix-finding"] },
+            security_contracts: { applicable: true, weight: 25, score: 55, factors: ["must-fix-finding"] },
+            spec_alignment: { applicable: true, weight: 15, score: 60, factors: ["unmet-ac-unsafe", "unmet-ac-safe"] },
+            verification_hygiene: { applicable: true, weight: 15, score: 85, factors: ["ci-failing"] },
+          },
+          calibration_status: SCORING_V2_CALIBRATION_STATUS,
+          score_version: SCORING_V2_SCORE_VERSION,
+        },
+      },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "a4f9c2e",
+          overview: "Refactors webhook HMAC verification.",
+          linkedIssueAc: "- AC-1 — met\n- AC-2 — unmet\n- AC-3 — cut",
+          verified: "- Raw bytes read before parse.",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+      65500,
+      null,
+      undefined,
+      null,
+      { round: 1, headSha: "a4f9c2e000000000000000000000000000000000", gateFloor: 80 },
+    );
+    const breakdownAt = body.indexOf("<details><summary>Score breakdown</summary>");
+    const breakdownEnd = body.indexOf("</details>", breakdownAt) + "</details>".length;
+    const alertAt = body.indexOf("> [!WARNING]");
+    expect(breakdownAt).toBeGreaterThan(-1);
+    expect(alertAt).toBe(breakdownEnd + "\n\n".length);
+    expect(body).toContain("| 🔴 Must-fix | 🟠 Should-fix | 🟡 May-fix | ⚪ Nit |");
+    expect(alertAt).toBeGreaterThan(breakdownAt);
+    expect(body).toContain("Round 1 · `a4f9c2e` · Gate 80");
+  });
+
+  test("TIP requires every linked-issue AC line to be met", () => {
+    const body = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "e7c109b",
+          overview: "Fixes it.",
+          // A line without met/unmet/cut must not count toward "All met".
+          linkedIssueAc: "- AC-1 — met\n- AC-2 — note only",
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(body).not.toContain("> [!TIP]");
+    expect(body).toContain("> [!WARNING]");
+    expect(body).toContain("Linked-issue AC: 1 / 2 passed");
+  });
+
+  test("AC parsing never counts negated or qualified met as passed", () => {
+    for (const [ac, count] of [
+      ["- AC-1 — not met", "0 / 1 passed"],
+      ["- AC-1 — not fully met", "0 / 1 passed"],
+      ["- AC-1 — not completely met", "0 / 1 passed"],
+      ["- AC-1 — not yet met", "0 / 1 passed"],
+      ["- AC-1 — never met", "0 / 1 passed"],
+      ["- AC-1 — partially met", "0 / 1 passed"],
+      ["- AC-1 — partial", "0 / 1 passed"],
+    ] as const) {
+      const body = buildReviewBody(
+        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+        0,
+        {
+          report: {
+            schema: "mstar.report/v1",
+            headSha: "e7c109b",
+            overview: "Fixes it.",
+            linkedIssueAc: ac,
+            verified: "none",
+            rejected: "none",
+            planToFix: "none",
+          },
+          revalidated: "none",
+        },
+      );
+      expect(body).not.toContain("> [!TIP]");
+      expect(body).not.toMatch(/All \d+ \/ \d+ linked-issue ACs verified/);
+      expect(body).toContain("> [!WARNING]");
+      expect(body).toContain(`Linked-issue AC: ${count}`);
+    }
+
+    const mixed = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "e7c109b",
+          overview: "Fixes it.",
+          linkedIssueAc: "- AC-1 — met\n- AC-2 — not met\n- AC-3 — partially met",
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(mixed).not.toContain("> [!TIP]");
+    expect(mixed).toContain("Linked-issue AC: 1 / 3 passed");
+    expect(mixed).toContain("❌ AC-2 — not met");
+    expect(mixed).toContain("⚠️ AC-3 — partially met");
+  });
+
+  test("AC parsing counts negative-phrased criteria ending in met as passed", () => {
+    for (const ac of [
+      "- No breaking API changes — met",
+      "- Failed publication does not insert a result — met",
+    ] as const) {
+      const body = buildReviewBody(
+        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+        0,
+        {
+          report: {
+            schema: "mstar.report/v1",
+            headSha: "e7c109b",
+            overview: "Fixes it.",
+            linkedIssueAc: ac,
+            verified: "none",
+            rejected: "none",
+            planToFix: "none",
+          },
+          revalidated: "none",
+        },
+      );
+      expect(body).toContain("> [!TIP]");
+      expect(body).toContain("All 1 / 1 linked-issue ACs verified");
+      expect(body).toContain(`> - ✅ ${ac.slice(2)}`);
+      expect(body).not.toContain("> [!WARNING]");
+    }
+  });
+
+  test("AC parsing fails safe on qualified or pre-decorated lines", () => {
+    for (const [ac, rendered] of [
+      ["- AC-1 — not ready; unit tests met", "- ❌ AC-1 — not ready; unit tests met"],
+      ["- AC-1 — partly met", "- ⚠️ AC-1 — partly met"],
+      ["- AC-1 — met in part", "- ⚠️ AC-1 — met in part"],
+      ["✅ AC-1 — not fully met", "- ❌ AC-1 — not fully met"],
+      ["- AC-1 — not fully met", "- ❌ AC-1 — not fully met"],
+      ["- AC-1 — never met", "- ❌ AC-1 — never met"],
+    ] as const) {
+      const body = buildReviewBody(
+        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+        0,
+        {
+          report: {
+            schema: "mstar.report/v1",
+            headSha: "e7c109b",
+            overview: "Fixes it.",
+            linkedIssueAc: ac,
+            verified: "none",
+            rejected: "none",
+            planToFix: "none",
+          },
+          revalidated: "none",
+        },
+      );
+      expect(body).not.toContain("> [!TIP]");
+      expect(body).not.toMatch(/All \d+ \/ \d+ linked-issue ACs verified/);
+      expect(body).toContain("> [!WARNING]");
+      expect(body).toContain("Linked-issue AC: 0 / 1 passed");
+      expect(body).toContain(rendered);
+    }
+  });
+
+  test("AC parsing reads a status word followed by a reason as that status", () => {
+    for (const ac of [
+      "- AC-1 — met: tests pass",
+      "- AC-1 — met - verified by unit suite",
+      "- AC-1 — met; unit tests pass",
+    ] as const) {
+      const body = buildReviewBody(
+        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+        0,
+        {
+          report: {
+            schema: "mstar.report/v1",
+            headSha: "e7c109b",
+            overview: "Fixes it.",
+            linkedIssueAc: ac,
+            verified: "none",
+            rejected: "none",
+            planToFix: "none",
+          },
+          revalidated: "none",
+        },
+      );
+      expect(body).toContain("> [!TIP]");
+      expect(body).toContain("All 1 / 1 linked-issue ACs verified");
+      expect(body).toContain(`> - ✅ ${ac.slice(2)}`);
+      expect(body).not.toContain("> [!WARNING]");
+    }
+  });
+
+  test("AC parsing fails safe when the status before a reason is unmet or cut", () => {
+    for (const [ac, rendered] of [
+      ["- AC-1 — unmet: fails", "- ❌ AC-1 — unmet: fails"],
+      ["- AC-1 — cut: out of scope", "- ⚠️ AC-1 — cut: out of scope"],
+    ] as const) {
+      const body = buildReviewBody(
+        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+        0,
+        {
+          report: {
+            schema: "mstar.report/v1",
+            headSha: "e7c109b",
+            overview: "Fixes it.",
+            linkedIssueAc: ac,
+            verified: "none",
+            rejected: "none",
+            planToFix: "none",
+          },
+          revalidated: "none",
+        },
+      );
+      expect(body).not.toContain("> [!TIP]");
+      expect(body).not.toMatch(/All \d+ \/ \d+ linked-issue ACs verified/);
+      expect(body).toContain("> [!WARNING]");
+      expect(body).toContain("Linked-issue AC: 0 / 1 passed");
+      expect(body).toContain(rendered);
+    }
+  });
+
+  test("AC parsing takes the first explicit status segment when later segments mention met", () => {
+    const body = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "e7c109b",
+          overview: "Fixes it.",
+          linkedIssueAc: "- AC-1 — unmet: met on Linux only - check macOS",
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(body).not.toContain("> [!TIP]");
+    expect(body).not.toContain("✅ AC-1");
+    expect(body).toContain("> [!WARNING]");
+    expect(body).toContain("Linked-issue AC: 0 / 1 passed");
+    expect(body).toContain("- ❌ AC-1 — unmet: met on Linux only - check macOS");
+  });
+
+  test("AC parsing treats a prose segment mentioning partial as prose and reads a later met", () => {
+    const ac = "- AC-1 — partial refunds are logged — met";
+    const body = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "e7c109b",
+          overview: "Fixes it.",
+          linkedIssueAc: ac,
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(body).toContain("> [!TIP]");
+    expect(body).toContain("All 1 / 1 linked-issue ACs verified");
+    expect(body).toContain(`> - ✅ ${ac.slice(2)}`);
+    expect(body).not.toContain("> [!WARNING]");
+  });
+
+  test("AC parsing leaves met prose as unknown", () => {
+    const body = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "e7c109b",
+          overview: "Fixes it.",
+          linkedIssueAc: "- AC-1 — met the goal",
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(body).not.toContain("> [!TIP]");
+    expect(body).toContain("> [!WARNING]");
+    expect(body).toContain("Linked-issue AC: 0 / 1 passed");
+    expect(body).toContain("- ❌ AC-1 — met the goal");
+  });
+
+  test("sinceSha merges into the top metadata line between the sha and the gate", () => {
     const publicationMarker = buildPublicationMarker({
       publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
       headSha: "0123456789abcdef0123456789abcdef01234567",
@@ -1263,7 +1726,21 @@ describe("report sections (mstar.report/v1 side document)", () => {
       publicationMarker,
       sinceSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     });
-    expect(body).toContain("Review 4 · commit 0123456 · since bbbbbbb");
+    expect(body).toContain("Round 4 · `0123456` · since `bbbbbbb`");
+  });
+
+  test("0-finding ship-it bodies get round-specific empty text", () => {
+    const headSha = "0123456789abcdef0123456789abcdef01234567";
+    const publicationMarker = buildPublicationMarker({
+      publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      headSha,
+      kind: "review",
+    });
+    const output: ReviewOutput = { schema: "mstar.review/v1", verdict: "ship it", findings: [] };
+    const round1 = buildPreparedReviewBody({ output, omittedFindings: 0, round: 1, headSha, publicationMarker });
+    expect(round1).toContain("### Findings\n\nNo open findings — ready to merge.");
+    const round2 = buildPreparedReviewBody({ output, omittedFindings: 0, round: 2, headSha, publicationMarker });
+    expect(round2).toContain("### Findings\n\nNo open findings — all Round 1 items are resolved.");
   });
 
   test("buildPreparedReviewBody propagates round, headSha, gateFloor and emptyFindingsText into the Gate Card head", () => {
@@ -1317,7 +1794,7 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
     expect(body).toContain("…");
   });
 
-  test("a cut inside the fix plan closes its fence before the fold, header and marker intact", () => {
+  test("an over-limit core keeps the merged fold, header and marker intact", () => {
     const headSha = "0123456789abcdef0123456789abcdef01234567";
     const publicationMarker = buildPublicationMarker({
       publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
@@ -1333,19 +1810,38 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
       rejected: "none",
       planToFix: "x".repeat(REVIEW_BODY_LIMIT + 5000),
     };
-    const reportParts = { report, revalidated: "Reassessed 0/0 prior finding(s) this round" };
-    const small: ReviewOutput = { schema: "mstar.review/v1", verdict: "blocked", summary_md: "Clamped.", findings: [] };
+    const revalidated = buildRevalidatedSection(
+      { totalOpen: 1, selected: 1, assessed: 1, invalidOutput: 0, omitted: 0, capped: 0, contextCoverage: "complete" },
+      [{ title: "Prior finding", disposition: "addressed", reason: "verified-fix", evidenceKind: "diff", thread: "-" }],
+    );
+    const reportParts = { report: { ...report, rejected: "none" }, revalidated };
+    const small: ReviewOutput = {
+      schema: "mstar.review/v1",
+      verdict: "blocked",
+      summary_md: "Clamped.",
+      findings: [
+        {
+          mergeClass: "must-fix",
+          title: "Long finding",
+          file_path: "src/auth.ts",
+          line_start: 1,
+          line_end: 1,
+          body: "x".repeat(REVIEW_BODY_LIMIT),
+        },
+      ],
+    };
 
     const inner = buildReviewBody(small, 0, reportParts);
     const prepared = buildPreparedReviewBody({ output: small, omittedFindings: 0, round: 7, headSha, publicationMarker, reportParts });
     for (const clamped of [inner, prepared]) {
       expect(clamped.length).toBeLessThan(65536);
-      expect(clamped).toContain("…");
-      expect(fenceLines(clamped)).toHaveLength(2);
-      expect((clamped.match(/<details>/g) ?? []).length).toBe(1);
-      expect((clamped.match(/<\/details>/g) ?? []).length).toBe(1);
+      expect(clamped).not.toContain("Plan to fix");
+      expect((clamped.match(/<details>/g) ?? []).length).toBe(
+        (clamped.match(/<\/details>/g) ?? []).length,
+      );
+      expect(clamped).toContain("- **Resolved**: Prior finding — fixed in diff.");
     }
-    expect(prepared).toContain("Review 7 · commit 0123456");
+    expect(prepared).toContain("Round 7 · `0123456`");
     expect(prepared.trimEnd().endsWith(publicationMarker)).toBe(true);
   });
 
@@ -1445,12 +1941,12 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
     rejected: "**Retry loop**: rejected — the diff never touches it.",
     planToFix: "1. Add the guard.\n2. Rerun the suite.",
   };
-  const reportTailHeadings = [
-    "### Linked-issue AC",
-    "### ✅ Verified",
-    "### 🗑️ Considered & rejected",
-    "## 🛠️ Plan to fix",
-  ];
+    const reportTailHeadings = [
+      "> [!WARNING]",
+      "AC checklist & verified scope",
+      "**What this PR does**",
+      "<summary>Revalidated findings & rejected leads",
+    ];
 
   test("a body over the limit shortens the core, never the report tail", () => {
     const long: ReviewOutput = {
@@ -1469,12 +1965,14 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
     };
     const body = buildReviewBody(long, 0, {
       report: reportDoc,
-      revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>",
+      revalidated:
+        "<details><summary>Revalidated findings & rejected leads (1 prior)</summary>\n\n- **Unverifiable**: Old finding — no supporting evidence found.\n\n</details>",
     });
     expect(body.length).toBeLessThanOrEqual(REVIEW_BODY_LIMIT);
     expect(body).toContain("…");
     for (const heading of reportTailHeadings) expect(body).toContain(heading);
     expect(body.endsWith("</details>")).toBe(true);
+    expect(body).toContain("- **Dismissed lead**: **Retry loop**: rejected — the diff never touches it.");
   });
 
   test("an over-budget body keeps the omitted-findings footer and the sections that disclose what was cut", () => {
@@ -1511,11 +2009,11 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
     });
     expect(body.length).toBeLessThanOrEqual(REVIEW_BODY_LIMIT);
     expect(body).toContain("*(+3 more findings omitted)*");
-    expect(body).toContain("<summary>Revalidated findings</summary>");
+    expect(body).toContain("<summary>Revalidated findings & rejected leads");
     for (const heading of reportTailHeadings) expect(body).toContain(heading);
   });
 
-  test("an oversized plan is truncated before any report section is dropped", () => {
+  test("an oversized plan is ignored without dropping any report section", () => {
     const small: ReviewOutput = { schema: "mstar.review/v1", verdict: "blocked", summary_md: "Clamped.", findings: [] };
     const body = buildReviewBody(small, 0, {
       report: { ...reportDoc, planToFix: "x".repeat(REVIEW_BODY_LIMIT * 2) },
@@ -1523,16 +2021,13 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
     });
     expect(body.length).toBeLessThanOrEqual(REVIEW_BODY_LIMIT);
     for (const heading of reportTailHeadings) expect(body).toContain(heading);
-    expect(body).toContain("…");
-    expect(fenceLines(body)).toHaveLength(2);
     expect((body.match(/<details>/g) ?? []).length).toBe(
       (body.match(/<\/details>/g) ?? []).length,
     );
-    expect(body).toContain("<summary>Revalidated findings</summary>");
-    expect(body).toContain("<summary>Expand fix plan</summary>");
+    expect(body).not.toContain("Plan to fix");
   });
 
-  test("a limit that forces degradation keeps every heading, marks each dropped body, and stays inside it", () => {
+  test("a limit that forces degradation still keeps the merged fold and stays inside it", () => {
     const small: ReviewOutput = { schema: "mstar.review/v1", verdict: "blocked", summary_md: "Clamped.", findings: [] };
     const limit = 500;
     const body = buildReviewBody(
@@ -1551,11 +2046,8 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
       limit,
     );
     expect(body.length).toBeLessThanOrEqual(limit);
-    const positions = reportTailHeadings.map((heading) => body.indexOf(heading));
-    expect(positions.every((position) => position >= 0)).toBe(true);
-    expect(positions).toEqual([...positions].sort((left, right) => left - right));
-    expect(body.split(TRUNCATION_MARKER)).toHaveLength(4);
-    expect(body).toContain(`${reportTailHeadings[3]}\n\nnone`);
+    expect(body).toContain("<details><summary>Revalidated findings & rejected leads");
+    expect(body).not.toContain("Plan to fix");
   });
 
   test("without report parts the body is the pre-report shape, unchanged", () => {
@@ -1569,8 +2061,8 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
 
 describe("agent fix prompt section", () => {
   const pr = { owner: "acme", repo: "widgets", prNumber: 42, headSha: "0123456789abcdef0123456789abcdef01234567" };
-  const promptOpen = "<details><summary>Fix prompt for AI coding agents</summary>";
-  const promptSummary = "<summary>Fix prompt for AI coding agents</summary>";
+  const promptOpen = "<details><summary>📋 Fix prompt for AI coding agents (2 items)</summary>";
+  const promptSummary = "<summary>📋 Fix prompt for AI coding agents (2 items)</summary>";
   const verification =
     "Fix the root cause of each item, add or update targeted regression tests, and run relevant checks without weakening existing assertions.";
   const output: ReviewOutput = {
@@ -1589,19 +2081,39 @@ describe("agent fix prompt section", () => {
     return start < 0 || end < 0 ? "" : body.slice(start, end + "</details>".length);
   };
 
-  test("buildReviewBody appends exactly one ordered prompt block after the review body", () => {
-    const body = buildReviewBody(output, 0, undefined, REVIEW_BODY_LIMIT, null, { pr });
+  test("buildReviewBody places the ordered prompt block directly below the overview and above findings", () => {
+    const body = buildReviewBody(
+      output,
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: pr.headSha,
+          overview: "Adds an expiry guard.",
+          linkedIssueAc: "none",
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>",
+      },
+      REVIEW_BODY_LIMIT,
+      null,
+      { pr },
+    );
     expect(body.split(promptOpen)).toHaveLength(2);
     const block = promptBlock(body);
     expect(block).toContain("acme/widgets#42");
-    expect(block).toContain(pr.headSha);
+    expect(block).toContain("(head 0123456)");
+    expect(block).not.toContain(pr.headSha);
     expect(block).toContain(verification);
     const mustFixAt = block.indexOf("[must-fix]");
     const shouldFixAt = block.indexOf("[should-fix]");
     expect(mustFixAt).toBeGreaterThan(-1);
     expect(shouldFixAt).toBeGreaterThan(mustFixAt);
     expect(block).not.toContain("Naming nit");
-    expect(body.indexOf(promptSummary)).toBeGreaterThan(body.indexOf("### Findings"));
+    expect(body.indexOf(promptSummary)).toBeGreaterThan(body.indexOf("**What this PR does**"));
+    expect(body.indexOf(promptSummary)).toBeLessThan(body.indexOf("### Findings"));
   });
 
   test("no prompt for empty findings or nit-only output", () => {
@@ -1613,7 +2125,7 @@ describe("agent fix prompt section", () => {
       null,
       { pr },
     );
-    expect(empty).not.toContain(promptSummary);
+    expect(empty).not.toContain("<summary>📋 Fix prompt for AI coding agents");
     const nitOnly = buildReviewBody(
       { ...output, verdict: "ship it", findings: [finding("nit", "Naming nit")] },
       0,
@@ -1622,7 +2134,7 @@ describe("agent fix prompt section", () => {
       null,
       { pr },
     );
-    expect(nitOnly).not.toContain(promptSummary);
+    expect(nitOnly).not.toContain("<summary>📋 Fix prompt for AI coding agents");
   });
 
   test("tight limit keeps the assembled body within the limit and truncates or drops the prompt", () => {
@@ -1632,13 +2144,47 @@ describe("agent fix prompt section", () => {
     };
     const base = buildReviewBody(longOutput);
     const tight = base.length + 2 + 600;
-    const truncated = buildReviewBody(longOutput, 0, undefined, tight, null, { pr });
+    const truncated = buildReviewBody(
+      longOutput,
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: pr.headSha,
+          overview: "Adds an expiry guard.",
+          linkedIssueAc: "none",
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>",
+      },
+      tight,
+      null,
+      { pr },
+    );
     expect(truncated.length).toBeLessThanOrEqual(tight);
-    expect(truncated).toContain(promptSummary);
-    expect(truncated).toContain("…");
-    const dropped = buildReviewBody(longOutput, 0, undefined, base.length, null, { pr });
-    expect(dropped.length).toBeLessThanOrEqual(base.length);
-    expect(dropped).not.toContain(promptSummary);
+    expect(truncated).toContain("<summary>📋 Fix prompt for AI coding agents");
+    const dropped = buildReviewBody(
+      longOutput,
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: pr.headSha,
+          overview: "Adds an expiry guard.",
+          linkedIssueAc: "none",
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>",
+      },
+      REVIEW_BODY_LIMIT,
+      null,
+      { pr },
+    );
+    expect(dropped).toContain("<summary>📋 Fix prompt for AI coding agents");
   });
 
   test("buildPreparedReviewBody with pr keeps trusted markers, order, and finds the comment", () => {
@@ -1674,9 +2220,13 @@ describe("agent fix prompt section", () => {
     expect(body.startsWith(`<!-- mstar-inspector:review:v1 round=${round} -->`)).toBe(true);
     const lines = body.split("\n");
     expect(lines[lines.length - 1]).toBe(publicationMarker);
-    expect(lines[lines.length - 2]).toBe(`Review ${round} · commit ${pr.headSha.slice(0, 7)}`);
-    expect(body.indexOf(promptSummary)).toBeGreaterThan(body.indexOf("## 🛠️ Plan to fix"));
-    expect(body.indexOf(promptSummary)).toBeLessThan(body.indexOf(`Review ${round} · commit`));
+    expect(body).toContain(`Round ${round} · \`${pr.headSha.slice(0, 7)}\``);
+    expect(body.indexOf("<summary>📋 Fix prompt for AI coding agents")).toBeGreaterThan(
+      body.indexOf("**What this PR does**"),
+    );
+    expect(body.indexOf("<summary>📋 Fix prompt for AI coding agents")).toBeLessThan(
+      body.indexOf("### Findings"),
+    );
   });
 
   test("finding text cannot forge or duplicate trusted markers", () => {
@@ -1712,7 +2262,10 @@ describe("agent fix prompt section", () => {
       headSha: pr.headSha,
       kind: "review",
     });
-    const block = promptBlock(body);
+    const block = body.slice(
+      body.indexOf("<details><summary>📋 Fix prompt for AI coding agents"),
+      body.indexOf("### Findings"),
+    );
     expect(block).not.toBe("");
     expect(block).not.toContain("mstar-inspector:");
   });

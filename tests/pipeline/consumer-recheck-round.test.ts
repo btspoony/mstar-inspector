@@ -167,17 +167,14 @@ describe("prior-findings recheck", () => {
     const body = preparedBody();
     expect(h.sandbox.calls.some((c) => c.cmd === issueView(7))).toBe(true);
     expect(body).toContain("**What this PR does**: Adds an expiry guard to the auth path.");
-    expect(body).toContain("<summary>Revalidated findings</summary>");
-    expect(body.match(/\| finding \| disposition \| evidence \| thread \|/g)).toHaveLength(1);
-    expect(body.match(/Reassessed /g)).toHaveLength(1);
-    expect(body).toContain(`| ${TARGET_ORIGINAL.title} | addressed (verified-fix) | current-code |`);
-    expect(body).toContain("### Linked-issue AC");
+    expect(body).toContain("<summary>Revalidated findings & rejected leads");
+    expect(body).toContain(`- **Resolved**: ${TARGET_ORIGINAL.title}`);
+    expect(body).toContain("Linked-issue AC");
     expect(body).toContain("Expiry rejected: met.");
-    expect(body).toContain("<details><summary>Expand fix plan</summary>");
+    expect(body).not.toContain("Plan to fix");
     expect(body.indexOf("## ⚠️ Verdict: `needs fixes`")).toBeLessThan(body.indexOf("**What this PR does**"));
     expect(body.indexOf("**What this PR does**")).toBeLessThan(
-      body.indexOf("<summary>Revalidated findings</summary>"),
+      body.indexOf("<summary>Revalidated findings & rejected leads"),
     );
-    expect(body.indexOf("## 🛠️ Plan to fix")).toBeGreaterThan(body.indexOf("### ✅ Verified"));
   });
 });

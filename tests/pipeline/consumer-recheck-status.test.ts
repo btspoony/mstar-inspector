@@ -25,7 +25,6 @@ import {
   seedPriorPublication,
 } from "../helpers/consumer-fixtures";
 import {
-  coverageLine,
   coverageLineNumbers,
   createConsumerHarness,
   failureRows,
@@ -134,7 +133,7 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (invalid-output)");
+    expect(prepared.body).toContain("could not be assessed from the model output");
     const rows = failureRows(db);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ stage: "recheck", head_sha: SHA });
@@ -179,12 +178,11 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     const expectedCoverage = { assessed: 0, selected: 25, invalidOutput: 25, omitted: 0 };
-    expect(prepared.body).toContain(coverageLine(expectedCoverage));
     const coverage = coverageLineNumbers(prepared.body)!;
     expect(coverage).toEqual(expectedCoverage);
     expect(coverage.assessed + coverage.invalidOutput + coverage.omitted).toBe(coverage.selected);
-    const priorSection = prepared.body.slice(prepared.body.indexOf("<summary>Revalidated findings</summary>"));
-    expect(priorSection.split("\n").filter((line) => line.includes("| unverifiable (invalid-output) "))).toHaveLength(25);
+    const priorSection = prepared.body.slice(prepared.body.indexOf("<summary>Revalidated findings & rejected leads"));
+    expect(priorSection.split("\n").filter((line) => line.includes("could not be assessed from the model output"))).toHaveLength(25);
     const rows = failureRows(db);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ stage: "recheck", head_sha: SHA });
@@ -241,10 +239,10 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("Reassessed 23/25 prior finding(s)");
-    expect(prepared.body).toContain("2 invalid-output · 0 omitted");
-    expect(prepared.body).toContain("unverifiable (invalid-output)");
-    expect(prepared.body).not.toContain("unverifiable (omitted)");
+    expect(prepared.body).toContain("assessed 23 of 25 prior finding(s) this round");
+    expect(prepared.body).toContain("2 could not be assessed, 0 not assessed");
+    expect(prepared.body).toContain("could not be assessed from the model output");
+    expect(prepared.body).not.toContain("not assessed this round");
     const roundRows = db.raw.query("SELECT finding_row_id FROM review_finding_rounds").all() as Array<{
       finding_row_id: string;
     }>;
@@ -294,8 +292,8 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (budget)");
-    expect(prepared.body).not.toContain("unverifiable (invalid-output)");
+    expect(prepared.body).toContain("left out for review budget");
+    expect(prepared.body).not.toContain("could not be assessed from the model output");
     const rows = failureRows(db);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ stage: "recheck", head_sha: SHA });
@@ -342,9 +340,9 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    const priorSection = prepared.body.slice(prepared.body.indexOf("<summary>Revalidated findings</summary>"));
-    expect(priorSection.split("\n").filter((line) => line.includes("| unverifiable (budget) "))).toHaveLength(3);
-    expect(prepared.body).not.toContain("unverifiable (invalid-output)");
+    const priorSection = prepared.body.slice(prepared.body.indexOf("<summary>Revalidated findings & rejected leads"));
+    expect(priorSection.split("\n").filter((line) => line.includes("left out for review budget"))).toHaveLength(3);
+    expect(prepared.body).not.toContain("could not be assessed from the model output");
     const coverage = coverageLineNumbers(prepared.body)!;
     expect(coverage).toEqual({ assessed: 0, selected: 3, invalidOutput: 0, omitted: 3 });
     expect(coverage.assessed + coverage.invalidOutput + coverage.omitted).toBe(coverage.selected);
@@ -391,9 +389,9 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (omitted)");
-    expect(prepared.body).not.toContain("unverifiable (invalid-output)");
-    expect(prepared.body).not.toContain("unverifiable (budget)");
+    expect(prepared.body).toContain("not assessed this round");
+    expect(prepared.body).not.toContain("could not be assessed from the model output");
+    expect(prepared.body).not.toContain("left out for review budget");
     expect(failureRows(db)).toHaveLength(0);
     const line = h.logLines.find((l) => l.msg.includes("recheck round cancelled by the runner"))!;
     expect(line.fields).toMatchObject({
@@ -432,10 +430,10 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (invalid-output)");
-    expect(prepared.body).not.toContain("unverifiable (omitted)");
-    expect(prepared.body).toContain("Reassessed 0/1 prior finding(s)");
-    expect(prepared.body).toContain("1 invalid-output · 0 omitted");
+    expect(prepared.body).toContain("could not be assessed from the model output");
+    expect(prepared.body).not.toContain("not assessed this round");
+    expect(prepared.body).toContain("assessed 0 of 1 prior finding(s) this round");
+    expect(prepared.body).toContain("1 could not be assessed, 0 not assessed");
     const rows = failureRows(db);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ stage: "recheck", head_sha: SHA });
@@ -495,8 +493,8 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("| Old null deref on the config path | unverifiable (invalid-output) ");
-    expect(prepared.body).toContain("| Oversized concern | unverifiable (budget) ");
+    expect(prepared.body).toContain("Old null deref on the config path — could not be assessed from the model output");
+    expect(prepared.body).toContain("Oversized concern — left out for review budget");
     const excluded = db.raw
       .prepare("SELECT last_assessed_ms FROM review_findings WHERE id = ?")
       .get(oversizedRowId) as { last_assessed_ms: number | null };
@@ -537,8 +535,8 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("| Old null deref on the config path | unverifiable (invalid-output) ");
-    expect(prepared.body).toContain("| Unprovable concern | unverifiable (no-evidence) ");
+    expect(prepared.body).toContain("Old null deref on the config path — could not be assessed from the model output");
+    expect(prepared.body).toContain("Unprovable concern — no supporting evidence found");
     const clocks = db.raw
       .query("SELECT id, last_assessed_ms FROM review_findings ORDER BY id")
       .all() as Array<{ id: string; last_assessed_ms: number | null }>;
@@ -566,7 +564,7 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     expect(line.msg).toContain("lifecycle context capture failed");
     expect(line.msg).not.toContain("§7.3 size budget");
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (context-incomplete)");
+    expect(prepared.body).toContain("review context was incomplete");
     expect(failureRows(db)).toHaveLength(0);
   });
 
@@ -585,8 +583,8 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
 
     expect(h.sandbox.calls.some((c) => c.cmd.includes("--recheck-out"))).toBe(false);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (budget)");
-    expect(prepared.body).not.toContain("unverifiable (invalid-output)");
+    expect(prepared.body).toContain("left out for review budget");
+    expect(prepared.body).not.toContain("could not be assessed from the model output");
     expect(failureRows(db)).toHaveLength(0);
     const line = h.logLines.find((l) => l.msg.startsWith("recheck round accounted — no input sent"))!;
     expect(line.fields).toMatchObject({ recheck_outcome: "absent", assessed: 0 });
@@ -630,8 +628,8 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (omitted)");
-    expect(prepared.body).not.toContain("unverifiable (invalid-output)");
+    expect(prepared.body).toContain("not assessed this round");
+    expect(prepared.body).not.toContain("could not be assessed from the model output");
     const line = h.logLines.find((l) => l.msg.includes("recheck round accounted"))!;
     expect(line.fields).toMatchObject({ recheck_outcome: "absent", rejected: 0 });
     expect(failureRows(db)).toHaveLength(0);
@@ -662,7 +660,7 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
         recheck_error: null,
       });
       const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-      expect(prepared.body).toContain("unverifiable (invalid-output)");
+      expect(prepared.body).toContain("could not be assessed from the model output");
       const rows = failureRows(db);
       expect(rows).toHaveLength(1);
       expect(String(rows[0]!.error)).toBe("absent: null: null");
@@ -685,7 +683,7 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     const line = h.logLines.find((l) => l.msg.includes("recheck output absent or failed validation"))!;
     expect(line.fields).toMatchObject({ recheck_outcome: "absent", assessed: 0 });
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (invalid-output)");
+    expect(prepared.body).toContain("could not be assessed from the model output");
     expect(String(failureRows(db)[0]!.error)).toBe("absent: null: null");
   });
 
@@ -711,8 +709,8 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("addressed (verified-fix)");
-    expect(prepared.body).not.toContain("unverifiable (invalid-output)");
+    expect(prepared.body).toContain("fixed in diff, checked against current code");
+    expect(prepared.body).not.toContain("could not be assessed from the model output");
     const round = db.raw
       .query(`SELECT assessment_json FROM review_finding_rounds WHERE finding_row_id = ?`)
       .get(TARGET_ROW_ID) as { assessment_json: string } | null;
@@ -743,8 +741,8 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (invalid-output)");
-    expect(prepared.body).not.toContain("unverifiable (omitted)");
+    expect(prepared.body).toContain("could not be assessed from the model output");
+    expect(prepared.body).not.toContain("not assessed this round");
     const line = h.logLines.find((l) => l.msg.includes("recheck round accounted"))!;
     expect(line.fields).toMatchObject({ recheck_outcome: "ok", rejected: 1, assessed: 0 });
   });
@@ -783,9 +781,9 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (invalid-output)");
-    expect(prepared.body).not.toContain("unverifiable (omitted)");
-    expect(prepared.body).toContain("Reassessed 0/1 prior finding(s)");
+    expect(prepared.body).toContain("could not be assessed from the model output");
+    expect(prepared.body).not.toContain("not assessed this round");
+    expect(prepared.body).toContain("assessed 0 of 1 prior finding(s) this round");
     const findingRow = db.raw.query("SELECT last_assessed_ms FROM review_findings").get() as {
       last_assessed_ms: number | null;
     };
@@ -823,8 +821,8 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (invalid-output)");
-    expect(prepared.body).toContain("unverifiable (omitted)");
+    expect(prepared.body).toContain("could not be assessed from the model output");
+    expect(prepared.body).toContain("not assessed this round");
     const line = h.logLines.find((l) => l.msg.includes("recheck round accounted"))!;
     expect(line.fields).toMatchObject({ recheck_outcome: "ok", rejected: 1, assessed: 0 });
     const clocks = db.raw
@@ -865,12 +863,12 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("Reassessed 0/2 prior finding(s)");
-    expect(prepared.body).toContain("2 invalid-output · 0 omitted");
-    const priorSection = prepared.body.slice(prepared.body.indexOf("<summary>Revalidated findings</summary>"));
-    const tableRows = priorSection.split("\n").filter((l) => l.startsWith("| Old null deref"));
+    expect(prepared.body).toContain("assessed 0 of 2 prior finding(s) this round");
+    expect(prepared.body).toContain("2 could not be assessed, 0 not assessed");
+    const priorSection = prepared.body.slice(prepared.body.indexOf("<summary>Revalidated findings & rejected leads"));
+    const tableRows = priorSection.split("\n").filter((l) => l.includes("Old null deref"));
     expect(tableRows).toHaveLength(2);
-    expect(tableRows.every((l) => l.includes("| unverifiable (invalid-output) "))).toBe(true);
+    expect(tableRows.every((l) => l.includes("could not be assessed from the model output"))).toBe(true);
     const line = h.logLines.find((l) => l.msg.includes("recheck round accounted"))!;
     expect(line.fields).toMatchObject({
       recheck_outcome: "ok",
@@ -1017,8 +1015,8 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
 
     expect(failureRows(db)).toHaveLength(0);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("Reassessed 1/1 prior finding(s)");
-    expect(prepared.body).toContain("addressed (verified-fix)");
+    expect(prepared.body).not.toContain("- **Coverage**");
+    expect(prepared.body).toContain("fixed in diff, checked against current code");
     expect(h.commenterCalls.some((c) => c.op === "resolve")).toBe(true);
   });
 
@@ -1045,7 +1043,7 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
       await consumer(h.makeBatch(makePayload()));
 
       const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-      expect(prepared.body).toContain("unverifiable (invalid-output)");
+      expect(prepared.body).toContain("could not be assessed from the model output");
       expect(failureRows(db)).toHaveLength(1);
       expect(failureRows(db)[0]).toMatchObject({ stage: "recheck" });
       expect(String(failureRows(db)[0]!.error)).toBe("absent: null: null");
@@ -1081,7 +1079,7 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     const persisted = String(rows[0]!.error);
     expect(persisted).toMatch(/^document overflow: ok: null: null$/);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (invalid-output)");
+    expect(prepared.body).toContain("could not be assessed from the model output");
   });
 
   test("a zero-byte document is absent, not a malformed-JSON fault", async () => {
@@ -1109,7 +1107,7 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
     expect(rows).toHaveLength(1);
     expect(String(rows[0]!.error)).toBe("document absent: ok: null: null");
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (invalid-output)");
+    expect(prepared.body).toContain("could not be assessed from the model output");
   });
 });
 describe("the recheck ask is FITTED to the operator's assignment budget (§7.3/§7.8)", () => {
@@ -1138,7 +1136,7 @@ describe("the recheck ask is FITTED to the operator's assignment budget (§7.3/�
     expect(fitRecheckInput(recheck!, RECHECK_ASSIGNMENT_MAX_BYTES).ok).toBe(true);
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    const budgetRows = prepared.body.split("\n").filter((line) => line.includes("| unverifiable (budget) "));
+    const budgetRows = prepared.body.split("\n").filter((line) => line.includes("left out for review budget"));
     expect(budgetRows).toHaveLength(rotation.length - sent.length);
     const clocks = db.raw.query("SELECT id, last_scheduled_ms FROM review_findings").all() as {
       id: string;

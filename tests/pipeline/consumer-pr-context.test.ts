@@ -87,7 +87,7 @@ describe("PR-context capture", () => {
     expect(attemptCapMs - leftMs).toBe(reserveMs);
     expect(warns[0]!.msg).toContain(`the capture costs up to ${PR_CONTEXT_WORST_CASE_MS}ms`);
     expect(warns[0]!.msg).toContain(`the post-runner reads ${POST_RUNNER_READ_BUDGET_MS}ms`);
-    expect(preparedBody()).toContain("### Linked-issue AC\n\nnone");
+    expect(preparedBody()).not.toContain("Linked-issue AC");
     expect(h.sandbox.calls.some((c) => c.cmd.includes("--report-out"))).toBe(false);
   });
 
@@ -169,7 +169,7 @@ describe("PR-context capture", () => {
     expect(warns).toHaveLength(1);
     expect(warns[0]!.fields.report_context).toBe("pr-view");
     expect(warns[0]!.fields.report_context_issue).toBeUndefined();
-    expect(preparedBody()).toContain("### Linked-issue AC\n\nnone");
+    expect(preparedBody()).not.toContain("Linked-issue AC");
   });
 
   test("a non-JSON `gh pr view` reply carries its own cause", async () => {
@@ -185,7 +185,7 @@ describe("PR-context capture", () => {
     const warns = h.logLines.filter((l) => l.level === "warn" && l.fields.report_context !== undefined);
     expect(warns).toHaveLength(1);
     expect(warns[0]!.fields.report_context).toBe("pr-view-json");
-    expect(preparedBody()).toContain("### Linked-issue AC\n\nnone");
+    expect(preparedBody()).not.toContain("Linked-issue AC");
   });
 
   test("an unreadable linked issue warns with its number", async () => {

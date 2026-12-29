@@ -18,7 +18,7 @@ const PR: AgentFixPromptPr = {
 const VERIFICATION =
   "Fix the root cause of each item, add or update targeted regression tests, and run relevant checks without weakening existing assertions.";
 
-const SECTION_OPEN = "<details><summary>Fix prompt for AI coding agents</summary>\n\n";
+const SECTION_OPEN = "<details><summary>📋 Fix prompt for AI coding agents (1 item)</summary>\n\n";
 const SECTION_CLOSE = "\n\n</details>";
 
 const finding = (
@@ -149,7 +149,8 @@ describe("buildAgentFixPrompt item rendering", () => {
     expect(fence.length).toBe(3);
     expect(content).toContain("Wrap me");
     expect(content).toContain("acme/widgets#42");
-    expect(content).toContain(PR.headSha);
+    expect(content).toContain("(head 0123456)");
+    expect(content).not.toContain(PR.headSha);
   });
 });
 
@@ -174,10 +175,11 @@ describe("buildAgentFixPrompt sanitization", () => {
     expect(output).toContain("[REDACTED]");
   });
 
-  test("preserves the trusted head SHA while redacting finding text", () => {
+  test("renders the 7-char head in the header while redacting finding text", () => {
     const output = buildAgentFixPrompt(input([finding("must-fix", "Hash leak", `leaked ${PR.headSha}`)]));
     expect(output).not.toBeNull();
-    expect(output!.split(PR.headSha).length - 1).toBe(1);
+    expect(output!.split("(head 0123456)").length - 1).toBe(1);
+    expect(output).not.toContain(PR.headSha);
     expect(output).toContain("[REDACTED]");
   });
 
@@ -287,6 +289,71 @@ describe("buildAgentFixPrompt strict maxChars budget", () => {
     expect(section!.length).toBeLessThanOrEqual(GITHUB_COMMENT_MAX_CHARS);
   });
 
+  test("section heading counts the promptable findings, singular and plural", () => {
+    const one = buildAgentFixPromptSection(input([finding("must-fix", "One", "body")]));
+    expect(one!.startsWith("<details><summary>📋 Fix prompt for AI coding agents (1 item)</summary>")).toBe(true);
+    const three = buildAgentFixPromptSection(
+      input([
+        finding("must-fix", "One", "body"),
+        finding("should-fix", "Two", "body"),
+        finding("may-fix", "Three", "body"),
+      ]),
+    );
+    expect(three!.startsWith("<details><summary>📋 Fix prompt for AI coding agents (3 items)</summary>")).toBe(true);
+    expect(buildAgentFixPromptSection(input([finding("nit", "Only nit", "body")]))).toBeNull();
+  });
+
+  test("budget-trimmed section heading counts only the items actually retained", () => {
+    const findings = [
+      finding("must-fix", "Must item", "Must body.", { file_path: "src/a.ts", line_start: 1 }),
+      finding("should-fix", "Should item", "Should body.", { file_path: "src/b.ts", line_start: 2 }),
+      finding("may-fix", "May item", "May body.", { file_path: "src/c.ts", line_start: 3 }),
+    ];
+    const two = buildAgentFixPromptSection(
+      input(findings.slice(0, 2), { maxChars: GITHUB_COMMENT_MAX_CHARS }),
+    )!;
+    // One char below the 2-item section fits only the leading must-fix item.
+    const trimmed = buildAgentFixPromptSection(input(findings, { maxChars: two.length - 1 }));
+    expect(trimmed).not.toBeNull();
+    expect(trimmed!.length).toBeLessThanOrEqual(two.length - 1);
+    expect(trimmed!.startsWith("<details><summary>📋 Fix prompt for AI coding agents (1 item)</summary>")).toBe(true);
+    expect(trimmed).toContain("Must item");
+    expect(trimmed).not.toContain("Should item");
+    expect(trimmed).not.toContain("May item");
+  });
+
+  test("prefers finding.fix and strips legacy nested labels from finding.body", () => {
+    const legacyBody = [
+      "- **Evidence**: `src/a.ts:4` drops the error.",
+      "- **Impact**: callers retry forever.",
+      "- **Confidence**: HIGH",
+      "- **Evidence tier**: direct",
+      "- **Merge class**: must-fix",
+      "- **Fix sketch**: old sketch fix.",
+    ].join("\n");
+    const withFix = buildAgentFixPrompt(
+      input([
+        finding("must-fix", "Legacy finding", legacyBody, {
+          file_path: "src/a.ts",
+          line_start: 4,
+          fix: "Use the concise root-cause fix.",
+        }),
+      ]),
+    );
+    expect(withFix).not.toBeNull();
+    expect(withFix!).toContain("Use the concise root-cause fix.");
+    expect(withFix!).not.toContain("old sketch fix");
+    expect(withFix!).not.toContain("**Fix sketch**");
+    expect(withFix!).not.toContain("Confidence");
+    expect(withFix!).not.toContain("Evidence tier");
+    expect(withFix!).not.toContain("**Evidence**");
+    expect(withFix!).not.toContain("**Impact**");
+
+    const withoutFix = buildAgentFixPrompt(input([finding("must-fix", "Legacy finding", legacyBody)]));
+    expect(withoutFix!).toContain("old sketch fix");
+    expect(withoutFix!).not.toContain("**Fix sketch**");
+  });
+
   test("never exceeds maxChars or emits unclosed fences or details across tight budgets", () => {
     const findings = [
       finding("must-fix", "Must item", "Must body ".repeat(20), { file_path: "src/a.ts", line_start: 1, line_end: 9 }),
@@ -302,11 +369,12 @@ describe("buildAgentFixPrompt strict maxChars budget", () => {
       ]) {
         if (result === null) continue;
         expect(result.length).toBeLessThanOrEqual(maxChars);
-        if (result.startsWith(SECTION_OPEN)) {
+        if (result.startsWith("<details><summary>📋 Fix prompt for AI coding agents (")) {
           expect(result.endsWith(SECTION_CLOSE)).toBe(true);
           expect(result.split("<details").length - 1).toBe(1);
           expect(result.split("</details>").length - 1).toBe(1);
-          parseFence(result.slice(SECTION_OPEN.length, result.length - SECTION_CLOSE.length));
+          const openEnd = result.indexOf("</summary>\n\n") + "</summary>\n\n".length;
+          parseFence(result.slice(openEnd, result.length - SECTION_CLOSE.length));
         } else {
           parseFence(result);
         }

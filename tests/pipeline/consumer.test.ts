@@ -634,7 +634,7 @@ describe("createReviewConsumer", () => {
     expect(prepared.body).toContain("<!-- mstar-inspector:review:v1 round=1 -->");
     expect(prepared.body).toContain("## ⚠️ Verdict: `needs fixes`");
     expect(prepared.body).toContain("Two issues found in the diff.");
-    expect(prepared.body).toContain("<summary>Revalidated findings</summary>");
+    expect(prepared.body).toContain("<summary>Revalidated findings & rejected leads");
     expect(prepared.body).toMatch(
       /<!-- mstar-inspector:publication:v1 id=[0-9a-f-]+ sha=0123456789abcdef0123456789abcdef01234567 kind=review -->/,
     );
@@ -5266,10 +5266,9 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
     expect(h.sandbox.calls.some((c) => c.cmd.includes("head -c") && c.cmd.includes("/tmp/mstar-recheck.json"))).toBe(true);
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("addressed (verified-fix)");
-    expect(prepared.body).toContain("current-code");
+    expect(prepared.body).toContain("fixed in diff, checked against current code");
     expect(prepared.body).toContain("not yet resolved");
-    expect(prepared.body).toContain("Reassessed 1/1 prior finding(s)");
+    expect(prepared.body).not.toContain("- **Coverage**");
 
     const findingRow = db.raw.query("SELECT state, last_assessed_ms, last_scheduled_ms FROM review_findings").get() as {
       state: string;
@@ -5324,8 +5323,9 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("Reassessed 1/2 prior finding(s) this round");
-    expect(prepared.body).toContain("0 over cap · 2 recheckable");
+    expect(prepared.body).toContain("assessed 1 of 2 prior finding(s) this round");
+    expect(prepared.body).not.toContain("recheckable");
+    expect(prepared.body).not.toContain("over cap");
     const publication = db.raw
       .query(`SELECT payload_json FROM review_publications WHERE id <> '${PRIOR_PUB_ID}'`)
       .get() as { payload_json: string };
@@ -5373,7 +5373,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
     const runnerInput = (await resolvedRunnerInput(h, db)) as { recheck?: { targets: RecheckTarget[] } };
     expect(runnerInput.recheck!.targets.map((target) => target.rowId)).toEqual([TARGET_ROW_ID]);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("Reassessed 1/1 prior finding(s) this round");
+    expect(prepared.body).not.toContain("- **Coverage**");
     const discoverIdx = h.commenterCalls.findIndex((c) => c.op === "discover");
     const resolveIdx = h.commenterCalls.findIndex((c) => c.op === "resolve");
     expect(discoverIdx).toBeGreaterThan(-1);
@@ -5419,8 +5419,8 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
 
   test("P67-QC-006: the real newline-terminated recheck bytes are parsed; an overflow flag fails closed", async () => {
     for (const [overflow, expected] of [
-      ["0", "addressed (verified-fix)"],
-      ["1", "unverifiable (invalid-output)"],
+      ["0", "fixed in diff, checked against current code"],
+      ["1", "could not be assessed from the model output"],
     ] as const) {
       h = createConsumerHarness();
       freshChecks();
@@ -5530,7 +5530,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
     expect(wire.issueModelCoverage).toBe("truncated");
     expect(wire.threads[0]!.modelCoverage).toBe("complete");
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("context coverage: truncated");
+    expect(prepared.body).toContain("Review context was truncated");
     expect(prepared.body).not.toContain("not yet resolved");
     expect(h.commenterCalls.some((c) => c.op === "resolve")).toBe(false);
   });
@@ -5552,7 +5552,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (conflict)");
+    expect(prepared.body).toContain("conflicts with another assessment");
     expect(prepared.body).not.toContain("not yet resolved");
     const rounds = db.raw.query("SELECT assessment_json FROM review_finding_rounds").all() as Array<{ assessment_json: string }>;
     expect(rounds).toHaveLength(1);
@@ -5578,9 +5578,9 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
     await consumer(h.makeBatch(makePayload()));
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("Reassessed 0/1 prior finding(s)");
-    expect(prepared.body).toContain("1 omitted");
-    expect(prepared.body).toContain("unverifiable (omitted)");
+    expect(prepared.body).toContain("assessed 0 of 1 prior finding(s) this round");
+    expect(prepared.body).toContain("1 not assessed");
+    expect(prepared.body).toContain("not assessed this round");
     const findingRow = db.raw.query("SELECT last_assessed_ms, last_scheduled_ms, state FROM review_findings").get() as {
       last_assessed_ms: number | null;
       last_scheduled_ms: number | null;
