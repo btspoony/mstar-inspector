@@ -225,7 +225,7 @@ describe("dashboard-ux-v3 visual scenario table and measure contract", () => {
             expect(doc.querySelectorAll('[data-slot="chart-csv"]')).toHaveLength(2);
           }
         } else if (entry.view === "mcp") {
-          expect(measure.surfaceCardBoxes).toBe(0);
+          expect(measure.surfaceCardBoxes).toBe(3);
           expect(measure.mcpFlowSections).toBe(3);
           const panel = doc.querySelector('[data-slot="workspace-mcp-panel"]')!;
           for (const flow of panel.querySelectorAll('section[data-slot="flow-section"]')) {
@@ -316,15 +316,28 @@ describe("dashboard-ux-v3 visual scenario table and measure contract", () => {
     }
   }, 30_000);
 
-  test("bot-detail 前往配置 switches to unified model chain list with read-only header intact", async () => {
+  test("bot-detail config tab switches to unified model chain list with read-only header intact", async () => {
     const mounted = await mountScenario(entryFor("bot-detail", "zh_CN"));
     const { doc, win } = mounted;
     try {
-      const goConfig = [...doc.querySelectorAll("button")].find(
-        (button) => button.textContent?.trim() === t("zh_CN", "botDetail.goToConfig"),
-      )!;
-      expect(goConfig).toBeDefined();
-      await clickElement(goConfig);
+      const configTab = [...doc.querySelectorAll('[role="tab"]')].find(
+        (tab) => tab.textContent?.trim() === t("zh_CN", "botDetail.tab.config"),
+      ) as HTMLElement | undefined;
+      expect(configTab).toBeDefined();
+      const pointer = (type: string) =>
+        new win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
+      const mouse = (type: string) =>
+        new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+      const events = [
+        pointer("pointerdown"),
+        mouse("mousedown"),
+        pointer("pointerup"),
+        mouse("mouseup"),
+        mouse("click"),
+      ] as unknown as Event[];
+      await act(async () => {
+        for (const event of events) configTab!.dispatchEvent(event);
+      });
       for (let tick = 0; tick < 100 && doc.querySelectorAll('[data-setting^="model-chain-"]').length < 3; tick += 1) {
         await act(async () => Bun.sleep(20));
       }

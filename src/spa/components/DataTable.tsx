@@ -18,6 +18,7 @@ export function DataTable<T>({
   details,
   expandedKey,
   scrollable,
+  bare = false,
 }: {
   columns: readonly DataTableColumn<T>[];
   rows: readonly T[];
@@ -27,13 +28,15 @@ export function DataTable<T>({
   details?: (row: T) => ReactNode;
   expandedKey?: string | null;
   scrollable?: boolean;
+  bare?: boolean;
 }) {
   if (rows.length === 0 && empty !== undefined) return <>{empty}</>;
 
   return (
     <div
       className={cn(
-        "w-full rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)",
+        "w-full",
+        bare ? null : "rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)",
         scrollable ? "overflow-x-auto" : "overflow-hidden",
       )}
     >

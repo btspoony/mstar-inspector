@@ -9,7 +9,7 @@ import { MetricBand } from "../spa/components/MetricBand";
 import { PageHeader } from "../spa/components/PageHeader";
 import { SettingsRow } from "../spa/components/SettingsRow";
 import { Button } from "./primitives";
-import { StatusBadge, type StatusTone } from "./patterns";
+import { SettingsCard, StatusBadge, type StatusTone } from "./patterns";
 
 const PREVIEW_PROTOTYPES = [
   "list",
@@ -258,9 +258,20 @@ function renderSettingsRowPage(cell: PreviewCell): ReactElement {
           }
         />
         <div className="flex flex-col gap-(--spacing-4) p-(--spacing-6)">
-          <section
-            data-slot="workspace-configuration-rows"
-            className="flex flex-col overflow-hidden rounded-md border border-(--border-default) bg-(--surface-card)"
+          <SettingsCard
+            title={t(LOCALE, "workspace.settingsHeading")}
+            subtitle="Unified .pn settings card grammar."
+            badge={
+              <StatusBadge tone="accent" strength="soft">
+                Shared
+              </StatusBadge>
+            }
+            action={
+              <Button type="button" variant="outline" size="sm">
+                {t(LOCALE, "common.save")}
+              </Button>
+            }
+            flush
           >
             <SettingsRow
               locale={LOCALE}
@@ -285,26 +296,106 @@ function renderSettingsRowPage(cell: PreviewCell): ReactElement {
                 </a>
               }
             />
-          </section>
-          <section
-            data-slot="workspace-danger-zone"
-            aria-label={t(LOCALE, "workspace.deleteHeading")}
-            className="rounded-md border border-(--tone-danger-border) bg-(--surface-card) px-4 py-4 md:px-6"
+          </SettingsCard>
+          <SettingsCard
+            title="Review history"
+            subtitle="px-4 py-3.5 rows, spaced severity counts, inline Shared badge."
+            flush
           >
-            <div className="flex flex-wrap items-center gap-(--spacing-4)">
-              <div className="flex min-w-0 flex-1 flex-col gap-1">
-                <h2 className="m-0 text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) font-(weight:--typo-heading-16-weight)">
-                  {t(LOCALE, "workspace.deleteHeading")}
-                </h2>
-                <p className="m-0 text-sm text-(--text-muted)">
-                  {t(LOCALE, "workspace.deleteDescription")}
-                </p>
-              </div>
+            <ul className="m-0 flex list-none flex-col p-0">
+              <li className="flex flex-wrap items-center justify-between gap-3.5 border-b border-(--border-subtle) px-4 py-3.5 last:border-b-0">
+                <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className="rounded-(--radius-control) border border-(--border-subtle) px-1.5 py-0.5 font-mono text-xs text-(--text-secondary)">
+                      Round 2
+                    </span>
+                    <StatusBadge tone="success" strength="soft">
+                      ship it
+                    </StatusBadge>
+                    <div
+                      data-slot="review-counts"
+                      className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-(--text-secondary)"
+                    >
+                      <span>
+                        Must fix <span className="font-mono tabular-nums">0</span>
+                      </span>
+                      <span>
+                        Should fix <span className="font-mono tabular-nums">0</span>
+                      </span>
+                      <span className="text-(--tone-accent-fg)">
+                        May fix <span className="font-mono tabular-nums">2</span>
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-(--text-muted)">
+                    <span className="font-mono">a4c9f12</span>
+                    <span>·</span>
+                    <span className="font-mono">opencode-go/deepseek-v4.1-flash</span>
+                    <span>·</span>
+                    <span>1m 5s</span>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-3">
+                  <span className="inline-flex min-w-8 items-center justify-center rounded-(--radius-control) border border-(--tone-success-border) bg-(--tone-success-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-success-fg) tabular-nums">
+                    94
+                  </span>
+                  <span className="min-w-12 text-right text-xs text-(--text-faint)">Just now</span>
+                </div>
+              </li>
+            </ul>
+          </SettingsCard>
+          <SettingsCard
+            title="Members"
+            badge={
+              <span className="inline-flex items-center rounded-(--radius-pill) border border-(--border-default) bg-(--surface-inset) px-2 py-0.5 font-mono text-xs tabular-nums text-(--text-secondary)">
+                3 / 10
+              </span>
+            }
+            action={
+              <Button type="button" size="sm">
+                Invite member
+              </Button>
+            }
+            flush
+          >
+            <DataTable<MemberPreview>
+              bare
+              columns={[
+                {
+                  header: "Member",
+                  cell: (member) => (
+                    <span className="flex items-center gap-2">
+                      <span>{member.login}</span>
+                      {member.roleKey === "members.role.owner" ? (
+                        <StatusBadge tone="accent" strength="soft">
+                          Shared
+                        </StatusBadge>
+                      ) : null}
+                    </span>
+                  ),
+                },
+                { header: "Role", cell: (member) => t(LOCALE, member.roleKey) },
+                { header: "Joined", cell: (member) => member.joined, align: "right" },
+              ]}
+              rows={MEMBERS.slice(0, 2)}
+              rowKey={(member) => member.login}
+            />
+          </SettingsCard>
+          <SettingsCard
+            tone="danger"
+            title={t(LOCALE, "workspace.deleteHeading")}
+            subtitle={t(LOCALE, "workspace.deleteDescription")}
+            flush
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 max-sm:px-3.5 max-sm:py-3">
+              <span className="text-sm text-(--tone-danger-fg)">
+                {t(LOCALE, "workspace.deleteNameLabel", { name: "Northstar" })}
+              </span>
               <Button type="button" variant="destructive" size="sm">
                 {t(LOCALE, "workspace.deleteButton")}
               </Button>
             </div>
-          </section>
+          </SettingsCard>
         </div>
       </div>
     </PreviewCellFrame>

@@ -103,7 +103,7 @@ describe("design-system preview", () => {
   test("carries a specimen for every exported component, and accounts for the impaintable ones", () => {
     const coverage = previewCoverage(html);
     expect(coverage.specimens).toBe(coverage.expectedSpecimens);
-    expect(coverage.expectedSpecimens).toBe(34);
+    expect(coverage.expectedSpecimens).toBe(36);
     expect(coverage.painted).toBe(coverage.expectedPainted);
     expect(coverage.unpainted).toBe(coverage.expectedUnpainted);
     expect(coverage.expectedPainted).toBeGreaterThan(0);

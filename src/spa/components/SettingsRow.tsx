@@ -306,7 +306,7 @@ export function SettingsRow({
             : "view")
       }
       className={cn(
-        "grid grid-cols-1 gap-3 border-b border-(--border-subtle) py-3 last:border-b-0 md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)_auto] md:items-start md:gap-4",
+        "grid grid-cols-1 gap-3 border-b border-(--border-subtle) px-5 py-3.5 last:border-b-0 max-sm:px-3.5 max-sm:py-3 md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)_auto] md:items-start md:gap-4",
         className,
       )}
     >

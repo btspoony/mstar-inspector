@@ -892,7 +892,7 @@ describe("7. the bots list", () => {
       expect(container.querySelectorAll('[data-slot="empty-state"]').length).toBe(0);
       const table = container.querySelector('[data-slot="table"]');
       expect(container.querySelectorAll('[data-slot="table"]').length).toBe(1);
-      const emptyCell = [...(table?.querySelectorAll("td[colspan='5']") ?? [])].find((cell) =>
+      const emptyCell = [...(table?.querySelectorAll("td[colspan='4']") ?? [])].find((cell) =>
         cell.textContent?.includes(t("en", "apps.bots.emptySharedTitle")),
       );
       expect(emptyCell?.textContent).toBe(t("en", "apps.bots.emptySharedTitle"));

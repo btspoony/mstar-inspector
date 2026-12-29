@@ -1254,11 +1254,17 @@ export function QualityMetricsSection({
       cell: (row) =>
         row.bot_name || row.bot_workspace_name ? (
           <div className="flex flex-col gap-0.5">
-            <span className="text-(--text-primary)">{row.bot_name ?? row.bot_id}</span>
+            <span className="flex flex-wrap items-center gap-1.5 text-(--text-primary)">
+              {row.bot_name ?? row.bot_id}
+              {row.bot_scope === "shared" ? (
+                <StatusBadge tone="accent" strength="soft">
+                  {t(locale, "bots.stateShared")}
+                </StatusBadge>
+              ) : null}
+            </span>
             {row.bot_workspace_name ? (
               <span className="text-xs text-(--text-muted)">{row.bot_workspace_name}</span>
             ) : null}
-            {row.bot_scope ? <span className="text-xs text-(--text-muted)">{row.bot_scope}</span> : null}
           </div>
         ) : (
           row.bot_id

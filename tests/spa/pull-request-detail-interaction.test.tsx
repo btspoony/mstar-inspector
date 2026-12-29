@@ -547,9 +547,9 @@ describe("pull request detail (mounted)", () => {
       expect(read().verdict).toBe(t("en", "pullRequests.verdictShipIt"));
 
       await press(win, container.querySelectorAll<HTMLElement>('[role="tab"]')[1]);
-      const reviewHeads = () =>
-        [...container.querySelectorAll('[data-slot="review-head"]')].map((node) => node.textContent ?? "");
-      expect(reviewHeads()[0]).toContain("model-00");
+      const reviewMetas = () =>
+        [...container.querySelectorAll('[data-slot="review-meta"]')].map((node) => node.textContent ?? "");
+      expect(reviewMetas()[0]).toContain("model-00");
       const pagerButton = (label: string) =>
         [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
           (button) => button.textContent === label,
@@ -566,8 +566,8 @@ describe("pull request detail (mounted)", () => {
       expect(read()).toEqual({
         verdict: t("en", "pullRequests.verdictShipIt"),
       });
-      expect(reviewHeads().join(" ")).toContain("model-10");
-      expect(reviewHeads().join(" ")).toContain("model-11");
+      expect(reviewMetas().join(" ")).toContain("model-10");
+      expect(reviewMetas().join(" ")).toContain("model-11");
     } finally {
       await unmount();
     }

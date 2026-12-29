@@ -303,42 +303,33 @@ function botColumns(
     {
       header: t(locale, "bots.fieldName"),
       cell: (bot) => {
-        if (sharedLockBadge(locale, bot, payload.shared_bot_eligibility) !== null) {
-          return <span className="text-sm font-semibold text-muted-foreground">{bot.name}</span>;
-        }
-        return (
-          <a
-            className={
-              bot.archived
-                ? "text-sm font-semibold text-muted-foreground no-underline hover:underline"
-                : "text-sm font-semibold text-foreground no-underline hover:underline"
-            }
-            href={hrefOf(bot.id)}
-            onClick={(event) => spaClick(hrefOf(bot.id), event)}
-          >
-            {bot.name}
-          </a>
-        );
-      },
-      meta: (bot) => bot.description,
-    },
-    {
-      header: t(locale, "apps.bots.columnOwner"),
-      cell: (bot) => <span className="text-muted-foreground">{bot.workspace_name}</span>,
-    },
-    {
-      header: t(locale, "bots.fieldSharing"),
-      cell: (bot) => {
         const lock = sharedLockBadge(locale, bot, payload.shared_bot_eligibility);
+        const nameNode =
+          lock !== null ? (
+            <span className="text-sm font-semibold text-muted-foreground">{bot.name}</span>
+          ) : (
+            <a
+              className={
+                bot.archived
+                  ? "text-sm font-semibold text-muted-foreground no-underline hover:underline"
+                  : "text-sm font-semibold text-foreground no-underline hover:underline"
+              }
+              href={hrefOf(bot.id)}
+              onClick={(event) => spaClick(hrefOf(bot.id), event)}
+            >
+              {bot.name}
+            </a>
+          );
         return (
           <span className="flex flex-wrap items-center gap-1.5">
+            {nameNode}
             {bot.archived ? (
               <StatusBadge tone="neutral">{t(locale, "bots.list.archived")}</StatusBadge>
-            ) : (
-              <StatusBadge tone={bot.scope === "shared" ? "accent" : "neutral"}>
-                {t(locale, bot.scope === "shared" ? "bots.stateShared" : "bots.stateOwn")}
+            ) : bot.scope === "shared" ? (
+              <StatusBadge tone="accent" strength="soft">
+                {t(locale, "bots.stateShared")}
               </StatusBadge>
-            )}
+            ) : null}
             {lock !== null ? (
               <StatusBadge
                 tone={
@@ -357,6 +348,11 @@ function botColumns(
           </span>
         );
       },
+      meta: (bot) => bot.description,
+    },
+    {
+      header: t(locale, "apps.bots.columnOwner"),
+      cell: (bot) => <span className="text-muted-foreground">{bot.workspace_name}</span>,
     },
     {
       header: t(locale, "bots.fieldMultiplier"),
@@ -393,7 +389,7 @@ function botColumns(
   if (payload.review_estimates !== undefined && payload.review_estimates !== null) {
     const estimates = payload.review_estimates;
     columns.splice(
-      4,
+      3,
       0,
       {
         header: t(locale, "bots.list.costStandardColumn"),
