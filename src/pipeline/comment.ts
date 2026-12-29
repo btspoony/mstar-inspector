@@ -640,16 +640,41 @@ function reportBulletLines(value: string): string[] {
 
 type AcStatus = "met" | "partial" | "unmet" | "unknown";
 
-const AC_PARTIAL_RE = /\b(?:cut|partial(?:ly)?|partly)\b|\bin part\b/i;
 const AC_DISQUALIFIER_RE =
   /\b(?:not|never|no|without|pending|unverified|missing|failed|blocked|skipped)\b/i;
 const AC_SEPARATOR_RE = /—|–| - |: /;
+const AC_TRIM_RE = /^[\p{P}\p{S}\p{M}\s]+|[\p{P}\p{S}\p{M}\s]+$/gu;
+const AC_STATUS_REASON_RE = /^(met|unmet|cut|partial|partially|partly)\s*[;,]/;
+const AC_PURE_STATUS: Record<string, AcStatus> = {
+  met: "met",
+  "not met": "unmet",
+  "not fully met": "unmet",
+  "not completely met": "unmet",
+  "not yet met": "unmet",
+  "never met": "unmet",
+  "no met": "unmet",
+  unmet: "unmet",
+  cut: "partial",
+  partial: "partial",
+  partially: "partial",
+  partly: "partial",
+  "in part": "partial",
+  "partly met": "partial",
+  "partially met": "partial",
+  "met in part": "partial",
+};
 
 function classifyAcSegment(segment: string): AcStatus {
-  if (AC_PARTIAL_RE.test(segment)) return "partial";
-  if (/\bunmet\b/i.test(segment)) return "unmet";
-  if (AC_DISQUALIFIER_RE.test(segment) && /\bmet\b/i.test(segment)) return "unmet";
-  if (/^[\p{P}\p{S}\s]*met[\p{P}\p{S}\s]*$/iu.test(segment)) return "met";
+  const clean = segment.replace(AC_TRIM_RE, "").replace(/\s+/g, " ").toLowerCase();
+  if (clean === "") return "unknown";
+  const pure = AC_PURE_STATUS[clean];
+  if (pure !== undefined) return pure;
+  const reason = AC_STATUS_REASON_RE.exec(clean);
+  if (reason !== null) {
+    const word = reason[1];
+    return word === "met" ? "met" : word === "unmet" ? "unmet" : "partial";
+  }
+  if (AC_DISQUALIFIER_RE.test(clean) && /\bmet\b/.test(clean)) return "unmet";
   return "unknown";
 }
 

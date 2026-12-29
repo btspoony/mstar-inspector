@@ -1587,6 +1587,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
     for (const ac of [
       "- AC-1 — met: tests pass",
       "- AC-1 — met - verified by unit suite",
+      "- AC-1 — met; unit tests pass",
     ] as const) {
       const body = buildReviewBody(
         { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
@@ -1662,6 +1663,30 @@ describe("report sections (mstar.report/v1 side document)", () => {
     expect(body).toContain("> [!WARNING]");
     expect(body).toContain("Linked-issue AC: 0 / 1 passed");
     expect(body).toContain("- ❌ AC-1 — unmet: met on Linux only - check macOS");
+  });
+
+  test("AC parsing treats a prose segment mentioning partial as prose and reads a later met", () => {
+    const ac = "- AC-1 — partial refunds are logged — met";
+    const body = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "e7c109b",
+          overview: "Fixes it.",
+          linkedIssueAc: ac,
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(body).toContain("> [!TIP]");
+    expect(body).toContain("All 1 / 1 linked-issue ACs verified");
+    expect(body).toContain(`> - ✅ ${ac.slice(2)}`);
+    expect(body).not.toContain("> [!WARNING]");
   });
 
   test("AC parsing leaves met prose as unknown", () => {
