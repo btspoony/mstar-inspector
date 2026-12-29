@@ -145,7 +145,7 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 - **Advisory Check runs**：符合条件的审查会在被审 commit 上先出现一个进行中的 Check Run
   （名为 `mstar-inspector review`），随后终态化为 `success` 或 `failure`。`success` 的含义是审查
   **已发布且满足该目标的审查门禁**——其 verdict 属于目标的通过 verdict 集合，且 tally 分数不低于
-  目标的分数下限。门禁是目标的有效 `check_min_score` 与 `check_pass_verdicts`（目标跟随工作区时用工作区默认值；工作区下限为 NULL 时读作 60）。不跟随的目标使用自己的下限，列默认值仍是历史的 80。只有 verdict 属于通过集合（默认 `ship it`）且分数达到该下限的
+  目标的分数下限。门禁是目标的有效 `check_min_score` 与 `check_pass_verdicts`（目标跟随工作区时用工作区默认值；工作区下限为 NULL 时读作 80）。不跟随的目标使用自己的下限，列默认值仍是历史的 80。只有 verdict 属于通过集合（默认 `ship it`）且分数达到该下限的
   审查，才能通过门禁。确认的降级发布、发布未确认、
   执行失败，或已发布但未达门禁的审查，均为 `failure`。结论**绝不是**批准、merge 门禁或
   `REQUEST_CHANGES` 等价物，App 也从不请求这些。结论由持久化的发布证据加上已应用的 review 决定，

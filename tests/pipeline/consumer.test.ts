@@ -121,7 +121,7 @@ import {
   WRITE_INPUT_FILE,
 } from "../helpers/consumer-fixtures";
 
-const GATE = { minScore: 60, passVerdicts: ["ship it"] } as const;
+const GATE = { minScore: 80, passVerdicts: ["ship it"] } as const;
 
 /**
  * The executor line a completed review's Check carries: the fixture App and its
@@ -6963,6 +6963,62 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
     expect(update.conclusion).toBe("success");
     expect(update.output.summary).toBe(CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 1, "ship it", 85, GATE, EXECUTOR));
     expect(checkRowFor(db, SHA).desired).toBe("success");
+  });
+
+  test("check lifecycle: an absent workspace floor gates at 80 — score 79 fails and score 80 passes", async () => {
+    for (const [scorePct, conclusion] of [
+      [79, "failure"],
+      [80, "success"],
+    ] as const) {
+      h.sandbox.runnerStdout = JSON.stringify({
+        ...GATED_OUTPUT,
+        tally: { ...GATED_OUTPUT.tally, scorePct },
+      });
+      const db = await createSeededTestD1();
+      db.raw.prepare(`UPDATE workspaces SET check_min_score = NULL WHERE id = 'default'`).run();
+      db.raw
+        .prepare(`UPDATE review_targets SET follow_workspace_defaults = 1, check_min_score = 95 WHERE app_id = ?`)
+        .run(TEST_APP_ID);
+      const adapter = checksAdapterFor(db);
+      const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+        ...h.overrides,
+        createAppCommenter: () => commenterWithChecks(adapter),
+      });
+
+      await consumer(h.makeBatch(makePayload()));
+
+      const update = checkRequests.at(-1)!.params as unknown as ChecksUpdateParams;
+      expect(update.conclusion).toBe(conclusion);
+      expect(checkRowFor(db, SHA).desired).toBe(conclusion);
+    }
+  });
+
+  test("check lifecycle: an explicit workspace floor overrides the 80 default", async () => {
+    for (const [floor, scorePct, conclusion] of [
+      [60, 79, "success"],
+      [90, 85, "failure"],
+    ] as const) {
+      h.sandbox.runnerStdout = JSON.stringify({
+        ...GATED_OUTPUT,
+        tally: { ...GATED_OUTPUT.tally, scorePct },
+      });
+      const db = await createSeededTestD1();
+      db.raw.prepare(`UPDATE workspaces SET check_min_score = ? WHERE id = 'default'`).run(floor);
+      db.raw
+        .prepare(`UPDATE review_targets SET follow_workspace_defaults = 1, check_min_score = 95 WHERE app_id = ?`)
+        .run(TEST_APP_ID);
+      const adapter = checksAdapterFor(db);
+      const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+        ...h.overrides,
+        createAppCommenter: () => commenterWithChecks(adapter),
+      });
+
+      await consumer(h.makeBatch(makePayload()));
+
+      const update = checkRequests.at(-1)!.params as unknown as ChecksUpdateParams;
+      expect(update.conclusion).toBe(conclusion);
+      expect(checkRowFor(db, SHA).desired).toBe(conclusion);
+    }
   });
 
   test("check lifecycle: the review's begin promotes the queued run exactly once, before the container starts", async () => {

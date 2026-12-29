@@ -520,7 +520,7 @@ describe("Task 4 D1 wave and statement budgets", () => {
         latest_review: { round: number | null; caps: string | null; score_version: string | null };
       };
       expect(body.pull_request.author_login).toBeNull();
-      expect(body.pull_request.check_min_score).toBe(60);
+      expect(body.pull_request.check_min_score).toBe(80);
       expect(body.latest_review.round).toBeNull();
       expect(body.latest_review.caps).toBeNull();
       expect(body.latest_review.score_version).toBeNull();

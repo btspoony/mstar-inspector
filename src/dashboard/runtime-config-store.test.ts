@@ -1012,7 +1012,7 @@ describe("recheck assignment budget", () => {
 describe("workspace check_min_score default", () => {
   test("NULL reads the platform default; a stored value round-trips", async () => {
     const db = fixture();
-    expect(await getWorkspaceCheckMinScore(db, WS)).toEqual({ minScore: 60, degraded: false });
+    expect(await getWorkspaceCheckMinScore(db, WS)).toEqual({ minScore: 80, degraded: false });
 
     for (const value of [45, 0, 100]) {
       db.raw.prepare("UPDATE workspaces SET check_min_score = ? WHERE id = ?").run(value, WS);
@@ -1026,7 +1026,7 @@ describe("workspace check_min_score default", () => {
     db.raw.prepare("UPDATE workspaces SET check_min_score = 'maybe' WHERE id = ?").run(WS);
     db.raw.run("PRAGMA ignore_check_constraints = OFF");
     expect(await getWorkspaceCheckMinScore(db, WS)).toEqual({
-      minScore: 60,
+      minScore: 80,
       degraded: true,
       reason: "untrusted",
     });
@@ -1034,7 +1034,7 @@ describe("workspace check_min_score default", () => {
 
   test("a present row without the selected field degrades as malformed, not as absent", async () => {
     expect(await getWorkspaceCheckMinScore(dbWithRow({}), WS)).toEqual({
-      minScore: 60,
+      minScore: 80,
       degraded: true,
       reason: "malformed",
     });
@@ -1043,7 +1043,7 @@ describe("workspace check_min_score default", () => {
   test("a read failing on the floor column degrades as malformed, not read-failed", async () => {
     const db = failingDbWith(new Error("D1_ERROR: no such column: check_min_score"));
     expect(await getWorkspaceCheckMinScore(db, WS)).toEqual({
-      minScore: 60,
+      minScore: 80,
       degraded: true,
       reason: "malformed",
     });
@@ -1052,7 +1052,7 @@ describe("workspace check_min_score default", () => {
   test("a read failing on any other missing column or table stays read-failed", async () => {
     for (const message of ["D1_ERROR: no such column: deleted_at", "no such table: workspaces"]) {
       expect(await getWorkspaceCheckMinScore(failingDbWith(new Error(message)), WS)).toEqual({
-        minScore: 60,
+        minScore: 80,
         degraded: true,
         reason: "read-failed",
       });
@@ -1061,7 +1061,7 @@ describe("workspace check_min_score default", () => {
 
   test("a generic read failure stays read-failed", async () =>
     expect(await getWorkspaceCheckMinScore(failingDbWith(new Error("network unreachable")), WS)).toEqual({
-      minScore: 60,
+      minScore: 80,
       degraded: true,
       reason: "read-failed",
     }));
@@ -1071,9 +1071,9 @@ describe("workspace check_min_score default", () => {
     db.raw
       .prepare("UPDATE workspaces SET check_min_score = 70, deleted_at = '2026-01-01T00:00:00.000Z' WHERE id = ?")
       .run(WS);
-    expect(await getWorkspaceCheckMinScore(db, WS)).toEqual({ minScore: 60, degraded: false });
+    expect(await getWorkspaceCheckMinScore(db, WS)).toEqual({ minScore: 80, degraded: false });
     expect(await getWorkspaceCheckMinScore(failingDb, WS)).toEqual({
-      minScore: 60,
+      minScore: 80,
       degraded: true,
       reason: "read-failed",
     });

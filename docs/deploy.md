@@ -1480,7 +1480,7 @@ passing verdicts and its tally score is at least the effective floor. That gate
 is the target's effective `check_min_score` and `check_pass_verdicts`
 ([Check gate, and the retired owner allowlist](#check-gate-and-the-retired-owner-allowlist)).
 A target that follows the workspace uses `workspaces.check_min_score` (NULL
-reads as 60) and the workspace passing verdicts (default `ship it`). A target
+reads as 80) and the workspace passing verdicts (default `ship it`). A target
 that does not follow uses its own columns: the floor default is 80 and the
 verdict default is `["ship it"]`. Set it on the repository's **Review settings**
 tab, or on **All repositories** for the workspace default. A change applies to
@@ -3083,7 +3083,7 @@ deployment can run two targets at two depths.
 
 The Check floor and the passing verdicts are the target's effective
 `check_min_score` and `check_pass_verdicts`. The workspace floor is
-`workspaces.check_min_score` (migration `0049`; NULL reads as 60). A following
+`workspaces.check_min_score` (migration `0049`; NULL reads as 80). A following
 target uses that floor. A target that does not follow uses its own column,
 whose DDL default is still the historical 80 from the move in `0057`.
 
