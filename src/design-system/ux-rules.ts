@@ -1168,6 +1168,8 @@ const CORE_SIZING_PRIMITIVES: Readonly<Record<string, true>> = {
   "src/design-system/primitives/select.tsx": true,
   "src/design-system/primitives/tabs.tsx": true,
   "src/design-system/primitives/table.tsx": true,
+  "src/design-system/primitives/sidebar.tsx": true,
+  "src/design-system/primitives/toggle.tsx": true,
   "src/design-system/patterns/status-badge.tsx": true,
 };
 const H_7_5_TOKEN = /(?:^|[\s"'`])((?:[^\s"'`]*:)*h-7\.5!?)(?=[\s"'`]|$)/g;
