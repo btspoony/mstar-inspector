@@ -6,6 +6,28 @@
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-29
+
+### Changed
+
+- **v0.9 紧凑密度标尺：** 将设计系统 token 源锁定为已批准原型的标尺——控件高度 `24/26/30/38px`（`control-h-xs/sm/md/lg`）、Tab 条 `36px`（`tab-h`）、表格行 `34/40px`、圆角 `6/10px`——并增量添加 `13px`/`11px` 语义字号角色（`copy-13`、`label-13`、`button-13`、`label-11`），`body` 默认使用 `copy-13`。
+- **原语单一源与 SPA 清理：** 将 Button、Input、Select、Tabs、Table、Card、DropdownMenu、Sidebar、Sheet、StatusBadge、DataTable 与 SettingsRow 全部接回语义 token，清除全站 16 处 `h-7.5` 页面覆写与 `LoginPage` 的 `h-10`（主 CTA 直接使用 `Button size="lg"`），并将 Tab 条覆写统一到 `--tab-h`。
+- **回归门禁与文档：** 新增 `single-source-sizing` 静态规则（拦截 `h-7.5` 覆写与核心原语中的 `h-9`/`h-10`/`text-sm`），重新生成 `tokens.css`、SSR token、fixture 与预览页，将 `DESIGN.md` 同步到 v0.9，并补充无头 Chromium 计算样式断言覆盖锁定标尺。
+- **控制台结构对齐 Dawn Brass p1 原型：** 按 p1 卡片语法重构控制台——PR 队列分组卡片配单一分值徽章与作者元信息、PR 详情单行头部配精确对齐的 `ScoreGateBar` 门禁刻度与可折叠四维评分卡、圆角发现卡片与安全行内代码渲染、紧凑修复提示抽屉配分段格式与范围切换，以及统一的 `MetricBand`、`DataTable`、`SettingsRow` 与危险按钮样式。顶栏面包屑仅在二级实体详情页显示，且不再泄露内部标识符。
+- **Scoring V2 单分制界面：** PR 队列行、PR 详情与审查记录仅展示唯一 0–100 交付分，移除并排置信度徽章；置信度、校准状态与充分度封顶说明收进可折叠评分卡明细。质量洞察的校准条移至「质量与热点」页签底部下沉条，明细默认折叠。
+- **质量洞察三页签对齐：** 审查趋势、质量与热点、用量与费用页签统一为等高 KPI 卡片、对称图表卡片（底部对齐图表与可换行图例）、问题类别与未通过验证原因卡片、含「必须修复」列的热点文件表，以及千分位格式且 tooltip 保留精确值的提供方/模型用量表。所有新增后端指标（首轮通过率、平均修复周期、热点必须修复数、封顶审查数）均做防御式解析与优雅回退。
+- **机器人、工作区设置、仓库、应用、登录与欢迎页：** 其余页面统一到 p1 卡片与细线语法——机器人概览/配置卡片、工作区设置六页签（套餐用量、账单、审查策略、自动加载的 MCP 令牌与 TOML 片段、含内嵌席位徽章与邀请弹窗的成员页、右对齐危险删除的常规页）、合并后的仓库空态引导卡、卡片化的应用与应用详情分区及 Lucide 排序/移除图标、无框 Dawn Brass 登录 Hero 与三列欢迎页特性格。全部现有权限、套餐门控、弹窗与运行时隐藏契约保持不变。
+- **受控设计系统 Fixture：** 新增脱敏且同步单分制的原型（`src/design-system/prototypes/dashboard-launch-polish.html`）、机器可读契约 fixture（`dashboard-launch-polish.fixture.json`）、CI 契约测试，并刷新设计系统预览矩阵。
+- **默认评审门禁下限提升至 80：** 平台默认的 Check Run 最低分（`DEFAULT_CHECK_MIN_SCORE`）从 `60` 调整为 `80`，与目标列默认值和控制台评分门禁保持一致。显式保存了 `check_min_score` 的工作区或目标继续沿用各自配置的下限。
+- **升级至 mstar-harness 7.0.0-rc.3：** `@mstar-harness/engine` 与 `@mstar-harness/cli` 在根目录、runner 与沙箱 CLI-global 的 manifest、lockfile、`src/contracts/sandbox-images.ts`（`HARNESS_VERSION`、`harnessRef`）以及 `sandbox-image/Dockerfile` 的固定引用与 `# image-inputs:` 哈希中统一升级到 `7.0.0-rc.3`（Scoring V2 `scoring-v2.0-beta.3`），同时 `@oh-my-pi/pi-coding-agent` 仍固定为 `19.8.15`。
+- **Gate Card V1.1 单分数：** 评审评论改为渲染单个 0–100 交付分数（`## <emoji> Verdict: \`<token>\` · <score> / 100`），标题与元数据行不再出现并列的 `Confidence XX% (Tier)`；交付充分性上限（80/85 上限）作用于 `tally.caps` 与封顶分数，且折叠的 `Score breakdown` 仅对 `scoring-v2.0-beta.3` 记录渲染交付上限说明，旧版 `scoring-v2.0-beta.2` 或无版本记录不渲染，同时保持 `evaluateReviewGate` 的 Override Invariant 与 `mstar.review/v1` 兼容性不变。
+- **Dashboard PR 接口字段投影：** PR 队列、head 与详情响应新增 `author_login: string | null`；详情新增生效后的 `pull_request.check_min_score: number | null`（目标覆盖、工作区继承、默认回退，无目标行时为 `null`）；`latest_review` 新增 `round`、`caps` 与 `score_version`；`reviews[]` 新增 `caps` 与 `score_version`；findings 支持 `?include_resolved=1`（默认仅 `state = 'open'`；`=1` 同时包含 `addressed` 与 `dismissed`，非法过滤值返回 `400 { "error": "invalid filter" }`），并为每条记录返回 `state`、`last_seen_round` 与 `resolution_summary`。
+- **Insights 质量与校准指标：** 工作区与目标的 insights 摘要新增 `quality_metrics.{first_pass_rate, first_pass_reviews, first_pass_passed, median_fix_cycle_ms}`、`hotspot_files[].must_fix` 以及 `calibration.capped_reviews`，具备明确的 null 与零值语义，且全部在现有单次 `db.batch` 内完成，语句数与批次数预算保持不变。
+- **零迁移、零额外 D1 波次：** 本次升级不新增 D1 迁移、不新增额外的 D1 batch 或语句波次，Dashboard 性能预算保持不变。
+- **工作区设置统一卡片语法：** 将可复用的 `SettingsCard` 模式（默认与危险色调、标准化标题栏、flush 主体）沉淀到设计系统，并把工作区设置全 6 个 Tab 与单仓设置统一迁入该卡片。审查策略渲染 3 张卡片（`审查触发与门禁`、`准入与自动化行为`、`审查规则与范围`），MCP 将 3 个分区收进卡片且刷新按钮归位到 API Key 标题栏，成员页渲染 2 张 flush `DataTable` 卡片且席位芯片与邀请按钮位于标题栏，常规页将工作区信息与危险色调删除卡片并列。
+- **PR 详情、质量洞察与机器人：** 审查记录行使用 `px-4 py-3.5` 内边距与双行层级、带间距的严重度统计、去重后的模型归属与右对齐相对时间；评分卡标题移除 `Scoring V2` 前缀；质量洞察用柔和 `共享` 内联徽标替代原始 `bot_scope`；机器人列表移除「共享状态」列并以名称旁内联徽标标识共享机器人；机器人详情移除多余的配置切换按钮。
+- **设计系统落盘：** 提升 `SettingsCard`，落盘设置 p1 原型及其机器 Fixture 与契约测试，同步 dashboard-launch-polish 原型，并在 `.agents/knowledge/best-practices/unified-settings-card-and-row-grammar.md` 沉淀设置卡片与行语法。
+
 ## [1.11.0] - 2026-12-28
 
 ### Added
