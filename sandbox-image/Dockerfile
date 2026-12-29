@@ -1,4 +1,4 @@
-# image-inputs: 67a4ef9cee4ba83dca13f61389dc5af6
+# image-inputs: 9e46c08f4e86cdcacbe7317492ae1440
 # mstar-inspector review sandbox image (review-runner containerization).
 #
 # IMAGE INPUTS: this Dockerfile COPYs packages/{runner,shared}/src, but the
@@ -147,8 +147,8 @@ RUN git init /opt/mstar-harness \
     && git -C /opt/mstar-harness rev-parse HEAD > /opt/mstar-harness-ref \
     && rm -rf /opt/mstar-harness/.git
 # The build proves the pinned tree serves the review flow it is pinned for:
-# `verify-seat-supervision.sh` asserts the cloned pr-review reference carries
-# `## Seat supervision`, naming the checked-out commit on failure.
+# `verify-seat-supervision.sh` asserts the cloned pr-review-operations reference
+# carries `## Seat supervision`, naming the checked-out commit on failure.
 # COPYed below the clone layer so editing the script never invalidates it.
 COPY sandbox-image/verify-seat-supervision.sh /opt/verify-seat-supervision.sh
 RUN sh /opt/verify-seat-supervision.sh
