@@ -353,9 +353,9 @@ function sPol(){
 function sMcp(){
   var ep="https://inspector.mstar.page/mcp";
   var sn={
-    claude:'claude mcp add --transport http mstar-inspector '+ep+' \\\n  --header "Authorization: Bearer $MSTAR_MCP_KEY"',
-    cursor:'{\n  "mcpServers": {\n    "mstar-inspector": {\n      "url": "'+ep+'",\n      "headers": { "Authorization": "Bearer ${env:MSTAR_MCP_KEY}" }\n    }\n  }\n}',
-    codex:'codex mcp add mstar-inspector --url '+ep+' \\\n  --bearer-token-env-var MSTAR_MCP_KEY'
+    claude:'claude mcp add --transport http mstar-console '+ep+' \\\n  --header "Authorization: Bearer $MSTAR_MCP_KEY"',
+    cursor:'{\n  "mcpServers": {\n    "mstar-console": {\n      "url": "'+ep+'",\n      "headers": { "Authorization": "Bearer ${env:MSTAR_MCP_KEY}" }\n    }\n  }\n}',
+    codex:'codex mcp add mstar-console --url '+ep+' \\\n  --bearer-token-env-var MSTAR_MCP_KEY'
   };
   var sc=S.sec?'<div class="secb"><div class="bt"><strong class="wa sm">'+T("令牌已创建 · 仅展示一次","Token created · shown once")+'</strong><button class="btn bsm" data-act="cl-sec">'+T("我已保存","Done")+'</button></div><div class="secc"><code>'+E(S.sec)+'</code><button class="btn bsm" data-act="cp-sec">'+I("cp",13)+T("复制","Copy")+'</button></div></div>':'';
   return'<div class="stk">'
