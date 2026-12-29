@@ -186,23 +186,22 @@ async function mountSettings(locale: "en" | "zh_CN", bootOverrides: Partial<SpaB
 const classes = (node: { readonly className: string } | null | undefined): string[] =>
   node?.className.split(/\s+/).filter(Boolean) ?? [];
 
-function expectBorderlessFlowSections(panel: DomElement): void {
-  const sections = [...panel.querySelectorAll('section[data-slot="flow-section"]')] as unknown as Array<{
+function expectSettingsCards(panel: DomElement, minimum = 1): void {
+  const sections = [...panel.querySelectorAll('section[data-slot="settings-card"]')] as unknown as Array<{
     className: string;
   }>;
-  expect(sections.length).toBeGreaterThan(0);
+  expect(sections.length).toBeGreaterThanOrEqual(minimum);
   for (const section of sections) {
     const tokens = classes(section);
-    expect(tokens).toContain("border-b");
+    expect(tokens).toContain("bg-(--surface-card)");
     expect(tokens).toContain("border-(--border-subtle)");
-    expect(tokens).not.toContain("bg-(--surface-card)");
-    expect(tokens).not.toContain("border");
-    expect(tokens).not.toContain("border-default");
+    expect(tokens).toContain("rounded-(--radius-container)");
+    expect(section.className).not.toContain("shadow");
   }
 }
 
 describe("workspace settings 6-tab visual convergence (AC-3)", () => {
-  test("all six tabs share one line-tab bar, borderless FlowSection rows and restrained surface-card blocks", async () => {
+  test("all six tabs share one line-tab bar and unified SettingsCard blocks", async () => {
     const page = await mountSettings("zh_CN");
     try {
       const tablist = page.container.querySelector('[data-slot="tabs-list"]');
@@ -223,13 +222,13 @@ describe("workspace settings 6-tab visual convergence (AC-3)", () => {
         return tab;
       };
 
-      // 套餐与用量: bounded summary cards on surface-card + border-subtle.
+      // 套餐与用量: unified SettingsCard surfaces.
       await click(page.win, byLabel("套餐与用量"));
       let panel = page.activePanel();
       const planCards = [
-        panel.querySelector('[data-slot="plan-usage-hero"]'),
-        panel.querySelector('[data-slot="plan-usage-allowance"]'),
-        panel.querySelector('[data-slot="plan-usage-breakdown"]'),
+        panel.querySelector('[data-slot="settings-card"][data-region="plan-usage-hero"]'),
+        panel.querySelector('[data-slot="settings-card"][data-region="plan-usage-allowance"]'),
+        panel.querySelector('[data-slot="settings-card"][data-region="plan-usage-breakdown"]'),
       ];
       for (const card of planCards) {
         expect(card).not.toBeNull();
@@ -237,14 +236,14 @@ describe("workspace settings 6-tab visual convergence (AC-3)", () => {
         expect(classes(card)).toContain("border-(--border-subtle)");
         expect(card?.className).not.toContain("shadow");
       }
-      expect(panel.querySelector('[data-slot="card-title"]')?.className).toContain(
-        "text-(length:--typo-heading-16-size)",
+      expect(panel.querySelector('[data-slot="settings-card"] h2')?.className).toContain(
+        "font-semibold",
       );
 
-      // 账单: bounded data cards + recessed segmented filter track.
+      // 账单: two SettingsCard data cards + recessed segmented filter track.
       await click(page.win, byLabel("账单"));
       panel = page.activePanel();
-      const billingCards = panel.querySelectorAll('[data-slot="group-card"]');
+      const billingCards = panel.querySelectorAll('section[data-slot="settings-card"]');
       expect(billingCards).toHaveLength(2);
       for (const card of billingCards) {
         expect(classes(card)).toContain("bg-(--surface-card)");
@@ -252,24 +251,23 @@ describe("workspace settings 6-tab visual convergence (AC-3)", () => {
       }
       expect(classes(panel.querySelector('[role="group"]'))).toContain("bg-(--surface-recessed)");
 
-      // 审查策略: ReviewRulesCard uses borderless hairline + the same heading-16 section title token.
+      // 审查策略: exactly three SettingsCards, ReviewRulesCard wrapped in one.
       await click(page.win, byLabel("审查策略"));
       panel = page.activePanel();
+      expect(panel.querySelectorAll('section[data-slot="settings-card"]')).toHaveLength(3);
       const reviewRules = panel.querySelector('[data-slot="review-rules-card"]');
       expect(reviewRules).not.toBeNull();
-      expect(classes(reviewRules)).toContain("border-b");
-      expect(classes(reviewRules)).toContain("border-(--border-subtle)");
-      expect(classes(reviewRules)).not.toContain("bg-(--surface-card)");
-      expect(classes(reviewRules)).not.toContain("border");
-      expect(reviewRules?.querySelector("h2")?.className).toContain("text-sm");
+      expect(reviewRules?.querySelector('[data-slot="settings-card"]')).not.toBeNull();
       expect(reviewRules?.querySelector("h2")?.className).toContain("font-semibold");
       expect(reviewRules?.querySelectorAll('[data-slot="settings-row"]').length).toBe(4);
+      expect(panel.textContent).not.toContain(t("zh_CN", "targets.settings.sectionState"));
 
-      // MCP: borderless FlowSections, recessed command well, horizontal underline client tabs.
+      // MCP: three SettingsCards, recessed command well, horizontal underline client tabs.
       await click(page.win, byLabel("MCP"));
       panel = page.activePanel();
-      expectBorderlessFlowSections(panel);
-      expect(panel.querySelectorAll('section[data-slot="flow-section"]')).toHaveLength(3);
+      expectSettingsCards(panel, 3);
+      expect(panel.querySelectorAll('section[data-slot="settings-card"]')).toHaveLength(3);
+      expect(panel.querySelectorAll('section[data-slot="flow-section"]')).toHaveLength(0);
       const clientTablist = panel.querySelector('[data-slot="mcp-token-connect-guide"] [role="tablist"]');
       expect(classes(clientTablist)).toContain("flex-nowrap");
       expect(clientTablist?.querySelector('[role="tab"][aria-selected="true"]')?.className).toContain(
@@ -283,27 +281,27 @@ describe("workspace settings 6-tab visual convergence (AC-3)", () => {
       expect(mintButton?.disabled).toBe(true);
       expect(classes(mintButton)).toContain("disabled:text-(--button-disabled-fg)");
 
-      // 成员: member list on the same surface-card grammar, hairline invite/pending sections.
+      // 成员: flush SettingsCard + DataTable with seat chip and invite in the card header.
       await click(page.win, byLabel("成员"));
       panel = page.activePanel();
-      const membersCard = panel.querySelector('[data-slot="group-card"]');
+      expectSettingsCards(panel, 1);
+      const membersCard = panel.querySelector('section[data-slot="settings-card"]');
       expect(membersCard).not.toBeNull();
-      expect(classes(membersCard)).toContain("bg-(--surface-card)");
-      expect(classes(membersCard)).toContain("border-(--border-subtle)");
-      expect(membersCard?.querySelectorAll('[data-slot="list-row"]')).toHaveLength(1);
-      expect(panel.querySelector('[data-slot="seat-chip"]')).not.toBeNull();
-      const inviteTrigger = panel.querySelector('[data-slot="members-invite-trigger"]');
+      expect(membersCard?.querySelectorAll("table tbody tr")).toHaveLength(1);
+      expect(membersCard?.querySelector('[data-slot="settings-card-header"] [data-slot="seat-chip"]')).not.toBeNull();
+      const inviteTrigger = membersCard?.querySelector('[data-slot="settings-card-header"] [data-slot="members-invite-trigger"]');
       expect(inviteTrigger).not.toBeNull();
       await click(page.win, inviteTrigger);
       expect(page.win.document.querySelector("#member-invite-login")).not.toBeNull();
 
-      // 常规: borderless SettingsRow + p1 danger srw row with red title and right-aligned destructive button.
+      // 常规: two SettingsCards, workspace details and a danger-toned delete card.
       await click(page.win, byLabel("常规"));
       panel = page.activePanel();
+      expect(panel.querySelectorAll('section[data-slot="settings-card"]')).toHaveLength(2);
       expect(panel.querySelector('[data-slot="settings-row"][data-setting="workspace-name"]')).not.toBeNull();
       const dangerZone = panel.querySelector('[data-slot="workspace-danger-zone"]');
       expect(dangerZone).not.toBeNull();
-      expect(classes(dangerZone)).not.toContain("border-b");
+      expect(dangerZone?.querySelector('[data-slot="settings-card"][data-tone="danger"]')).not.toBeNull();
       const deleteRow = dangerZone?.querySelector('[data-slot="workspace-delete-row"]');
       expect(deleteRow?.querySelector("h3")?.className).toContain("text-(--tone-danger-fg)");
       const deleteTrigger = [...(deleteRow?.querySelectorAll("button") ?? [])].find(

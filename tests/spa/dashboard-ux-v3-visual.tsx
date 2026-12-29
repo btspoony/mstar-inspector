@@ -65,7 +65,7 @@ export type DashboardUxV3Measure = {
   activeInsightsSection: string | null;
   urlSection: string | null;
   surfaceCardBoxes: number;
-  mcpFlowSections: number;
+  mcpSettingsCards: number;
   chainRows: DashboardUxV3ChainRow[];
   defaultRowRemovable: boolean | null;
   firstChainRowIsDefault: boolean;
@@ -261,7 +261,7 @@ export function measureDashboardUxV3(doc: Document = document): DashboardUxV3Mea
       null,
     urlSection: new URLSearchParams(window.location.search).get("section"),
     surfaceCardBoxes,
-    mcpFlowSections: mcpSections.filter((el) => el.getAttribute("data-slot") === "flow-section").length,
+    mcpSettingsCards: mcpSections.filter((el) => el.getAttribute("data-slot") === "settings-card").length,
     chainRows,
     defaultRowRemovable: defaultRow ? defaultRow.removable : null,
     firstChainRowIsDefault: chainRows.length > 0 && chainRows[0]!.isDefault,
@@ -750,7 +750,7 @@ export function scenarioDomReady(config: DashboardUxV3Config): boolean {
     return (
       panel !== null &&
       (panel.textContent ?? "").includes("Laptop CLI") &&
-      panel.querySelectorAll('section[data-slot="flow-section"]').length === 3 &&
+      panel.querySelectorAll('section[data-slot="settings-card"]').length === 3 &&
       panel.querySelector('[data-slot="mcp-token-load-error"]') === null
     );
   }

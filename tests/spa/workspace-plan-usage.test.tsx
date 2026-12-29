@@ -272,9 +272,9 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).not.toContain(t("zh_CN", "workspace.billingCancel"));
       expect(text).not.toMatch(/\bRP\b/);
       expect(view.node.querySelector("details")).toBeNull();
-      expect(view.node.querySelector('[data-slot="plan-usage-hero"]')).not.toBeNull();
-      expect(view.node.querySelector('[data-slot="plan-usage-allowance"]')).not.toBeNull();
-      expect(view.node.querySelector('[data-slot="plan-usage-breakdown"]')).not.toBeNull();
+      expect(view.node.querySelector('[data-region="plan-usage-hero"]')).not.toBeNull();
+      expect(view.node.querySelector('[data-region="plan-usage-allowance"]')).not.toBeNull();
+      expect(view.node.querySelector('[data-region="plan-usage-breakdown"]')).not.toBeNull();
       expect(view.calls.some((call) => call.url.includes("/api/billing/ledger"))).toBe(false);
     } finally {
       await view.close();
@@ -534,7 +534,7 @@ describe("WorkspacePlanUsage — commercial states", () => {
     });
     try {
       expect(liveFree.text()).toContain(t("en", "workspace.planUsageResetOn", { date: "2026-12-01" }));
-      expect(liveFree.node.querySelector('[data-slot="plan-usage-allowance"]')).not.toBeNull();
+      expect(liveFree.node.querySelector('[data-region="plan-usage-allowance"]')).not.toBeNull();
     } finally {
       await liveFree.close();
     }
@@ -543,7 +543,7 @@ describe("WorkspacePlanUsage — commercial states", () => {
     try {
       expect(missing.calls.some((call) => call.url.includes("/api/billing"))).toBe(false);
       expect(missing.text()).not.toContain("Credits");
-      expect(missing.node.querySelector('[data-slot="plan-usage-allowance"]')).toBeNull();
+      expect(missing.node.querySelector('[data-region="plan-usage-allowance"]')).toBeNull();
     } finally {
       await missing.close();
     }
@@ -911,7 +911,7 @@ describe("WorkspacePlanUsage — workspace-named copy", () => {
   test("member behavior stays read-only when workspaceName is provided", async () => {
     const pro = await mount({ locale: "en", canManage: false, workspaceName: "Acme Studio" });
     try {
-      expect(pro.node.querySelector('[data-slot="plan-usage-hero"]')).not.toBeNull();
+      expect(pro.node.querySelector('[data-region="plan-usage-hero"]')).not.toBeNull();
       expect(pro.text()).not.toContain("Manage");
       expect(pro.node.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
     } finally {
@@ -927,7 +927,7 @@ describe("WorkspacePlanUsage — workspace-named copy", () => {
     });
     try {
       expect(free.buttonByText("为「Acme Studio」升级至 Pro ($12.00/月)")).toBeNull();
-      expect(free.node.querySelector('[data-slot="plan-usage-hero"]')).not.toBeNull();
+      expect(free.node.querySelector('[data-region="plan-usage-hero"]')).not.toBeNull();
     } finally {
       await free.close();
     }
@@ -1426,11 +1426,11 @@ describe("WorkspacePlanUsage — p1 parity", () => {
           respond: freeRespond(),
         });
         try {
-          const hero = view.node.querySelector('[data-slot="plan-usage-hero"]');
+          const hero = view.node.querySelector('[data-region="plan-usage-hero"]');
           expect(hero?.textContent).toContain(HINT[locale]);
           expect(view.buttonByText(HINT[locale])).toBeNull();
           expect(view.buttonByText(t(locale, "workspace.billingManage"))).toBeNull();
-          expect(view.node.querySelector('[data-slot="plan-usage-hero"] [data-slot="dropdown-menu-trigger"]')).toBeNull();
+          expect(view.node.querySelector('[data-region="plan-usage-hero"] [data-slot="dropdown-menu-trigger"]')).toBeNull();
           expect(view.text()).not.toContain("$12.00");
         } finally {
           await view.close();
@@ -1573,7 +1573,7 @@ describe("WorkspacePlanUsage — p1 parity", () => {
         try {
           const root = view.node.querySelector('[data-slot="plan-usage"]');
           expect(view.text()).not.toContain(COMPACT_NOTE[locale]);
-          expect(root?.lastElementChild?.getAttribute("data-slot")).toBe("plan-usage-breakdown");
+          expect(root?.lastElementChild?.getAttribute("data-region")).toBe("plan-usage-breakdown");
           expect(view.node.querySelector("a")).toBeNull();
           expect(view.text()).not.toContain(t(locale, "workspace.billingLotsEmpty"));
           expect(view.text()).not.toContain(t(locale, "workspace.billingLedgerHeading"));
@@ -1690,7 +1690,7 @@ describe("Plan & Usage Top-Up AllowanceCard and inline notice CTAs", () => {
           respond: handlerFor(planBilling({ ...item, lowBalanceWarningPercent: threshold })),
         });
         try {
-          const allowanceCard = view.node.querySelector('[data-slot="plan-usage-allowance"]');
+          const allowanceCard = view.node.querySelector('[data-region="plan-usage-allowance"]');
           expect(allowanceCard).not.toBeNull();
           const cardCtas = [...allowanceCard!.querySelectorAll("button")].filter((button) =>
             labelRe.test(button.textContent ?? ""),
@@ -1741,7 +1741,7 @@ describe("Plan & Usage Top-Up AllowanceCard and inline notice CTAs", () => {
         ),
     });
     try {
-      const card = view.node.querySelector('[data-slot="plan-usage-allowance"]');
+      const card = view.node.querySelector('[data-region="plan-usage-allowance"]');
       const cta = [...card!.querySelectorAll("button")].find((button) =>
         /top\s*up/i.test(button.textContent ?? ""),
       );
@@ -2112,7 +2112,7 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
         const strip = view.node.querySelector('[data-slot="review-estimate-strip"][data-variant="full"]');
         expect(strip).not.toBeNull();
         const root = view.node.querySelector('[data-slot="plan-usage"]')!;
-        const order = [...root.children].map((el) => el.getAttribute("data-slot"));
+        const order = [...root.children].map((el) => el.getAttribute("data-region"));
         expect(order.indexOf("plan-usage-estimate")).toBeGreaterThan(order.indexOf("plan-usage-allowance"));
         expect(order.indexOf("plan-usage-estimate")).toBeLessThan(order.indexOf("plan-usage-breakdown"));
 
@@ -2220,7 +2220,7 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
       });
       try {
         expect(view.node.querySelector('[data-slot="review-estimate-strip"]')).toBeNull();
-        expect(view.node.querySelector('[data-slot="plan-usage-estimate"]')).toBeNull();
+        expect(view.node.querySelector('[data-region="plan-usage-estimate"]')).toBeNull();
         expect(view.node.querySelector('[data-slot="plan-usage-byok-advantage"]')).toBeNull();
         expect(view.text()).not.toContain("Credits/review");
         expect(view.text()).not.toContain("单次");
@@ -2290,7 +2290,7 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
       const pill = free.node.querySelector('[data-slot="plan-usage-byok-advantage"]');
       expect(pill).not.toBeNull();
       expect(pill?.textContent).toBe("BYOK ~12.5×");
-      expect(pill?.closest('[data-slot="plan-usage-estimate"]')).not.toBeNull();
+      expect(pill?.closest('[data-region="plan-usage-estimate"]')).not.toBeNull();
     } finally {
       await free.close();
     }
@@ -2405,7 +2405,7 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
           expect(pill).not.toBeNull();
           expect(pill!.textContent).toBe(entry.copy(locale));
           expect(pill!.querySelector(`[data-slot="status-badge"][data-tone="${entry.tone}"]`)).not.toBeNull();
-          expect(pill!.closest('[data-slot="plan-usage-hero"]')).not.toBeNull();
+          expect(pill!.closest('[data-region="plan-usage-hero"]')).not.toBeNull();
           expect(view.text()).not.toMatch(/\bRP\b/);
         } finally {
           await view.close();
@@ -2438,7 +2438,7 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
     });
     try {
       expect(freeAbsent.node.querySelector('[data-slot="plan-usage-eligibility"]')).toBeNull();
-      expect(freeAbsent.node.querySelector('[data-slot="plan-usage-hero"]')).not.toBeNull();
+      expect(freeAbsent.node.querySelector('[data-region="plan-usage-hero"]')).not.toBeNull();
     } finally {
       await freeAbsent.close();
     }
@@ -2464,7 +2464,7 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
       }),
     });
     try {
-      expect(tooNew.node.querySelector('[data-slot="plan-usage-breakdown"]')).not.toBeNull();
+      expect(tooNew.node.querySelector('[data-region="plan-usage-breakdown"]')).not.toBeNull();
       expect(tooNew.node.querySelector('[data-slot="plan-usage-breakdown-shared"]')).toBeNull();
       expect(tooNew.text()).not.toContain(t("en", "workspace.usageNotInPlan"));
       expect(tooNew.text()).not.toContain(t("en", "workspace.usageNotInPlanHint"));

@@ -6,13 +6,13 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
+  SettingsCard,
   StatusBadge,
   type StatusTone,
 } from "@design-system";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { postJson } from "../api";
 import type { SpaBoot } from "../boot";
-import { GroupCard, GroupCardBody, GroupCardHeader } from "../components/GroupCard";
 import { ReviewEstimateStrip } from "../components/onboarding/ReviewEstimateStrip";
 import { ErrorState } from "../components/state/ErrorState";
 import { workspaceRefOf } from "../routes";
@@ -356,22 +356,20 @@ function TopUpReturnNotice({
 function SelfHostedUsage({ locale, usage }: { locale: Locale; usage: ReviewUsage }) {
   return (
     <div data-slot="plan-usage" className="flex flex-col gap-(--spacing-4)">
-      <GroupCard data-slot="plan-usage-self-hosted">
-        <GroupCardHeader
-          title={t(locale, "workspace.usageHeading")}
-          summary={t(locale, "workspace.usageWindow", { month: usage.month })}
-        />
-        <GroupCardBody>
-          <div className="flex items-baseline gap-(--spacing-3)">
-            <span className="text-sm text-(--text-muted)">
-              {t(locale, "workspace.usageOwnReviews")}
-            </span>
-            <span className="ml-auto text-sm font-medium tabular-nums text-(--text-primary)">
-              {usage.ownReviews}
-            </span>
-          </div>
-        </GroupCardBody>
-      </GroupCard>
+      <SettingsCard
+        dataRegion="plan-usage-self-hosted"
+        title={t(locale, "workspace.usageHeading")}
+        subtitle={t(locale, "workspace.usageWindow", { month: usage.month })}
+      >
+        <div className="flex items-baseline gap-(--spacing-3)">
+          <span className="text-sm text-(--text-muted)">
+            {t(locale, "workspace.usageOwnReviews")}
+          </span>
+          <span className="ml-auto text-sm font-medium tabular-nums text-(--text-primary)">
+            {usage.ownReviews}
+          </span>
+        </div>
+      </SettingsCard>
     </div>
   );
 }
@@ -658,23 +656,25 @@ function SaasPlanUsage({
         canManage={canManage}
       />
       {usage.review_estimates != null ? (
-        <section
-          data-slot="plan-usage-estimate"
-          aria-label={t(locale, "workspace.planUsageEstimateHeading")}
-          className="flex flex-col gap-(--spacing-4) rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4 [&_td]:text-right [&_td]:tabular-nums [&_th]:text-right [&_th]:tabular-nums [&_td:first-child]:text-left [&_th:first-child]:text-left"
+        <SettingsCard
+          dataRegion="plan-usage-estimate"
+          title={t(locale, "workspace.planUsageEstimateHeading")}
+          className="[&_td]:text-right [&_td]:tabular-nums [&_th]:text-right [&_th]:tabular-nums [&_td:first-child]:text-left [&_th:first-child]:text-left"
         >
-          {advantageMultiple !== null ? (
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <span
-                data-slot="plan-usage-byok-advantage"
-                className="inline-flex items-center rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) px-2 py-0.5 text-xs font-medium text-(--tone-accent-fg)"
-              >
-                {t(locale, "workspace.planUsageByokAdvantage", { multiple: advantageMultiple })}
-              </span>
-            </div>
-          ) : null}
-          <ReviewEstimateStrip locale={locale} estimates={usage.review_estimates} />
-        </section>
+          <div className="flex flex-col gap-(--spacing-4)">
+            {advantageMultiple !== null ? (
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <span
+                  data-slot="plan-usage-byok-advantage"
+                  className="inline-flex items-center rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) px-2 py-0.5 text-xs font-medium text-(--tone-accent-fg)"
+                >
+                  {t(locale, "workspace.planUsageByokAdvantage", { multiple: advantageMultiple })}
+                </span>
+              </div>
+            ) : null}
+            <ReviewEstimateStrip locale={locale} estimates={usage.review_estimates} />
+          </div>
+        </SettingsCard>
       ) : null}
       <UsageBreakdownCard locale={locale} usage={usage} view={view} />
     </div>
@@ -743,29 +743,28 @@ function PlanHero({
 }) {
   const face = status === undefined ? null : STATUS_FACE[status];
   return (
-    <GroupCard data-slot="plan-usage-hero">
-      <GroupCardHeader
-        title={planName}
-        badge={
-          <>
-            {pastDue ? (
-              <StatusBadge tone="danger" strength="soft">
-                {t(locale, "workspace.billingStatusPastDue")}
-              </StatusBadge>
-            ) : face !== null ? (
-              <StatusBadge tone={face.tone} strength="soft">
-                {t(locale, face.copy)}
-              </StatusBadge>
-            ) : null}
-            {eligibility !== undefined ? (
-              <FreeEligibilityPill locale={locale} eligibility={eligibility} />
-            ) : null}
-          </>
-        }
-        summary={subtitle}
-        actions={actions}
-      />
-    </GroupCard>
+    <SettingsCard
+      dataRegion="plan-usage-hero"
+      title={planName}
+      badge={
+        <>
+          {pastDue ? (
+            <StatusBadge tone="danger" strength="soft">
+              {t(locale, "workspace.billingStatusPastDue")}
+            </StatusBadge>
+          ) : face !== null ? (
+            <StatusBadge tone={face.tone} strength="soft">
+              {t(locale, face.copy)}
+            </StatusBadge>
+          ) : null}
+          {eligibility !== undefined ? (
+            <FreeEligibilityPill locale={locale} eligibility={eligibility} />
+          ) : null}
+        </>
+      }
+      subtitle={subtitle}
+      action={actions}
+    />
   );
 }
 
@@ -783,29 +782,28 @@ function AllowanceCard({
   const heading = t(locale, "workspace.planUsageAllowanceHeading");
   const totalPercent = Math.round((allowance.usedFraction + allowance.reservedFraction) * 100);
   return (
-    <GroupCard data-slot="plan-usage-allowance">
-      <GroupCardHeader
-        title={heading}
-        actions={
-          <div className="flex w-full flex-wrap items-center justify-between gap-(--spacing-3) sm:w-auto sm:justify-end">
-            <strong className="whitespace-nowrap text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
-              {formatCreditMicros(allowance.availableMicros)}
-            </strong>
-            {canManage ? (
-              <Button
-                type="button"
-                size="sm"
-                variant={allowance.exhausted || allowance.warning ? "default" : "outline"}
-                onClick={onOpenTopUp}
-              >
-                {t(locale, "workspace.topUpCta")}
-              </Button>
-            ) : null}
-          </div>
-        }
-      />
-      <GroupCardBody>
-        <div className="flex flex-col gap-(--spacing-3)">
+    <SettingsCard
+      dataRegion="plan-usage-allowance"
+      title={heading}
+      action={
+        <div className="flex w-full flex-wrap items-center justify-between gap-(--spacing-3) sm:w-auto sm:justify-end">
+          <strong className="whitespace-nowrap text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
+            {formatCreditMicros(allowance.availableMicros)}
+          </strong>
+          {canManage ? (
+            <Button
+              type="button"
+              size="sm"
+              variant={allowance.exhausted || allowance.warning ? "default" : "outline"}
+              onClick={onOpenTopUp}
+            >
+              {t(locale, "workspace.topUpCta")}
+            </Button>
+          ) : null}
+        </div>
+      }
+    >
+      <div className="flex flex-col gap-(--spacing-3)">
           <div
             role="progressbar"
             aria-label={heading}
@@ -851,9 +849,8 @@ function AllowanceCard({
               })}
             </p>
           ) : null}
-        </div>
-      </GroupCardBody>
-    </GroupCard>
+      </div>
+    </SettingsCard>
   );
 }
 
@@ -869,17 +866,16 @@ function UsageBreakdownCard({
   const model = deriveUsageBreakdown(view, usage);
   const sharedCopy = SHARED_STATUS_COPY[model.shared.status];
   return (
-    <GroupCard data-slot="plan-usage-breakdown">
-      <GroupCardHeader
-        title={t(locale, "workspace.planUsageBreakdownHeading")}
-        actions={
-          model.showTooltip ? (
-            <AccountingTooltip locale={locale} free={view.kind === "free"} />
-          ) : undefined
-        }
-      />
-      <GroupCardBody>
-        <div className="flex flex-col gap-(--spacing-3)">
+    <SettingsCard
+      dataRegion="plan-usage-breakdown"
+      title={t(locale, "workspace.planUsageBreakdownHeading")}
+      action={
+        model.showTooltip ? (
+          <AccountingTooltip locale={locale} free={view.kind === "free"} />
+        ) : undefined
+      }
+    >
+      <div className="flex flex-col gap-(--spacing-3)">
           {view.kind === "free" && !model.shared.available ? null : (
           <div data-slot="plan-usage-breakdown-shared" className="flex flex-col gap-(--spacing-1)">
             <div className="flex flex-wrap items-baseline gap-(--spacing-3)">
@@ -924,9 +920,8 @@ function UsageBreakdownCard({
               ) : null}
             </span>
           </div>
-        </div>
-      </GroupCardBody>
-    </GroupCard>
+      </div>
+    </SettingsCard>
   );
 }
 

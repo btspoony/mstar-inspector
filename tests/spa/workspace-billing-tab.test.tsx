@@ -134,7 +134,7 @@ async function mountBilling(options: MountOptions = {}) {
 }
 
 const groupCards = (container: DomElement): DomElement[] =>
-  [...container.querySelectorAll('[data-slot="group-card"]')] as DomElement[];
+  [...container.querySelectorAll('section[data-slot="settings-card"]')] as DomElement[];
 
 const cardAt = (container: DomElement, index: number): DomElement => {
   const cards = groupCards(container);

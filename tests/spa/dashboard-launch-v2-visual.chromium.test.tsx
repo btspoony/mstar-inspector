@@ -534,11 +534,11 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                       problems.push("billing error banner rendered");
                     }
                   } else if (group === "settings-policy") {
-                    if (doc.querySelector('[data-slot="workspace-review-policy"]') === null) {
+                    const panel = doc.querySelector('[data-slot="workspace-review-policy"]');
+                    if (panel === null) {
                       problems.push("workspace-review-policy missing");
-                    }
-                    if (doc.querySelector('[data-slot="workspace-behavior-policy"]') === null) {
-                      problems.push("workspace-behavior-policy missing");
+                    } else if (panel.querySelectorAll('section[data-slot="settings-card"]').length !== 3) {
+                      problems.push("workspace-review-policy does not render three SettingsCards");
                     }
                   } else if (group === "settings-mcp") {
                     const panel = doc.querySelector('[data-slot="workspace-mcp-panel"]');

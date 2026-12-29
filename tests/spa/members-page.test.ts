@@ -308,7 +308,7 @@ describe("members list (rendered)", () => {
     created_at: "2026-01-02T03:04:05.678Z",
   };
 
-  test("one list row per member, carrying the login, role, join time and its absolute tooltip", () => {
+  test("one table row per member, carrying the login, role, join time and its absolute tooltip", () => {
     const relative = formatRelativeTime(ROW.created_at, "en");
     expect(relative).toMatch(/\d+ days ago$/);
     const html = renderToStaticMarkup(
@@ -321,22 +321,16 @@ describe("members list (rendered)", () => {
         onAction: () => {},
       }),
     );
-    expect(html.match(/data-slot="list-row"/g)).toHaveLength(1);
-    expect(html).toContain('data-slot="group-card"');
+    expect(html).toContain('data-slot="settings-card"');
+    expect(html).toContain("<table");
+    expect(html.match(/<tbody[\s\S]*<\/tbody>/)?.[0]?.match(/<tr /g)).toHaveLength(1);
     expect(html).toContain(`>${ROW.github_login}`);
     expect(html).toContain(t("en", `members.role.${ROW.role}`));
     expect(html).toContain(`title="${ROW.created_at}"`);
-    expect(html).toContain(`${t("en", "members.tableJoined")} · ${relative}`);
-
-    const rowTag = html.match(/<div[^>]*data-slot="list-row"[^>]*>/)?.[0] ?? "";
-    const metaTag = html.match(/<span[^>]*data-slot="list-row-meta"[^>]*>/)?.[0] ?? "";
-    const rowClasses = rowTag.match(/class="([^"]*)"/)?.[1]?.split(" ") ?? [];
-    expect(rowClasses).toContain("flex-wrap");
-    expect(rowClasses).toContain("h-(--row-h-compact)");
-    expect(rowClasses).toContain("max-md:h-auto");
-    expect(rowClasses).not.toContain("min-h-(--row-h-compact)");
-    expect(metaTag).toContain("max-md:basis-full");
-    expect(metaTag).toContain("truncate");
+    expect(html).toContain(relative);
+    expect(html).toContain(t("en", "members.tableJoined"));
+    expect(html).not.toContain('data-slot="group-card"');
+    expect(html).not.toContain('data-slot="list-row"');
   });
 
   test("mounted MembersPage role matrix keeps plain member read-only without invites requests", async () => {
@@ -392,7 +386,9 @@ describe("members list (rendered)", () => {
         for (let tick = 0; tick < 8; tick += 1) await act(async () => {});
 
         expect(container.querySelector('[data-slot="error-state"]')).toBeNull();
-        expect(container.querySelectorAll('[data-slot="list-row"]').length).toBe(2);
+        expect(
+          container.querySelector('section[data-slot="settings-card"] tbody')?.querySelectorAll("tr").length,
+        ).toBe(2);
         const invitesReads = calls.filter((url) => url.endsWith("/api/members/invites"));
         const inviteTrigger = container.querySelector(
           '[data-slot="members-invite-trigger"]',

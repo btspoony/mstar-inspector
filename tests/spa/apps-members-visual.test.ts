@@ -296,7 +296,8 @@ describe("v0.3 page face (A4/A5)", () => {
     ] as const) {
       const thead = html.match(/<thead[^>]*class="([^"]*)"/)?.[1] ?? "";
       expect(thead, name).not.toMatch(/--(?:background|gray|gray-alpha|brand|blue|red|amber|green|purple)-/);
-      expect(html.match(/<thead/g), name).toHaveLength(1);
+      const theads = html.match(/<thead/g) ?? [];
+      expect(theads, name).toHaveLength(name === "MembersPage" ? 2 : 1);
       const headers = classAttrs(html, "th");
       expect(headers.length, name).toBeGreaterThan(0);
       for (const cell of html.matchAll(/<th[^>]*>([\s\S]*?)<\/th>/g)) {

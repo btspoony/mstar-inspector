@@ -226,11 +226,11 @@ describe("dashboard-ux-v3 visual scenario table and measure contract", () => {
           }
         } else if (entry.view === "mcp") {
           expect(measure.surfaceCardBoxes).toBe(3);
-          expect(measure.mcpFlowSections).toBe(3);
+          expect(measure.mcpSettingsCards).toBe(3);
           const panel = doc.querySelector('[data-slot="workspace-mcp-panel"]')!;
-          for (const flow of panel.querySelectorAll('section[data-slot="flow-section"]')) {
-            expect(flow.className).not.toContain("bg-(--surface-card)");
-            expect(flow.className).not.toContain("p-4");
+          for (const flow of panel.querySelectorAll('section[data-slot="settings-card"]')) {
+            expect(flow.className).toContain("bg-(--surface-card)");
+            expect(flow.className).toContain("border-(--border-subtle)");
           }
           expect(doc.querySelector('[data-slot="mcp-endpoint-section"]')).not.toBeNull();
           expect(doc.querySelector('[data-slot="mcp-token-connect-guide"]')).not.toBeNull();

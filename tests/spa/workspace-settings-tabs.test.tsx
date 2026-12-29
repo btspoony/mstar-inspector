@@ -465,7 +465,9 @@ describe("workspace settings tabs", () => {
         expect(membersTab?.getAttribute("data-state")).toBe("active");
         expect(page.container.textContent).toContain("hubot");
         expect(page.container.querySelector('[data-slot="error-state"]')).toBeNull();
-        expect(page.container.querySelectorAll('[data-slot="list-row"]').length).toBe(1);
+        expect(
+          page.container.querySelectorAll('section[data-slot="settings-card"] tbody tr').length,
+        ).toBe(1);
 
         const invitesCalls = calls.filter((url) => url.endsWith("/api/members/invites"));
         const inviteTrigger = page.container.querySelector('[data-slot="members-invite-trigger"]');
@@ -592,10 +594,10 @@ describe("workspace settings tabs", () => {
         expect(page.container.querySelector('[data-setting="workspace-mcp-tokens"]')).not.toBeNull();
         expect(page.container.querySelector('[data-slot="mcp-token-connect-guide"]')).not.toBeNull();
         const mcpPanel = page.container.querySelector('[data-slot="workspace-mcp-panel"]')!;
-        expect(mcpPanel.querySelectorAll('section[data-slot="flow-section"]')).toHaveLength(3);
+        expect(mcpPanel.querySelectorAll('section[data-slot="settings-card"]')).toHaveLength(3);
         for (const section of mcpPanel.querySelectorAll("section")) {
-          expect(section.className).not.toContain("bg-(--surface-card)");
-          expect(section.className).not.toContain("p-4");
+          expect(section.className).toContain("bg-(--surface-card)");
+          expect(section.className).toContain("border-(--border-subtle)");
         }
         expect(calls.filter((url) => url.includes("mcp-tokens") && url.endsWith("mcp-tokens"))).toHaveLength(1);
       } finally {
@@ -610,8 +612,9 @@ describe("workspace settings tabs", () => {
       expect(page.win.location.search).toBe("?tab=review-policy");
       const panel = page.container.querySelector('[data-slot="workspace-review-policy"]');
       expect(panel).not.toBeNull();
-      expect(panel?.textContent).toContain(t("en", "workspace.reviewPolicyGroupDefaults"));
-      expect(panel?.textContent).toContain(t("en", "workspace.reviewPolicyGroupBehavior"));
+      expect(panel?.textContent).toContain(t("en", "workspace.reviewPolicyCardTriggers"));
+      expect(panel?.textContent).toContain(t("en", "workspace.reviewPolicyCardEligibility"));
+      expect(panel?.querySelectorAll('section[data-slot="settings-card"]')).toHaveLength(3);
 
       for (const key of ["trigger", "depth", "gate", "drafts", "paused"] as const) {
         const row = panel?.querySelector(`[data-slot="repo-config-row"][data-setting="${key}"]`);
@@ -626,9 +629,8 @@ describe("workspace settings tabs", () => {
       }
       expect(panel?.querySelectorAll("[data-review-field]")).toHaveLength(4);
 
-      const behavior = panel?.querySelector('[data-slot="workspace-behavior-policy"]');
-      expect(behavior?.querySelector('[data-setting="workspace-bot-pr-policy"]')).not.toBeNull();
-      expect(behavior?.querySelector('[data-setting="workspace-rerun-badge"]')).not.toBeNull();
+      expect(panel?.querySelector('[data-setting="workspace-bot-pr-policy"]')).not.toBeNull();
+      expect(panel?.querySelector('[data-setting="workspace-rerun-badge"]')).not.toBeNull();
       expect(panel?.querySelectorAll('[data-slot="settings-row"]').length).toBeGreaterThanOrEqual(6);
     } finally {
       await page.close();
@@ -868,7 +870,7 @@ describe("workspace settings tabs", () => {
       expect(tabs[1]!.getAttribute("data-state")).toBe("active");
       expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).toBeNull();
       expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).not.toBeNull();
-      expect(page.container.querySelectorAll('[data-slot="group-card"]')).toHaveLength(2);
+      expect(page.container.querySelectorAll('section[data-slot="settings-card"]')).toHaveLength(2);
       expect(page.container.querySelector('[data-slot="plan-usage-records"]')).toBeNull();
       expect(page.container.querySelector('[data-slot="ledger-row"]')).toBeNull();
     } finally {
