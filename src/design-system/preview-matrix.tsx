@@ -316,7 +316,7 @@ function renderSettingsRowPage(cell: PreviewCell): ReactElement {
             flush
           >
             <ul className="m-0 flex list-none flex-col p-0">
-              <li className="flex flex-wrap items-center justify-between gap-3.5 border-b border-(--border-subtle) px-4 py-3.5 last:border-b-0">
+              <li className="flex flex-wrap items-center justify-between gap-3.5 border-b border-(--border-subtle) px-4 py-3.5 last:border-b-0 max-sm:flex-col max-sm:items-start max-sm:gap-2.5">
                 <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span className="rounded-(--radius-control) border border-(--border-subtle) px-1.5 py-0.5 font-mono text-xs text-(--text-secondary)">
@@ -348,7 +348,7 @@ function renderSettingsRowPage(cell: PreviewCell): ReactElement {
                     <span>1m 5s</span>
                   </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-3">
+                <div className="flex shrink-0 items-center gap-3 max-sm:w-full max-sm:justify-between">
                   <span className="inline-flex min-w-8 items-center justify-center rounded-(--radius-control) border border-(--tone-success-border) bg-(--tone-success-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-success-fg) tabular-nums">
                     94
                   </span>
