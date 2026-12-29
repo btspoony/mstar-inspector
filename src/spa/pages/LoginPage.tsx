@@ -85,7 +85,7 @@ export function LoginPage({ boot }: { boot: SpaBoot }) {
         </h1>
         <p className="mb-6 text-sm text-(--text-muted)">{t(locale, "login.description")}</p>
         <form className="w-full max-w-64" method="post" action="/dashboard/login">
-          <Button type="submit" size="lg" className="h-10 w-full [&_svg]:size-4">
+          <Button type="submit" size="lg" className="w-full [&_svg]:size-4">
             <GitHubMark />
             {t(locale, "login.signIn")}
           </Button>

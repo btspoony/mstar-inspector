@@ -74,6 +74,7 @@ import {
   scanRetiredPrimitives,
   scanSaveLabels,
   scanSoftDrift,
+  scanSingleSourceSizing,
   scanStaleTenantCopy,
   scanTableGroupCounts,
   scanUnitInCells,
@@ -184,11 +185,21 @@ function walkUxFiles(dir: string, files: string[]): void {
     const rel = path.relative(ROOT, full).split(path.sep).join("/");
     if (
       (rel.startsWith("src/i18n/") && rel.endsWith(".ts")) ||
-      (rel.startsWith("src/spa/") && rel.endsWith(".tsx"))
+      (rel.startsWith("src/spa/") && (rel.endsWith(".ts") || rel.endsWith(".tsx"))) ||
+      (rel.startsWith("src/design-system/") && (rel.endsWith(".ts") || rel.endsWith(".tsx")))
     ) {
       files.push(rel);
     }
   }
+}
+
+export function readSizingSources(): UxSourceFile[] {
+  const files: string[] = [];
+  walkUxFiles(path.join(ROOT, "src/spa"), files);
+  walkUxFiles(path.join(ROOT, "src/design-system"), files);
+  return [...new Set(files)]
+    .sort()
+    .map((file) => ({ file, text: readFileSync(path.join(ROOT, file), "utf8") }));
 }
 
 function readUxSources(): UxSourceFile[] {
@@ -379,7 +390,7 @@ function documentSlot(layer: string, name: string, theme: ThemeName): Slot {
 
   if (name.startsWith("shadow-")) return { path: `elevation.${name}.${theme}` };
 
-  if (/^(?:control|row)-h-/.test(name)) return { reason: NO_SLOT_GEOMETRY };
+  if (/^(?:control|row)-h-|^tab-h$/.test(name)) return { reason: NO_SLOT_GEOMETRY };
 
   if (layer === "primitive" && /^(?:font|breakpoint)-/.test(name)) return { reason: NO_SLOT_INVARIANT };
 
@@ -765,6 +776,7 @@ if (import.meta.main) {
       { label: "units in cells", report: scanUnitInCells(sources) },
       { label: "list page metric bands", report: scanListPageMetricBand(sources) },
       { label: "stale tenant copy", report: scanStaleTenantCopy(sources) },
+      { label: "single-source sizing", report: scanSingleSourceSizing(readSizingSources()) },
     ];
     const sortedFindings = reports
       .flatMap(({ report }) => report.findings)

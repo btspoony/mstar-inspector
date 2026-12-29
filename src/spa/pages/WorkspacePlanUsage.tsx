@@ -537,7 +537,7 @@ function SaasPlanUsage({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-auto max-w-full min-h-(--control-h-sm) whitespace-normal py-1"
+                className="max-w-full truncate"
                 disabled={busy !== null}
                 onClick={() => void send("portal")}
               >
@@ -570,7 +570,7 @@ function SaasPlanUsage({
               type="button"
               variant="outline"
               size="sm"
-              className="h-auto max-w-full min-h-(--control-h-sm) whitespace-normal py-1"
+              className="max-w-full truncate"
               disabled={busy !== null}
               onClick={() => void send("checkout", checkout.planId)}
             >

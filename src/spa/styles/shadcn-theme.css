@@ -136,8 +136,8 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
-  /* Radius = the AD-574 two-tier system: control tier 8px,
-     container tier 12px. lg/xl collapse onto the container step so copy-in
+  /* Radius = the AD-574 two-tier system: control tier 6px,
+     container tier 10px. lg/xl collapse onto the container step so copy-in
      rounded-xl card faces land on the container tier with zero hand edits. */
   --radius-sm: var(--radius-control);
   --radius-md: var(--radius-container);
@@ -160,6 +160,11 @@ body {
   min-height: 100svh;
   background: var(--surface-page);
   color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--typo-copy-13-size);
+  font-weight: var(--typo-copy-13-weight);
+  line-height: var(--typo-copy-13-line);
+  letter-spacing: var(--typo-copy-13-tracking);
 }
 
 /* The derived destructive hover, for engines that support `color-mix`. The

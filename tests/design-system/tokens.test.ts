@@ -104,7 +104,8 @@ describe("theme parity", () => {
       ...["neutral", "accent", "success", "warn", "danger"].flatMap((tone) =>
         ["bg", "border", "fg", "solid"].map((face) => `tone-${tone}-${face}`),
       ),
-      ...["xs", "sm", "md"].map((n) => `control-h-${n}`),
+      ...["xs", "sm", "md", "lg"].map((n) => `control-h-${n}`),
+      "tab-h",
       ...["compact", "comfort"].map((n) => `row-h-${n}`),
       ...["control", "container", "pill"].map((n) => `radius-${n}`),
       "brand-mark-navy",
@@ -161,7 +162,7 @@ describe("resolution", () => {
         expect(value, `${theme} --${name} still references var()`).not.toMatch(/var\(--/);
       }
       expect(resolved["button-primary-bg"]).toMatch(/^#[0-9a-f]{3,8}$|^rgba?\(/i);
-      expect(resolved["card-radius"]).toBe("12px");
+      expect(resolved["card-radius"]).toBe("10px");
     }
   });
 
@@ -190,6 +191,31 @@ describe("resolution", () => {
       expect(resolveTheme(theme).semantic["focus-ring"]?.toLowerCase()).toBe(
         resolveTheme(theme).primitive["blue-700"]?.toLowerCase(),
       );
+    }
+  });
+
+  test("v0.9 compact density scale resolves to the locked prototype values", () => {
+    for (const theme of THEMES) {
+      const { semantic, component } = resolveTheme(theme);
+      expect(semantic["control-h-xs"]).toBe("24px");
+      expect(semantic["control-h-sm"]).toBe("26px");
+      expect(semantic["control-h-md"]).toBe("30px");
+      expect(semantic["control-h-lg"]).toBe("38px");
+      expect(semantic["tab-h"]).toBe("36px");
+      expect(semantic["row-h-compact"]).toBe("34px");
+      expect(semantic["row-h-comfort"]).toBe("40px");
+      expect(semantic["radius-control"]).toBe("6px");
+      expect(semantic["radius-container"]).toBe("10px");
+      expect(semantic["typo-copy-13-size"]).toBe("13px");
+      expect(semantic["typo-label-13-size"]).toBe("13px");
+      expect(semantic["typo-button-13-size"]).toBe("13px");
+      expect(semantic["typo-label-11-size"]).toBe("11px");
+      expect(component["button-height-lg"]).toBe("38px");
+      expect(component["button-padding-sm"]).toBe("0 9px");
+      expect(component["button-padding-md"]).toBe("0 12px");
+      expect(component["button-padding-lg"]).toBe("0 16px");
+      expect(component["field-padding"]).toBe("0 10px");
+      expect(component["card-padding"]).toBe("16px");
     }
   });
 

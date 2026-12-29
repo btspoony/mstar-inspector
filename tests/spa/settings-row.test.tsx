@@ -360,7 +360,7 @@ describe("SettingsRow", () => {
     try {
       const { container, win } = row;
       const rootNode = container.querySelector('[data-slot="settings-row"]')!;
-      expect(rootNode.className).toContain("md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)_auto]");
+      expect(rootNode.className).toContain("md:grid-cols-[minmax(180px,240px)_minmax(0,1fr)_auto]");
       expect(rootNode.className).not.toContain("md:border-l");
       expect(container.querySelector('[data-slot="test-badge"]')?.textContent).toBe("Inherited");
       expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Custom summary");

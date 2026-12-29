@@ -41,7 +41,7 @@ export function StatusBadge({
   return (
     <span
       className={cn(
-        "inline-flex items-center rounded-(--radius-pill) border px-2 py-0.5 whitespace-nowrap text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight)",
+        "inline-flex items-center rounded-(--radius-pill) border px-1.75 py-0.5 whitespace-nowrap text-(length:--typo-label-11-size) leading-(--typo-label-11-line) tracking-(--typo-label-11-tracking) font-(weight:--typo-label-11-weight)",
         FACES[strength][tone],
         className,
       )}

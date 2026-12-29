@@ -306,20 +306,20 @@ export function SettingsRow({
             : "view")
       }
       className={cn(
-        "grid grid-cols-1 gap-3 border-b border-(--border-subtle) py-3 last:border-b-0 md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)_auto] md:items-start md:gap-4",
+        "grid grid-cols-1 gap-3 border-b border-(--border-subtle) py-3.5 last:border-b-0 md:grid-cols-[minmax(180px,240px)_minmax(0,1fr)_auto] md:items-start md:gap-3.5",
         className,
       )}
     >
       <div className="flex min-w-0 flex-col gap-1">
         <div className="flex flex-wrap items-center gap-2">
-          <h3 className="text-sm font-medium text-(--text-primary)">{title}</h3>
+          <h3 className="text-(length:--typo-label-13-size) leading-(--typo-label-13-line) tracking-(--typo-label-13-tracking) font-(weight:--typo-label-13-weight) text-(--text-primary)">{title}</h3>
           {badge}
         </div>
-        <p className="text-xs leading-relaxed text-(--text-muted)">{description}</p>
+        <p className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">{description}</p>
       </div>
       <div className="flex min-w-0 flex-wrap items-center gap-3">
         <span className="sr-only">{valueLabel ?? t(locale, "settingsRow.currentValue")}: </span>
-        <div data-slot="settings-row-value" className="min-w-0 text-sm font-medium text-(--text-primary)">
+        <div data-slot="settings-row-value" className="min-w-0 text-(length:--typo-copy-13-size) leading-(--typo-copy-13-line) tracking-(--typo-copy-13-tracking) font-(weight:--typo-copy-13-weight) text-(--text-primary)">
           {isCustom || typeof value !== "string" ? value : currentText}
         </div>
       </div>

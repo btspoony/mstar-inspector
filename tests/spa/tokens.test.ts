@@ -243,7 +243,7 @@ describe("source → fixture → DESIGN.md chain", () => {
 
   test("the button size faces restate the component layer's geometry", async () => {
     const fm = await loadFrontmatter();
-    for (const [size, label] of [["xs", "button-12"], ["sm", "button-14"]] as const) {
+    for (const [size, label] of [["xs", "button-12"], ["sm", "button-12"], ["lg", "button-13"]] as const) {
       const entry = fm.components[`button-${size}`]!;
       expect(entry.height, `button-${size} height`).toBe(DARK_COMPONENT[`button-height-${size}`]);
       expect(entry.padding, `button-${size} padding`).toBe(DARK_COMPONENT[`button-padding-${size}`]);
@@ -257,7 +257,7 @@ describe("DESIGN.md theme and version contract", () => {
   test("dotted version, matching change-note, dark default, manual toggle", async () => {
     const fm = await loadFrontmatter();
     const version = String(fm.version);
-    expect(version).toBe("0.8");
+    expect(version).toBe("0.9");
     expect(version).toMatch(/^\d+\.\d+(?:\.\d+)?$/);
     expect(fm.description).toContain(`v${version}`);
     expect(fm.defaultTheme).toBe("dark");
@@ -300,9 +300,11 @@ describe("src/spa/styles/tokens.css ↔ fixture ↔ DESIGN.md", () => {
     const rootVars = cssCustomProperties(extractBlock(css, ":root {"));
 
     expect(rootVars["spacing-24"]).toBe("96px");
-    expect(rootVars["control-h-md"]).toBe("40px");
-    expect(rootVars["radius-control"]).toBe("8px");
-    expect(rootVars["radius-container"]).toBe("12px");
+    expect(rootVars["control-h-md"]).toBe("30px");
+    expect(rootVars["control-h-lg"]).toBe("38px");
+    expect(rootVars["tab-h"]).toBe("36px");
+    expect(rootVars["radius-control"]).toBe("6px");
+    expect(rootVars["radius-container"]).toBe("10px");
     expect(rootVars["typo-heading-24-size"]).toBe("24px");
     expect(rootVars["button-primary-bg"]).toBe("var(--tone-accent-solid)");
     expect(rootVars["button-primary-fg"]).toBe("var(--on-brand)");
@@ -700,7 +702,7 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
     }
 
     const button = await Bun.file(join(PRIMITIVES_DIR, "button.tsx")).text();
-    expect(button).toContain("rounded-sm");
+    expect(button).toContain("rounded-(--radius-control)");
     expect(button).not.toContain("rounded-md");
     expect(button).toContain("duration-(--duration-base)");
     expect(button).toContain("ease-(--ease-in-out)");
@@ -716,7 +718,7 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
     }
 
     const input = await Bun.file(join(PRIMITIVES_DIR, "input.tsx")).text();
-    expect(input).toContain("rounded-sm");
+    expect(input).toContain("rounded-(--radius-control)");
     for (const name of ["input", "select"]) {
       const source = await Bun.file(join(PRIMITIVES_DIR, `${name}.tsx`)).text();
       expect(source, name).not.toMatch(/hover:border-/);

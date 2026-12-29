@@ -24,9 +24,11 @@ export const components = {
   "button-height-xs": v("control-h-xs"),
   "button-height-sm": v("control-h-sm"),
   "button-height-md": v("control-h-md"),
+  "button-height-lg": v("control-h-lg"),
   "button-padding-xs": "0 8px",
-  "button-padding-sm": "0 12px",
-  "button-padding-md": "0 14px",
+  "button-padding-sm": "0 9px",
+  "button-padding-md": "0 12px",
+  "button-padding-lg": "0 16px",
   "button-radius": v("radius-control"),
 
   "field-bg": v("surface-page"),
@@ -34,14 +36,14 @@ export const components = {
   "field-border": v("border-default"),
   "field-placeholder": v("text-faint"),
   "field-height": v("control-h-md"),
-  "field-padding": "0 12px",
+  "field-padding": "0 10px",
   "field-radius": v("radius-control"),
 
   "card-bg": v("surface-card"),
   "card-fg": v("text-primary"),
   "card-border": v("border-default"),
   "card-radius": v("radius-container"),
-  "card-padding": v("spacing-6"),
+  "card-padding": v("spacing-4"),
 } as const;
 
 export type ComponentName = keyof typeof components;

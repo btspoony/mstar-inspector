@@ -183,7 +183,7 @@ function BotsSections({
             {columns.map((column, index) => (
               <TableHead
                 key={index}
-                className={`h-full text-xs font-medium text-(--text-faint)${
+                className={`h-full text-(--text-faint)${
                   column.align === "right" ? " text-right" : ""
                 }`}
               >
@@ -498,7 +498,7 @@ export function CreateBotDialog({
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>
-        <Button size="sm" className="h-7.5" disabled={disabled}>
+        <Button size="sm"  disabled={disabled}>
           {t(locale, "bots.create.open")}
         </Button>
       </DialogTrigger>

@@ -8,7 +8,7 @@ import { PageHeader } from "../../src/spa/components/PageHeader";
 import { AppInsightsTab } from "../../src/spa/pages/AppInsightsTab";
 
 describe("unified tab and control grammar (AC-3)", () => {
-  test("Tabs line variant is compact text-sm on one hairline with a lavender active underline", () => {
+  test("Tabs line variant is compact 13px on one hairline with a lavender active underline", () => {
     const html = renderToStaticMarkup(
       createElement(
         Tabs,
@@ -29,7 +29,7 @@ describe("unified tab and control grammar (AC-3)", () => {
     const triggers = html.match(/<button[^>]*data-slot="tabs-trigger"[^>]*>/g) ?? [];
     expect(triggers).toHaveLength(2);
     for (const trigger of triggers) {
-      expect(trigger).toContain("text-sm");
+      expect(trigger).toContain("text-(length:--typo-label-13-size)");
       expect(trigger).not.toContain("--typo-heading-16");
       expect(trigger).toContain("text-(--text-muted)");
       expect(trigger).toContain("data-[state=active]:text-(--text-primary)");
@@ -65,7 +65,7 @@ describe("unified tab and control grammar (AC-3)", () => {
     expect(disabled).not.toContain("disabled:opacity-50");
   });
 
-  test("AppInsightsTab workspace tabs use single-hairline line tabs and 32px window/repo controls", () => {
+  test("AppInsightsTab workspace tabs use single-hairline line tabs and compact window/repo controls", () => {
     const html = renderToStaticMarkup(
       createElement(AppInsightsTab, {
         locale: "zh_CN",
@@ -87,7 +87,7 @@ describe("unified tab and control grammar (AC-3)", () => {
     expect(tabs).toHaveLength(3);
     for (const tab of tabs) {
       expect(tab).toContain('data-slot="tabs-trigger"');
-      expect(tab).toContain("text-sm");
+      expect(tab).toContain("text-(length:--typo-label-13-size)");
       expect(tab).not.toContain("heading-16");
       expect(tab).not.toContain("shadow-[inset_0_-2px");
     }
@@ -102,7 +102,7 @@ describe("unified tab and control grammar (AC-3)", () => {
     expect(toggleGroupTag).toContain('data-size="sm"');
     const items = html.match(/data-slot="toggle-group-item"/g) ?? [];
     expect(items).toHaveLength(3);
-    expect(html.replaceAll("&amp;", "&").replaceAll("&gt;", ">")).toContain("[&>div]:h-8");
+    expect(html.replaceAll("&amp;", "&").replaceAll("&gt;", ">")).toContain("h-(--control-h-md)");
   });
 
   test("AppInsightsTab inside repository detail uses underline-free segment tabs so nested lines never double up", () => {

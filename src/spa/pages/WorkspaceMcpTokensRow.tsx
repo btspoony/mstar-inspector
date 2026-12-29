@@ -451,7 +451,6 @@ export function WorkspaceMcpTokensRow({
               type="button"
               variant="outline"
               size="sm"
-              className="h-7.5"
               disabled={listLoading}
               onClick={() => void loadTokens()}
             >
@@ -478,13 +477,12 @@ export function WorkspaceMcpTokensRow({
                     setLabel(event.target.value);
                     setMintError(null);
                   }}
-                  className="h-7.5 bg-(--surface-recessed) font-mono text-xs"
+                  className="bg-(--surface-recessed) font-mono text-xs"
                 />
               </div>
               <Button
                 type="submit"
                 size="sm"
-                className="h-7.5"
                 disabled={mintDisabled}
                 status={minting ? "loading" : undefined}
               >
@@ -638,7 +636,6 @@ export function WorkspaceMcpTokensRow({
                                   type="button"
                                   variant="outline"
                                   size="sm"
-                                  className="h-7.5"
                                   disabled={revokingId !== null}
                                   onClick={() => setConfirmingId(null)}
                                 >
@@ -648,7 +645,6 @@ export function WorkspaceMcpTokensRow({
                                   type="button"
                                   variant="destructive"
                                   size="sm"
-                                  className="h-7.5"
                                   disabled={revokingId !== null}
                                   onClick={() => void revoke(token)}
                                 >
@@ -662,7 +658,6 @@ export function WorkspaceMcpTokensRow({
                                 type="button"
                                 variant="destructive"
                                 size="sm"
-                                className="h-7.5"
                                 onClick={() => {
                                   setConfirmingId(token.id);
                                   setRevokeError(null);

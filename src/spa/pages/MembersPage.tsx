@@ -526,7 +526,6 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
                 <Button
                   type="button"
                   size="sm"
-                  className="h-7.5"
                   data-slot="members-invite-trigger"
                   onClick={() => {
                     setInviteError(null);
@@ -581,7 +580,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
                 </label>
                 <Input
                   id="member-invite-login"
-                  className="h-7.5 w-64 max-w-full bg-(--surface-recessed)"
+                  className="w-64 max-w-full bg-(--surface-recessed)"
                   autoComplete="off"
                   value={inviteLogin}
                   onChange={(event) => setInviteLogin(event.target.value)}
@@ -596,7 +595,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
                   value={inviteRole}
                   onValueChange={(value) => setInviteRole(value as "admin" | "member")}
                 >
-                  <SelectTrigger className="h-7.5 w-32" aria-labelledby="member-invite-role-label">
+                  <SelectTrigger className="w-32" aria-labelledby="member-invite-role-label">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>

@@ -1,0 +1,30 @@
+<!doctype html>
+<!--
+  Compact density v0.9 primitives harness: mounts the real design-system
+  primitives and shared SPA components with the production stylesheets so a
+  headless Chromium pass can assert computed heights, radii and type sizes.
+
+  Query parameters:
+    theme=dark | light
+    locale=en | zh_CN
+
+  Readiness: document.documentElement.dataset.harnessReady === "true".
+-->
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Compact Density v0.9 — Primitives Harness</title>
+    <link rel="stylesheet" href="../../src/spa/styles/fonts.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/tokens.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/shadcn-theme.css" />
+    <style>
+      html, body { margin: 0; min-height: 100%; }
+      body { font-family: var(--font-sans); background: var(--surface-page); color: var(--text-primary); }
+    </style>
+  </head>
+  <body>
+    <div id="harness-root"></div>
+    <script type="module" src="./compact-density-visual.tsx"></script>
+  </body>
+</html>

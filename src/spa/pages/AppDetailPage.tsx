@@ -1391,7 +1391,7 @@ export function AppDetailView({
         <div className="relative w-full min-w-0">
           <TabsList
             variant="line"
-            className="group-data-[orientation=horizontal]/tabs:h-10 w-full min-w-0 justify-start gap-4 overflow-x-auto border-b border-(--border-subtle) p-0"
+            className="group-data-[orientation=horizontal]/tabs:h-(--tab-h) w-full min-w-0 justify-start gap-4 overflow-x-auto border-b border-(--border-subtle) p-0"
           >
             <TabsTrigger value="settings">{t(locale, "appDetail.tabSettings")}</TabsTrigger>
             <TabsTrigger value="delivery">{t(locale, "appDetail.tabDelivery")}</TabsTrigger>

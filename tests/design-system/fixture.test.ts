@@ -77,7 +77,7 @@ describe("document-sync check", () => {
     expect(report.stale).toEqual([]);
     expect(report.compared).toBeGreaterThan(0);
     expect(Object.keys(report.unexpressed)).toHaveLength(3);
-    expect(Object.values(report.unexpressed).reduce((a, b) => a + b, 0)).toBe(88);
+    expect(Object.values(report.unexpressed).reduce((a, b) => a + b, 0)).toBe(96);
   });
 
   test("names the token and both values when a frontmatter value is doctored", () => {
