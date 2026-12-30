@@ -22,7 +22,7 @@ Execution failure diagnostics may explain why a Check failed, and a legacy snaps
 
 ## Evidence
 
-- `docs/specs/feature/review-lifecycle.md` § 7.10 Gate decision matrix.
-- `docs/specs/architecture/github-review-comment-mapping.md` § Review header.
+- `docs/specs/feature/review-lifecycle.md` § 7.9 App-owned Check attempt fencing and conclusions (Gate decision matrix).
+- `docs/specs/architecture/github-review-comment-mapping.md` § Comment body.
 - `src/pipeline/checks.ts` (`evaluateReviewGate`).
 - `src/pipeline/comment.ts` (`buildPreparedReviewBody`).

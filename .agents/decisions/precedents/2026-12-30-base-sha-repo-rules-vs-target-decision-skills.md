@@ -24,4 +24,4 @@ This repository's own `.agents/decisions/` corpus governs work in this checkout.
 
 - `AGENTS.md` § Configuration surfaces.
 - `README.md` § Review rules, scope and in-repo instructions.
-- `docs/specs/feature/review-rules-and-scope.md` § 5 Custom rules trust and fence boundary and § 12 Protected base-branch instructions.
+- `docs/specs/feature/review-rules-and-scope.md` § 5 Custom rules trust and fence boundary and § 11 Protected base-branch instructions (normative).

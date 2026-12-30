@@ -25,4 +25,4 @@ Tiny fixed enums may use segmented controls or radio groups. Explanatory copy st
 - `DESIGN.md` § Typography and List page.
 - `.agents/adr/implemented/architecture/2026-11-27-app-installed-face-and-bot-navigation.md` § Two origins, two faces.
 - `src/spa/components/SearchableCombobox.tsx`.
-- `docs/specs/feature/repository-target-model.md` § Repository settings.
+- `docs/specs/feature/repository-surface.md` § Two-tier review settings.
