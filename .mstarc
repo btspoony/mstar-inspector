@@ -8,6 +8,7 @@ iteration_dir=.mstar/iterations
 knowledge_dir=.agents/knowledge
 adr_dir=.agents/adr
 specs_dir=docs/specs
+decisions_dir=.agents/decisions
 workflow_dir=.mstar/workflows
 # Repo-level gate policy: hard = hard gates, soft = local rollback. Unset = warn-only (default).
 # enforcement=hard
