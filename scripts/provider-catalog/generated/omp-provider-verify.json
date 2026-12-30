@@ -1,8 +1,8 @@
 {
   "source": {
     "package": "@oh-my-pi/pi-catalog",
-    "version": "19.8.15",
-    "extracted": "2026-12-28",
+    "version": "19.9.0",
+    "extracted": "2026-12-30",
     "upstream": [
       "src/compat/rules/auth/*.kdl — every `login \"api-key\"` block carrying a `validate \"models-endpoint\"` entry",
       "src/compat/rules.json — the compiled auth rules (login kind + validate entry)"
@@ -143,6 +143,22 @@
     {
       "id": "singularityapi-tech",
       "url": "https://api.singularityapi.tech/v1/models"
+    },
+    {
+      "id": "stepfun",
+      "url": "https://api.stepfun.ai/v1/models"
+    },
+    {
+      "id": "stepfun-cn",
+      "url": "https://api.stepfun.com/v1/models"
+    },
+    {
+      "id": "stepfun-plan",
+      "url": "https://api.stepfun.ai/step_plan/v1/models"
+    },
+    {
+      "id": "stepfun-plan-cn",
+      "url": "https://api.stepfun.com/step_plan/v1/models"
     },
     {
       "id": "synthetic",

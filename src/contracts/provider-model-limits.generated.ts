@@ -9,14 +9,14 @@
  * generated provider catalog lists are carried here — the table exists to fill
  * an operator's blank size fields, not to mirror the whole directory.
  *
- * Coverage: 322 of 339 catalog providers, 9530 model entries.
+ * Coverage: 322 of 342 catalog providers, 9526 model entries.
  * A row is registered only when its vocabulary overlaps the models.dev key's
- * limits; the omitted 17 providers state no number here because either
+ * limits; the omitted 20 providers state no number here because either
  * their id dialect does not match the directory's model ids (an omp-owned row
  * whose vocabulary comes from the vendored omp snapshot), or the row is
  * catalog-only/local-only metadata. The table states no number it does not
  * have instead of inventing one:
- *   google, openrouter, qwen-portal, umans, firepass, cline-pass, helmcode, qianfan, wafer-serverless, coreweave, cloudflare-ai-gateway, yolo-auto, typesafe, liquid, ollama-cloud, coralbricks-subscription, azure
+ *   google, openrouter, qwen-portal, umans, firepass, cline-pass, stepfun-plan, stepfun-cn, stepfun-plan-cn, helmcode, qianfan, wafer-serverless, coreweave, cloudflare-ai-gateway, yolo-auto, typesafe, liquid, ollama-cloud, coralbricks-subscription, azure
  *
  * Static data, zero imports, zero network: the Worker, the dashboard and the
  * sandbox image only ever import this module.
@@ -34697,17 +34697,9 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 262144,
       "maxTokens": 32768
     },
-    "google/gemma-4-31B-it-Ultra": {
-      "contextWindow": 131072,
-      "maxTokens": 8192
-    },
     "google/gemma-4-31B-it-turbo": {
       "contextWindow": 262144,
       "maxTokens": 16384
-    },
-    "inclusionAI/Ling-3.2-flash": {
-      "contextWindow": 262144,
-      "maxTokens": 32768
     },
     "inclusionAI/LingSante-3.1-air-VL": {
       "contextWindow": 131072,
@@ -34781,19 +34773,11 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 131072,
       "maxTokens": 131072
     },
-    "openai/gpt-oss-120b-Ultra": {
-      "contextWindow": 131072,
-      "maxTokens": 131072
-    },
     "openai/gpt-oss-20b": {
       "contextWindow": 131072,
       "maxTokens": 131072
     },
     "tencent/Hy4": {
-      "contextWindow": 1048576,
-      "maxTokens": 65536
-    },
-    "tencent/Hy4-flash": {
       "contextWindow": 1048576,
       "maxTokens": 65536
     },
