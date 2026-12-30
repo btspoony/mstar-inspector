@@ -903,6 +903,7 @@ export function buildPreparedReviewBody(input: {
   fixPrompt?: { includeNit?: boolean; secretValues?: readonly string[] };
   rerunBadge?: RerunBadge | null;
   gateFloor?: number;
+  gatePassed?: boolean;
   emptyFindingsText?: string;
 }): string {
   const roundMarker = `<!-- mstar-inspector:review:v1 round=${input.round} -->`;
@@ -920,6 +921,7 @@ export function buildPreparedReviewBody(input: {
     round: input.round,
     headSha: input.headSha,
     ...(input.gateFloor === undefined ? {} : { gateFloor: input.gateFloor }),
+    ...(input.gatePassed === undefined ? {} : { gatePassed: input.gatePassed }),
     ...(input.emptyFindingsText === undefined ? {} : { emptyFindingsText: input.emptyFindingsText }),
     ...(input.sinceSha === undefined ? {} : { sinceSha: input.sinceSha }),
   };
