@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-30
+
+### Changed
+
+- **omp SDK 升至 19.9.0**：根目录与 `packages/runner` 的 `@oh-my-pi/pi-coding-agent` pin 从 19.8.15 升到 19.9.0，lockfile 将 `@oh-my-pi/*` 重新解析到 19.9.0。vendored provider-catalog 快照按已安装的 `@oh-my-pi/pi-catalog` 19.9.0 重新提取，并同步生成的 model-limits 表。`# image-inputs:` 指纹刷新为 `4fa529b3076eddd02017a6fa6b3e3d0d`。harness pin 仍为 7.0.0-rc.7。
+- **Gate Card V1.1 评论布局：** GitHub 评审评论的顶部元数据行改为 ``Round N · `<sha7>` · since `<base7>` · Gate <floor>[ passed]``（不再带 confidence 后缀），移除正文底部可见的 `Review N · commit` 尾行，在 Score breakdown 下方渲染 Linked-issue AC 的 GitHub Alert（未通过/部分通过为 `> [!WARNING]`，全部通过为 `> [!TIP]`）及其折叠的 AC 清单 / `Verified checks`，将折叠的 `📋 Fix prompt for AI coding agents (N items)` 与单行操作栏提升到 `**What this PR does**` 下方，finding 仅渲染 `Why` + `Fix`，移除 `## 🛠️ Plan to fix`，并把历史 finding 与被否决线索合并为单个折叠的 `Revalidated findings & rejected leads` 区块且不暴露内部术语。报告文本的中和规则现在保留合法的单层 `- ` 列表项，同时继续中和内嵌的标题、代码围栏、表格、引用、有序列表与嵌套列表。
+- **报告 seat 提示词与沙箱镜像输入：** runner 的报告提示词改为要求 1–2 句 `overview` 与 `planToFix: "none"`；沙箱镜像的 `# image-inputs:` 指纹刷新为 `8d2b8324404fbc6eec9202e7dac58e74`。
+- **Harness 7.0.0 GA 对齐：** 将全部五处 harness 版本固定点对齐到 `mstar-harness` `7.0.0`（`7a8108521ac926587fc54aed286f2ae2117974fb`）—— 根目录 `@mstar-harness/engine` 版本范围、`packages/runner` 引擎 pin（`@oh-my-pi/pi-coding-agent` 保持 `19.9.0`）、`sandbox-image/cli-global` CLI pin、`src/contracts/sandbox-images.ts`（`HARNESS_VERSION` 与 `harnessRef`），以及 `sandbox-image/Dockerfile`（固定 ref 与刷新后的 `# image-inputs:` 指纹）。
+- **Harness 7.0.0-rc.10 接入（Decision OS v2）：** 接入 `mstar-harness` `7.0.0-rc.10`（`a435d1b997709fb9a7df33f7e7b60e4733bb8d38`）的四语料库（four-corpus）仓库布局 —— 仓库决策目录配置、`.agents/decisions/**` 下的核心决策文件与先例、静态 `project-decision` 路由技能，以及更新后的 `corpus-discovery` 技能。将全部五处 harness 版本固定点对齐到 `7.0.0-rc.10`：根目录 `@mstar-harness/engine` 版本范围、`packages/runner` 引擎 pin（`@oh-my-pi/pi-coding-agent` 保持 `19.9.0`）、`sandbox-image/cli-global` CLI pin、`src/contracts/sandbox-images.ts`（`HARNESS_VERSION` 与 `harnessRef`），以及 `sandbox-image/Dockerfile`（固定 ref 与刷新后的 `# image-inputs:` 指纹 `4c5e9e93b424477db4672149ddb1f1db`），并重新解析根目录、runner 与 CLI 的 lockfile。
+- **引擎版本升级与 `gatePassed` 一致性：** 将 `@mstar-harness/engine` 与 `@mstar-harness/cli` 的锁定版本升级到 `7.0.0-rc.9`，覆盖 Package、runner、沙箱 CLI、运行时契约与沙箱镜像等固定版本的位置，`# image-inputs:` 指纹由 `bun scripts/check-image-inputs.ts --base origin/main --write` 刷新。准备阶段现在直接从 `getForExecution` 已读取的工作区默认值推导生效的 Check 门禁（`reviewGate`），不新增任何 D1 查询；发布时把调用方计算的 `gatePassed`（`evaluateReviewGate(...).pass`）传入 `renderReviewMarkdown` / `renderVerdictHead`，使 Gate Card 头部与 Check Run 结论一致。rc.9 的 Override Invariant 保证 `needs fixes`、`blocked`、`incomplete` 永不会渲染 `Gate <floor> passed`，`gatePassed: false` 会抑制分数达标 `ship it` 上的 `passed`，而缺少 `reviewGate` 的旧版在途快照会省略 `gatePassed`，由引擎回退到内置 Override Invariant 与分数门槛。
+- **Scoring V2 信号与引擎版本：** 将 `mstar-harness` 引擎锁定升级到 `7.0.0-rc.7`；Worker 现在为被评审的 head 采集非自身的 `ciStatus`（仅排除 Inspector 自己的 Check Run，`cancelled` 永不算失败，获取失败时 fail-open 为 `none`，不新增沙箱步骤），并采集全 PR 的 `prChangedPaths`（在 2 MiB 有界读取内的 diff 做内存解析，超过时回退到 numstat/前缀，并通过 `PreparedAttempt`、R2 快照、`RunnerInputJson` 与 `AgentRuntimeRunInput` 透传）。`buildScoringSignals` 基于这些路径驱动 `changedPaths`/`hasExecutableChanges`；`hasSpec` 仅在关联 issue 带有显式验收标准清单时为真；报告 seat 可选返回的内部 `unmetAc` 会在报告完成后重新合成 `spec_alignment`；被过滤的 `truncated_scopes` 会剔除否定性/无意义的免责声明；`sinceSha` 原生传给引擎 `renderReviewMarkdown`（移除 Inspector 后处理拼接，布局、marker、预算截断与防注入保持不变）。沙箱镜像的 `# image-inputs:` 指纹通过 `bun scripts/check-image-inputs.ts --base origin/main --write` 刷新。
+
 ## [1.12.0] - 2026-12-29
 
 ### Changed
