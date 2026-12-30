@@ -8,8 +8,8 @@
  * from https://models.dev/api.json; the `api` field carries the base URL)
  * + the omp-facing override table in the generator (labels / env-name
  * contract / workers-ai template) + the vendored omp provider snapshot
- * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.8.15,
- * extracted 2026-12-28). Runtime is fully static: zero network,
+ * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.9.0,
+ * extracted 2026-12-30). Runtime is fully static: zero network,
  * zero ai-sdk runtime dependencies — the Worker, the dashboard, and the
  * sandbox image only import this module. PURE DATA + pure derivations:
  * zero imports of any kind.
@@ -57,8 +57,8 @@
  *   - catalog-only omp rows (6) — the vendor's native protocols are
  *     outside the custom-declaration set, so the row is discoverable but never materializable:
  *     google, openrouter, cloudflare-ai-gateway, liquid, ollama-cloud, azure
- * omp provider union (omp 19.8.15, vendored 2026-12-28 — every omp
- * API-key provider id names its rule; 119 providers → 59 template rows):
+ * omp provider union (omp 19.9.0, vendored 2026-12-30 — every omp
+ * API-key provider id names its rule; 122 providers → 62 template rows):
  *   - (a) already in the catalog (builtin or template) (9): zai-coding-plan, neuralwatt, perplexity, modal, siliconflow, siliconflow-cn, cloudflare-workers-ai, amazon-bedrock, google-vertex
  *   - (b) naming alias of an existing catalog row, including the builtin's runtime id
  *     (14): zhipu-coding-plan → zhipuai-coding-plan, moonshot → moonshotai, abliteration → abliteration-ai, minimax-code → minimax-coding-plan, minimax-code-cn → minimax-cn-coding-plan, fireworks → fireworks-ai, charm-hyper → hyper, together → togetherai, novita → novita-ai, nanogpt → nano-gpt, vercel-ai-gateway → vercel, opencode-zen → opencode, lm-studio → lmstudio, gmi-cloud → gmicloud
@@ -11693,11 +11693,9 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "elorian/glimpse",
       "fireworks/ember-1",
       "google/gemini-2.5-flash-lite",
-      "google/gemini-2.5-pro-preview",
       "google/gemini-3-flash-preview",
       "google/gemini-3-flash-preview:batch",
       "google/gemini-3.1-flash-lite",
-      "google/gemini-3.1-flash-lite-preview",
       "google/gemini-3.1-flash-lite:batch",
       "google/gemini-3.1-pro-preview",
       "google/gemini-3.1-pro-preview-customtools",
@@ -12788,6 +12786,52 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     ],
     "doc": null
   },
+  "stepfun-plan": {
+    "label": "StepFun Step Plan",
+    "tier": "template",
+    "envName": null,
+    "baseUrl": "https://api.stepfun.ai/step_plan/v1",
+    "api": "openai-completions",
+    "models": [
+      "deepseek-v4.1-flash",
+      "step-3.5-flash",
+      "step-3.5-flash-2603",
+      "step-3.7-flash",
+      "step-5"
+    ],
+    "doc": null
+  },
+  "stepfun-cn": {
+    "label": "StepFun (China)",
+    "tier": "template",
+    "envName": null,
+    "baseUrl": "https://api.stepfun.com/v1",
+    "api": "openai-completions",
+    "models": [
+      "deepseek-v4.1-flash",
+      "step-3.5-flash",
+      "step-3.5-flash-2603",
+      "step-3.7-flash",
+      "step-5",
+      "step-5-preview"
+    ],
+    "doc": null
+  },
+  "stepfun-plan-cn": {
+    "label": "StepFun Step Plan (China)",
+    "tier": "template",
+    "envName": null,
+    "baseUrl": "https://api.stepfun.com/step_plan/v1",
+    "api": "openai-completions",
+    "models": [
+      "deepseek-v4.1-flash",
+      "step-3.5-flash",
+      "step-3.5-flash-2603",
+      "step-3.7-flash",
+      "step-5"
+    ],
+    "doc": null
+  },
   "meta": {
     "label": "Meta Model API",
     "tier": "template",
@@ -13161,9 +13205,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "google/gemma-3-4b-it",
       "google/gemma-4-26B-A4B-it",
       "google/gemma-4-31B-it",
-      "google/gemma-4-31B-it-Ultra",
       "google/gemma-4-31B-it-turbo",
-      "inclusionAI/Ling-3.2-flash",
       "inclusionAI/Ling-3.3-flash",
       "inclusionAI/LingSante-3.1-air-VL",
       "meta-llama/Llama-3.3-70B-Instruct-Turbo",
@@ -13183,10 +13225,9 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "nvidia/NVIDIA-Nemotron-3.5-Lightning",
       "nvidia/NVIDIA-Nemotron-3.5-Super-VL",
       "openai/gpt-oss-120b",
-      "openai/gpt-oss-120b-Ultra",
       "openai/gpt-oss-20b",
+      "salesforce-sovereign-intelligence/SOV-Omni-1-Mini",
       "tencent/Hy4",
-      "tencent/Hy4-flash",
       "tencent/Hy4.1-flash",
       "thinkingmachines/Inkling-2-Mini",
       "thinkingmachines/Inkling-2-Small",
@@ -13701,6 +13742,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "openai/gpt-oss-120b",
       "openai/gpt-oss-20b",
       "reflection/Beam-1.0-501B-A23B",
+      "thinkingmachines/Inkling-2-Small",
       "zai-org/GLM-5-FP8",
       "zai-org/GLM-5.1",
       "zai-org/GLM-5.2",
@@ -14787,6 +14829,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "inclusionai/ling-3.1-flash",
       "inclusionai/ling-3.2-air",
       "inclusionai/ling-3.2-flash",
+      "inclusionai/ling-3.3-flash",
       "inclusionai/ling-flash-2.0",
       "inclusionai/ling-mini-2.0",
       "inclusionai/lingsante-3.1-air-vl",
@@ -14864,6 +14907,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "moonshotai/kimi-k3-free",
       "moonshotai/kimi-k3.1-pro",
       "moonshotai/kimi-k3.1-pro-highspeed",
+      "moonshotai/kimi-k3.2-flash",
       "nex-agi/nex-n2-pro",
       "openai/chat-latest",
       "openai/gpt-4.1",
@@ -15124,6 +15168,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "inclusionai/ling-3.1-flash",
           "inclusionai/ling-3.2-air",
           "inclusionai/ling-3.2-flash",
+          "inclusionai/ling-3.3-flash",
           "inclusionai/ling-flash-2.0",
           "inclusionai/ling-mini-2.0",
           "inclusionai/lingsante-3.1-air-vl",
@@ -15201,6 +15246,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "moonshotai/kimi-k3-free",
           "moonshotai/kimi-k3.1-pro",
           "moonshotai/kimi-k3.1-pro-highspeed",
+          "moonshotai/kimi-k3.2-flash",
           "nex-agi/nex-n2-pro",
           "openai/chat-latest",
           "openai/gpt-4.1",
