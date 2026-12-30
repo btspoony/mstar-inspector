@@ -162,6 +162,34 @@ describe("hydrateArtifact — priorFindings hydration", () => {
   });
 });
 
+describe("parseRunnerInput and hydrateArtifact — prChangedPaths and ciStatus", () => {
+  test("parses and hydrates valid optional fields", async () => {
+    const parsed = parseRunnerInput({
+      capabilityHosts: [],
+      prChangedPaths: ["src/a.ts", "README.md"],
+      ciStatus: "failing",
+    });
+    expect(parsed.prChangedPaths).toEqual(["src/a.ts", "README.md"]);
+    expect(parsed.ciStatus).toBe("failing");
+
+    const f = await fixture({ prChangedPaths: ["src/a.ts"], ciStatus: "green" });
+    mockFetch(f);
+    const input = JSON.parse(JSON.stringify(f.descriptor)) as Record<string, unknown>;
+    await hydrateArtifact(input as never);
+    expect(input.prChangedPaths).toEqual(["src/a.ts"]);
+    expect(input.ciStatus).toBe("green");
+  });
+
+  test("refuses malformed optional fields", () => {
+    for (const prChangedPaths of ["src/a.ts", ["a\nb"], [""], [3]]) {
+      expect(() => parseRunnerInput({ capabilityHosts: [], prChangedPaths })).toThrow(/prChangedPaths/);
+    }
+    for (const ciStatus of ["bogus", 1, null]) {
+      expect(() => parseRunnerInput({ capabilityHosts: [], ciStatus })).toThrow(/ciStatus/);
+    }
+  });
+});
+
 const TEST_WORKTREE = "/workspace/clone";
 const TEST_AUTH_STORAGE = { close: () => {}, kind: "in-memory-credential-store" } as never;
 

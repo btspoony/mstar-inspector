@@ -3,6 +3,7 @@ import { buildOutputValidator } from "@oh-my-pi/pi-coding-agent/tools/output-sch
 
 import {
   REPORT_OUTPUT_SCHEMA,
+  hasExplicitAcceptanceCriteria,
   reportAssignment,
   revalidatedNotes,
   runReportSeat,
@@ -40,6 +41,60 @@ describe("REPORT_OUTPUT_SCHEMA", () => {
     }
     expect(validate({ ...NARRATIVE, overview: 7 })).toBe(false);
     expect(validate({ ...NARRATIVE, schema: "mstar.review/v1" })).toBe(false);
+  });
+});
+
+describe("hasExplicitAcceptanceCriteria", () => {
+  test("requires a linked issue with an explicit AC checklist", () => {
+    expect(hasExplicitAcceptanceCriteria(undefined)).toBe(false);
+    expect(hasExplicitAcceptanceCriteria({ prBody: "", issues: [] })).toBe(false);
+    expect(
+      hasExplicitAcceptanceCriteria({
+        prBody: "",
+        issues: [{ number: 1, title: "Guard", body: "- reject expired tokens" }],
+      }),
+    ).toBe(false);
+    expect(
+      hasExplicitAcceptanceCriteria({
+        prBody: "",
+        issues: [{ number: 1, title: "Guard", body: "- [ ] token expired -> reject" }],
+      }),
+    ).toBe(true);
+    expect(
+      hasExplicitAcceptanceCriteria({
+        prBody: "",
+        issues: [{ number: 1, title: "Guard", body: "## Acceptance Criteria\n- token expiry enforced" }],
+      }),
+    ).toBe(true);
+  });
+
+  test("matches explicit AC markers and headings without false positives on prose", () => {
+    const cases: Array<[string, boolean]> = [
+      ["- **AC-1**: token expiry rejected", true],
+      ["## ACs\n- token expiry enforced", true],
+      ["## AC\n- token expiry enforced", true],
+      ["## Acceptance criteria\n- token expiry enforced", true],
+      ["## Acceptance checklist\n- token expiry enforced", true],
+      ["**ACs**\n- token expiry enforced", true],
+      ["**ACs:**\n- token expiry enforced", true],
+      ["**ACs**:\n- token expiry enforced", true],
+      ["## **Acceptance checklist:**\n- token expiry enforced", true],
+      ["**Acceptance Checklist:**\n- token expiry enforced", true],
+      ["ACs:\n- token expiry enforced", true],
+      ["AC:\n- token expiry enforced", true],
+      ["Acceptance criteria:\n- token expiry enforced", true],
+      ["**ACs:** token expiry enforced", false],
+      ["AC adapter", false],
+      ["AC power is disabled", false],
+    ];
+    for (const [body, expected] of cases) {
+      expect(
+        hasExplicitAcceptanceCriteria({
+          prBody: "",
+          issues: [{ number: 1, title: "Guard", body }],
+        }),
+      ).toBe(expected);
+    }
   });
 });
 
@@ -200,5 +255,52 @@ describe("runReportSeat", () => {
     }
     expect(sessionTouched).toBe(false);
     expect(errors.filter((line) => line.includes("report_seat_aborted"))).toHaveLength(1);
+  });
+
+  test("resolves null when the seat yields malformed unmetAc", async () => {
+    const AC_CONTEXT: PrContext = {
+      prBody: "",
+      issues: [{ number: 7, title: "Guard", body: "- [ ] AC-1 reject expired tokens" }],
+    };
+    const runSeat = (async () => ({
+      result: {
+        index: 0,
+        id: "seat-1",
+        agent: "mstar-review-seat",
+        exitCode: 0,
+        output: "",
+        stderr: "",
+        structuredOutput: {
+          source: "caller",
+          mode: "strict",
+          status: "valid",
+          data: {
+            schema: "mstar.report/v1",
+            overview: "Adds an expiry guard.",
+            linkedIssueAc: "AC-1 unmet",
+            verified: "none",
+            rejected: "none",
+            planToFix: "none",
+            unmetAc: [{ unsafeToShip: "yes" }],
+          },
+        },
+      },
+      policy: {},
+      mergeSummary: "",
+      changesApplied: null,
+      artifactsDir: "/tmp/fake-artifacts",
+      temporaryArtifacts: true,
+    })) as never;
+    const doc = await runReportSeat({
+      session: {} as never,
+      envelopeJson: '{"schema":"mstar.review/v1"}',
+      headSha: "a".repeat(40),
+      revalidated: "none",
+      prContext: AC_CONTEXT,
+      model: [],
+      level: "quick",
+      runSeat,
+    });
+    expect(doc).toBeNull();
   });
 });

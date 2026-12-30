@@ -30,6 +30,7 @@ import {
   REVIEW_CONFIDENCE_TIERS,
   SCORING_V2_CAP_CODES,
   extractFilePathFromEvidence,
+  filterTruncatedScopes,
   normalizePrReviewCategory,
   prReviewSeatPrompt,
   synthesizeReview,
@@ -50,11 +51,14 @@ import {
 } from "./recheck";
 import {
   REPORT_TAIL_MARGIN_MS,
+  hasExplicitAcceptanceCriteria,
   runReportSeat,
   revalidatedNotes,
   type ReportSeatEmptyReason,
+  type ReportSeatOutcome,
+  type UnmetAcEntry,
 } from "./report";
-import type { PrContext, ReportDoc } from "../../shared/src/report-wire";
+import type { PrContext } from "../../shared/src/report-wire";
 import type { ReviewCoverage } from "../../shared/src/coverage-wire";
 import { RECHECK_MIN_REMAINING_MS, type RecheckDoc, type RecheckInput } from "../../shared/src/recheck-wire";
 import { logRunnerEvent, runnerEventLine } from "./logging";
@@ -234,7 +238,7 @@ async function tracedReportSeatFor(
   recheckDoc: RecheckDoc | null,
   signal: AbortSignal,
   usage: SubagentUsageSource[] = [],
-): Promise<ReportDoc | null> {
+): Promise<ReportSeatOutcome | null> {
   const eligibility = reportEligibility(input, envelope, signal);
   if (!eligibility.ok) {
     logRunnerEvent({ event: "report_skipped", reason: eligibility.reason });
@@ -243,7 +247,7 @@ async function tracedReportSeatFor(
   }
   traceStage("report_start");
   let empty: ReportSeatEmptyReason | undefined;
-  let report: ReportDoc | null = null;
+  let report: ReportSeatOutcome | null = null;
   try {
     const session = await getSession();
     report = await runReportSeatFor(input, session, envelope, recheckDoc, signal, usage, (reason) => {
@@ -255,7 +259,7 @@ async function tracedReportSeatFor(
   }
   traceStage(
     report !== null
-      ? reportStage(report, usage[0]?.requests)
+      ? reportStage(report.doc, usage[0]?.requests)
       : empty === "no-document"
         ? reportStage(null, undefined)
         : REPORT_ABORTED_STAGE,
@@ -555,7 +559,7 @@ function normalizeFindings(findings: readonly MstarReviewFinding[]): MstarReview
   return findings.map(normalizeFinding);
 }
 
-function normalizeEnvelope(envelope: unknown): unknown {
+export function normalizeEnvelope(envelope: unknown): unknown {
   if (typeof envelope !== "object" || envelope === null) return envelope;
   const record = envelope as Record<string, unknown>;
   let next: Record<string, unknown> | undefined;
@@ -573,9 +577,13 @@ function normalizeEnvelope(envelope: unknown): unknown {
     const raw = record[key];
     if (!Array.isArray(raw)) continue;
     const filtered = raw.filter((entry): entry is string => accept(entry));
-    if (filtered.length === raw.length) continue;
+    const nextFiltered =
+      key === "truncated_scopes" ? filterTruncatedScopes(filtered as string[]) : filtered;
+    if (nextFiltered.length === raw.length && nextFiltered.every((value, index) => value === raw[index])) {
+      continue;
+    }
     next ??= { ...record };
-    if (filtered.length > 0) next[key] = filtered;
+    if (nextFiltered.length > 0) next[key] = nextFiltered;
     else delete next[key];
   }
   return next ?? envelope;
@@ -1114,6 +1122,8 @@ function recheckClosed(input: ScoringSignalsInput): boolean {
 export type ScoringSignalsInput = {
   level: ReviewLevel;
   reconFacts: readonly string[];
+  prChangedPaths?: readonly string[];
+  ciStatus?: AgentRuntimeRunInput["ciStatus"];
   coverage?: ReviewCoverage | null;
   truncatedScopes?: readonly string[];
   prContext?: PrContext;
@@ -1175,14 +1185,21 @@ export function revalidationLeftoverCount(
 export function buildScoringSignals(input: ScoringSignalsInput): ScoringV2Signals {
   const reviewable = parseChangedFiles(input.reconFacts).filter((file) => isExecutableChangePath(file.path));
   const changedLines = reviewable.reduce((sum, file) => sum + file.lines, 0);
+  const fullPaths =
+    input.prChangedPaths !== undefined && input.prChangedPaths.length > 0
+      ? [...input.prChangedPaths]
+      : undefined;
+  const hasExecutableChanges =
+    fullPaths !== undefined ? fullPaths.some((path) => isExecutableChangePath(path)) : reviewable.length > 0;
+  const truncatedScopes = filterTruncatedScopes(input.truncatedScopes ?? []);
   return {
     reviewLevel: input.level,
     ...(input.coverage === undefined || input.coverage === null ? {} : { coverage: input.coverage }),
-    ...(input.truncatedScopes !== undefined && input.truncatedScopes.length > 0
-      ? { truncatedScopes: input.truncatedScopes }
-      : {}),
-    hasSpec: input.prContext !== undefined && input.prContext.issues.length > 0,
-    hasExecutableChanges: reviewable.length > 0,
+    ...(truncatedScopes.length > 0 ? { truncatedScopes } : {}),
+    ...(input.ciStatus === undefined ? {} : { ciStatus: input.ciStatus }),
+    hasSpec: hasExplicitAcceptanceCriteria(input.prContext),
+    hasExecutableChanges,
+    ...(fullPaths === undefined ? {} : { changedPaths: fullPaths }),
     changeSize: { changedLines },
     revalidationClosed: recheckClosed(input),
     revalidationLeftovers: revalidationLeftoverCount(input.recheck, input.settled, input.findings ?? []),
@@ -1201,7 +1218,7 @@ function coherentLegacyTally(
   return { ...legacy, verdict };
 }
 
-type DeepYieldOrigin = {
+export type DeepYieldOrigin = {
   verdict: MstarReviewV1["verdict"];
   derivable: boolean;
   tally: MstarReviewV1["tally"];
@@ -1282,6 +1299,8 @@ function deepScoringFor(
   return buildScoringSignals({
     level: input.level,
     reconFacts: input.reconFacts,
+    prChangedPaths: input.prChangedPaths,
+    ciStatus: input.ciStatus,
     prContext: input.prContext,
     contextIncomplete: input.contextIncomplete,
     truncatedScopes: envelope.truncated_scopes,
@@ -1292,13 +1311,52 @@ function deepScoringFor(
   });
 }
 
+/**
+ * Re-run deterministic scoring after the report seat returns optional
+ * `unmetAc`. The wire envelope is rebuilt only from the validated findings and
+ * coverage fields; any synthesis/validation failure keeps the pre-report
+ * envelope (report loss must never fail the review).
+ */
+export function resynthesizeAfterReport(
+  envelope: MstarReviewV1,
+  input: AgentRuntimeRunInput,
+  baseScoring: ScoringV2Signals,
+  report: ReportSeatOutcome | null,
+  origin?: DeepYieldOrigin,
+): MstarReviewV1 {
+  if (report === null) return envelope;
+  const unmetAc: UnmetAcEntry[] | undefined = report.unmetAc;
+  const hasSpec = hasExplicitAcceptanceCriteria(input.prContext);
+  const scoring: ScoringV2Signals = {
+    ...baseScoring,
+    hasSpec,
+    ...(unmetAc === undefined ? {} : { unmetAc }),
+  };
+  try {
+    const derived = synthesizeReview({
+      findings: envelope.findings,
+      ...(envelope.summary_md !== undefined ? { summary_md: envelope.summary_md } : {}),
+      ...(envelope.target !== undefined ? { target: envelope.target } : {}),
+      ...(envelope.incomplete !== undefined ? { incomplete: envelope.incomplete } : {}),
+      ...(envelope.coverage_notes !== undefined ? { coverage_notes: envelope.coverage_notes } : {}),
+      ...(envelope.truncated_scopes !== undefined ? { truncated_scopes: envelope.truncated_scopes } : {}),
+      ...(unmetAc === undefined ? {} : { unmetAc }),
+      scoring,
+    });
+    const next = origin === undefined ? derived : preserveVerdict(derived, origin);
+    return validateMstarReviewV1(next).ok ? next : envelope;
+  } catch {
+    return envelope;
+  }
+}
+
 export function recomputeFilteredEnvelope(
   envelope: MstarReviewV1,
   findings: MstarReviewFinding[],
   scoring?: ScoringV2Signals,
 ): MstarReviewV1 {
   const coverageNotes = uniqueStrings([envelope.coverage_notes], isNonBlankString);
-  const truncatedScopes = uniqueStrings([envelope.truncated_scopes], isSingleLineFact);
+  const truncatedScopes = filterTruncatedScopes(uniqueStrings([envelope.truncated_scopes], isSingleLineFact));
   return synthesizeReview({
     findings: normalizeFindings(findings),
     ...(envelope.summary_md !== undefined ? { summary_md: envelope.summary_md } : {}),
@@ -2127,6 +2185,8 @@ async function runDeepReview(
             scoring: buildScoringSignals({
               level: input.level,
               reconFacts: input.reconFacts,
+              prChangedPaths: input.prChangedPaths,
+              ciStatus: input.ciStatus,
               prContext: input.prContext,
               contextIncomplete: input.contextIncomplete,
               incomplete: stoppedIncomplete,
@@ -2245,7 +2305,7 @@ async function runDeepReview(
         const detail = groundedGate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
         throw new Error(`grounded review failed mstar.review/v1 validation: ${detail}`);
       }
-      const report = await tracedReportSeatFor(
+      const reportOutcome = await tracedReportSeatFor(
         input,
         async () => {
           reportSession = await createSeatSession("mstar-review-seat");
@@ -2256,6 +2316,14 @@ async function runDeepReview(
         composeSignal(teardown, input),
         reportSingles,
       );
+      envelope = resynthesizeAfterReport(
+        envelope,
+        input,
+        deepScoringFor(input, envelope, settled),
+        reportOutcome,
+        origin,
+      );
+      const report = reportOutcome?.doc ?? null;
       const appliedModel = servedModel(session);
       const tokenUsage = deepTokenUsage(
         sessionUsageStats(parentSession),
@@ -2341,7 +2409,7 @@ async function runReportSeatFor(
   signal: AbortSignal,
   usage: SubagentUsageSource[] = [],
   onEmpty?: (reason: ReportSeatEmptyReason) => void,
-): Promise<ReportDoc | null> {
+): Promise<ReportSeatOutcome | null> {
   const eligibility = reportEligibility(input, envelope, signal);
   if (!eligibility.ok) return null;
   return runReportSeat({
@@ -2668,13 +2736,17 @@ export const ompAgentRuntime: AgentRuntime = {
         outputs.map((output) => output.coverage_notes),
         isNonBlankString,
       );
-      const truncatedScopes = uniqueStrings(
-        outputs.map((output) => output.truncated_scopes),
-        isSingleLineFact,
+      const truncatedScopes = filterTruncatedScopes(
+        uniqueStrings(
+          outputs.map((output) => output.truncated_scopes),
+          isSingleLineFact,
+        ),
       );
       const scoring = buildScoringSignals({
         level: input.level,
         reconFacts: input.reconFacts,
+        prChangedPaths: input.prChangedPaths,
+        ciStatus: input.ciStatus,
         coverage,
         truncatedScopes,
         prContext: input.prContext,
@@ -2703,7 +2775,7 @@ export const ompAgentRuntime: AgentRuntime = {
         const detail = gate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
         throw new Error(`synthesized review failed mstar.review/v1 validation: ${detail}`);
       }
-      const report = await tracedReportSeatFor(
+      const reportOutcome = await tracedReportSeatFor(
         input,
         async () => toolSession,
         envelope,
@@ -2711,6 +2783,13 @@ export const ompAgentRuntime: AgentRuntime = {
         composeSignal(teardown, input),
         reportSingles,
       );
+      const finalEnvelope = resynthesizeAfterReport(
+        envelope,
+        input,
+        { ...scoring, coverage },
+        reportOutcome,
+      );
+      const report = reportOutcome?.doc ?? null;
       const served = new Set<string>();
       for (const { id } of seats) {
         const applied = servedBySeat.get(id);
@@ -2718,7 +2797,7 @@ export const ompAgentRuntime: AgentRuntime = {
       }
       const appliedModel = served.size === 1 ? [...served][0]! : undefined;
       return {
-        envelope,
+        envelope: finalEnvelope,
         ...(coverage === undefined ? {} : { coverage }),
         recheck: settled?.doc ?? null,
         ...(settled !== null ? { recheckStatus: settled.status } : {}),

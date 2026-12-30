@@ -1,5 +1,5 @@
 
-import type { CustomProviderDeclaration, ReviewLevel } from "../../packages/shared/src/runtime";
+import type { CiStatus, CustomProviderDeclaration, ReviewLevel } from "../../packages/shared/src/runtime";
 import { APPLIED_MODEL_MAX_CHARS, APPLIED_MODEL_PATH, APPLIED_MODEL_PATTERN } from "../../packages/shared/src/runtime";
 import { validateTokenUsageDoc, type TokenUsageBucket, type TokenUsageDoc } from "../../packages/shared/src/token-usage-wire";
 import type { FailureCode } from "../contracts/failure-codes";
@@ -4104,6 +4104,8 @@ export type RunReviewAttemptInput = {
   recheckInput?: RecheckInput;
   recheckAssignmentMaxBytes?: number;
   prContext?: PrContext;
+  prChangedPaths?: readonly string[];
+  ciStatus?: CiStatus;
   priorFindings?: PriorFinding[];
   contextIncomplete?: boolean;
   observedChangedLines?: number | null;
@@ -4116,6 +4118,8 @@ export type RunReviewAttemptInput = {
     prContext: PrContext | undefined;
     priorFindings?: PriorFinding[];
     reviewPolicy?: ReviewPolicyInput;
+    prChangedPaths?: readonly string[];
+    ciStatus?: CiStatus;
     seats: number | undefined;
     contextIncomplete?: boolean;
   };
@@ -4183,6 +4187,8 @@ function reviewRunLegacyInput(input: RunReviewAttemptInput): RunReviewAttemptInp
           prContext: input.prContext,
           priorFindings: input.priorFindings,
           reviewPolicy: input.reviewPolicy,
+          ...(input.prChangedPaths === undefined ? {} : { prChangedPaths: input.prChangedPaths }),
+          ...(input.ciStatus === undefined ? {} : { ciStatus: input.ciStatus }),
           seats: input.seats,
           ...(input.contextIncomplete === true ? { contextIncomplete: true } : {}),
         }
@@ -4447,6 +4453,8 @@ export async function launchReviewRunner(
       ...(legacyInput?.prContext !== undefined ? { prContext: legacyInput.prContext } : {}),
       ...priorFindingsSnapshotField(legacyInput?.priorFindings, [token, ...progress.secretValues]),
       ...(legacyInput?.reviewPolicy !== undefined ? { reviewPolicy: legacyInput.reviewPolicy } : {}),
+      ...(legacyInput?.prChangedPaths !== undefined ? { prChangedPaths: legacyInput.prChangedPaths } : {}),
+      ...(legacyInput?.ciStatus !== undefined ? { ciStatus: legacyInput.ciStatus } : {}),
       ...(legacyInput?.seats !== undefined ? { seats: legacyInput.seats } : {}),
       ...(legacyInput?.contextIncomplete === true ? { contextIncomplete: true } : {}),
     };

@@ -36,6 +36,73 @@ export const REPORT_OUTPUT_SCHEMA = {
   },
 } as const;
 
+export type UnmetAcEntry = {
+  unsafeToShip: boolean;
+  surface?: "implementation" | "tests" | "docs";
+};
+
+/** Internal schema: only linked issues with an explicit AC checklist may carry `unmetAc`. */
+function reportOutputSchema(allowUnmetAc: boolean): Record<string, unknown> {
+  if (!allowUnmetAc) return REPORT_OUTPUT_SCHEMA as unknown as Record<string, unknown>;
+  return {
+    ...REPORT_OUTPUT_SCHEMA,
+    properties: {
+      ...REPORT_OUTPUT_SCHEMA.properties,
+      unmetAc: {
+        type: "array",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["unsafeToShip"],
+          properties: {
+            unsafeToShip: { type: "boolean" },
+            surface: { type: "string", enum: ["implementation", "tests", "docs"] },
+          },
+        },
+      },
+    },
+  };
+}
+
+const UNMET_AC_SURFACES: Record<string, true> = { implementation: true, tests: true, docs: true };
+
+function validateUnmetAc(value: unknown): { ok: true; entries: UnmetAcEntry[] } | { ok: false } {
+  if (!Array.isArray(value)) return { ok: false };
+  const entries: UnmetAcEntry[] = [];
+  for (const entry of value) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return { ok: false };
+    const record = entry as Record<string, unknown>;
+    if (typeof record.unsafeToShip !== "boolean") return { ok: false };
+    if (record.surface !== undefined) {
+      if (typeof record.surface !== "string" || UNMET_AC_SURFACES[record.surface] !== true) return { ok: false };
+      entries.push({ unsafeToShip: record.unsafeToShip, surface: record.surface as UnmetAcEntry["surface"] });
+      continue;
+    }
+    entries.push({ unsafeToShip: record.unsafeToShip });
+  }
+  return { ok: true, entries };
+}
+
+/**
+ * Deterministic AC-checklist detection: a linked issue only activates
+ * `spec_alignment` when it carries explicit acceptance-criteria structure.
+ */
+export function hasExplicitAcceptanceCriteria(prContext: PrContext | undefined): boolean {
+  if (prContext === undefined || prContext.issues.length === 0) return false;
+  const heading =
+    /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?(?:acceptance\s+(?:criteria|checklist)|ac\s+checklist|acs?)(?:\*\*|__)?\s*:?\s*(?:\*\*|__)?\s*$/i;
+  const checkbox = /^\s*[-*+]\s+\[[ xX]\]\s+\S/;
+  const acItem =
+    /^\s*(?:[-*+]\s+(?:\w+\s+)?|\d+[.)]\s+)?(?:\*\*|__)?(?:AC[-_ ]?\d+\b|acceptance\s+criterion\b)/i;
+  return prContext.issues.some((issue) => {
+    const lines = `${issue.title}\n${issue.body}`.split(/\r?\n/);
+    const hasChecklistItem = lines.some((line) => checkbox.test(line) || acItem.test(line));
+    if (hasChecklistItem) return true;
+    const hasHeading = lines.some((line) => heading.test(line) || /^\s*(?:\*\*|__)?acceptance\s+criteria(?:\*\*|__)?\s*:/i.test(line));
+    return hasHeading && lines.some((line) => /^\s*(?:[-*+]|\d+[.)])\s+\S/.test(line));
+  });
+}
+
 /**
  * Why `runReportSeat` produced no document when it did not throw. The caller
  * maps these to distinct terminal stages: `budget`/`aborted` are cancellations
@@ -65,6 +132,7 @@ export function reportAssignment(input: {
   revalidated: string;
   prContext: PrContext;
   outputLanguage?: Exclude<ReviewOutputLanguage, "auto">;
+  allowUnmetAc?: boolean;
 }): string {
   const languagePrompt =
     input.outputLanguage === undefined ? "" : reviewOutputLanguagePrompt(input.outputLanguage);
@@ -111,6 +179,14 @@ export function reportAssignment(input: {
     `- Stay inside the character budgets: ${REPORT_FIELD_BUDGETS}. An`,
     "  over-budget document is rejected whole.",
   ];
+  if (input.allowUnmetAc === true) {
+    parts.push(
+      "- `unmetAc`: optional array of leftover acceptance criteria the PR does NOT satisfy (not met, not cut),",
+      "  each `{ \"unsafeToShip\": boolean, \"surface\": \"implementation\" | \"tests\" | \"docs\" }`.",
+      "  Omit the key entirely when every linked acceptance criterion is met or cut; a docs/tests-only gap",
+      "  must set `surface` and is never unsafe to ship.",
+    );
+  }
   if (languagePrompt !== "") parts.push("", languagePrompt);
   return parts.join("\n");
 }
@@ -174,6 +250,8 @@ function structuredData(result: Awaited<ReturnType<typeof runStructuredSubagent>
  * the envelope reached stdout). An aborted child settles as a result with no
  * payload, so the abort is read from the signal, never inferred from the error.
  */
+export type ReportSeatOutcome = { doc: ReportDoc; unmetAc?: UnmetAcEntry[] };
+
 export async function runReportSeat(input: {
   session: ToolSession;
   envelopeJson: string;
@@ -186,7 +264,8 @@ export async function runReportSeat(input: {
   signal?: AbortSignal;
   usage?: SubagentUsageSource[];
   onEmpty?: (reason: ReportSeatEmptyReason) => void;
-}): Promise<ReportDoc | null> {
+  runSeat?: typeof runStructuredSubagent;
+}): Promise<ReportSeatOutcome | null> {
   const external = input.signal ?? new AbortController().signal;
   if (external.aborted) {
     logRunnerEvent({ event: "report_seat_aborted" });
@@ -207,10 +286,12 @@ export async function runReportSeat(input: {
     timedOut = true;
     controller.abort();
   }, maxRuntimeMs);
+  const allowUnmetAc = hasExplicitAcceptanceCriteria(input.prContext);
+  const runSeat = input.runSeat ?? runStructuredSubagent;
   let data: unknown;
   let result: Awaited<ReturnType<typeof runStructuredSubagent>>;
   try {
-    result = await runStructuredSubagent({
+    result = await runSeat({
       session: input.session,
       invocationKind: "task",
       assignment: reportAssignment({
@@ -218,10 +299,11 @@ export async function runReportSeat(input: {
         revalidated: input.revalidated,
         prContext: input.prContext,
         ...(input.outputLanguage === undefined ? {} : { outputLanguage: input.outputLanguage }),
+        ...(allowUnmetAc ? { allowUnmetAc: true } : {}),
       }),
       agent: "mstar-review-seat",
       model: input.model,
-      outputSchema: REPORT_OUTPUT_SCHEMA,
+      outputSchema: reportOutputSchema(allowUnmetAc),
       schemaMode: "strict",
       enableLsp: false,
       enableIrc: false,
@@ -262,10 +344,26 @@ export async function runReportSeat(input: {
     input.onEmpty?.("no-document");
     return null;
   }
+  let unmetAc: UnmetAcEntry[] | undefined;
+  let reportData = data;
+  if (allowUnmetAc && data !== null && typeof data === "object" && !Array.isArray(data)) {
+    const record = data as Record<string, unknown>;
+    if (Object.hasOwn(record, "unmetAc")) {
+      const validated = validateUnmetAc(record.unmetAc);
+      if (!validated.ok) {
+        logRunnerEvent({ event: "report_seat_failed", error: "report document failed validation: malformed unmetAc" });
+        input.onEmpty?.("no-document");
+        return null;
+      }
+      unmetAc = validated.entries;
+      const { unmetAc: _stripped, ...rest } = record;
+      reportData = rest;
+    }
+  }
   const bound =
-    data !== null && typeof data === "object"
-      ? { ...(data as Record<string, unknown>), headSha: input.headSha }
-      : data;
+    reportData !== null && typeof reportData === "object"
+      ? { ...(reportData as Record<string, unknown>), headSha: input.headSha }
+      : reportData;
   const gate = validateReportDoc(bound);
   if (!gate.ok) {
     logRunnerEvent({
@@ -275,5 +373,5 @@ export async function runReportSeat(input: {
     input.onEmpty?.("no-document");
     return null;
   }
-  return gate.doc;
+  return { doc: gate.doc, ...(unmetAc === undefined ? {} : { unmetAc }) };
 }
