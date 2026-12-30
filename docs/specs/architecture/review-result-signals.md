@@ -193,6 +193,72 @@ conditions, with no row and no audit entry. The three numeric values drive the
 sender; the two instants drive the backfill window. `webhookTimeoutMs` remains the
 sweep's existing POST bound.
 
+### Scoring V2 runner signals
+
+Owner modules: `src/pipeline/ci-status.ts`,
+`src/pipeline/review-attempt-execution.ts`, `src/pipeline/review-attempt.ts`,
+`packages/runner/src/runner.ts`, `packages/runner/src/runtime-omp.ts`,
+`packages/runner/src/report.ts`, `packages/runner/src/finding-grounding.ts`,
+`packages/shared/src/runtime.ts`, `src/pipeline/comment.ts`.
+
+- **Engine pin:** `@mstar-harness/engine` is pinned to `7.0.0-rc.7` in the
+  Worker and runner manifests, and the sandbox image clones the matching
+  `mstar-harness` ref `f6328026d9052135f645d5e53da5908c141dbc29` (the image
+  input fingerprint in `src/contracts/sandbox-images.ts` moves with it).
+- **Non-self `ciStatus`:** collected Worker-side during `prepare` through the
+  existing `review-write` installation grant (`ReviewCommenter.getCiStatus` →
+  `fetchCiStatus`) with zero new sandbox steps. Only Inspector's own review
+  Check Run is excluded (`name === CHECK_NAME`, matching `githubAppId` when
+  known); third-party Apps are never excluded. Classification: any
+  `failure` / `timed_out` / `action_required` / `startup_failure` run yields
+  `failing` (ahead of pending); else any non-completed run yields `pending`;
+  else any `success` yields `green`; else `none`. `cancelled` (also
+  `skipped` / `neutral`) is never failing. The combined commit-status endpoint
+  is consulted only when GitHub returns no Check Runs. Missing token/head,
+  network/timeout, non-200 or malformed responses fail open to `none`; a CI
+  read fault never fails the review.
+- **Full-PR `prChangedPaths`:** collected in the same `prepare` diff/numstat
+  capture without a new sandbox step. When the full PR diff fits the existing
+  2 MiB bounded read, `parseFullDiffChangedPaths` extracts every changed path
+  in memory (renames/copies, binary and mode-only records, C-quoted/octal
+  paths, deletions). On >2 MiB overflow, incremental rounds union the bounded
+  diff-prefix paths with expanded `git diff --numstat` paths; a round with no
+  prior base uses numstat paths alone, including `{old => new}` rename
+  expansion. Paths are sanitized (trimmed, single-line, deduplicated, at most
+  500 chars and 2000 entries). Both fields hydrate from `PreparedAttempt`
+  through the R2 snapshot / `decodeWorkflowInput` and runner input
+  (`RunnerInputJson` / `parseRunnerInput` / `hydrateArtifact`) into
+  `AgentRuntimeRunInput`; legacy snapshots without them stay valid.
+- **`buildScoringSignals`:** drives `changedPaths` and `hasExecutableChanges`
+  from `prChangedPaths` when non-empty (falling back to executable recon-fact
+  changed files), never from the increment diff alone; it also emits
+  `ciStatus`, `hasSpec`, `truncatedScopes`, `changeSize`, revalidation
+  closure/leftover counts, `contextIncomplete` and `incomplete`.
+- **`hasSpec`:** true only when a linked issue carries explicit
+  acceptance-criteria structure — an AC heading plus a list item, a
+  `- [ ]`/`- [x]` checkbox, or an `AC<N>` / `Acceptance criterion` line; a
+  plain bullet list yields `hasSpec: false`.
+- **Optional internal `unmetAc`:** when `hasSpec` is true, the report seat may
+  additionally return `unmetAc: [{ unsafeToShip: boolean, surface?:
+  "implementation" | "tests" | "docs" }]` (internal schema only; validated,
+  then stripped from the `mstar.report/v1` document). After the report
+  settles, `resynthesizeAfterReport` re-runs `synthesizeReview` with the base
+  signals, `hasSpec` and `unmetAc` to recompute `spec_alignment` on both the
+  quick/default and deep paths (preserving a non-derivable deep parent
+  verdict). A report failure or malformed `unmetAc` keeps the pre-report
+  envelope and never fails the review.
+- **Filtered `truncated_scopes`:** the engine's `filterTruncatedScopes` drops
+  blank entries and negative/benign disclaimers (for example `none`,
+  `No truncated scopes.`, `all changed files were read in full`) while keeping
+  real truncated paths/exceptions; it applies at envelope normalization,
+  finding-grounding passthrough, quick aggregation, deep scoring and
+  recompute/filter synthesis.
+- **Native `sinceSha`:** Gate Card V1.1 passes the prior reviewed base natively
+  to `renderReviewMarkdown` via `RenderReviewMarkdownOptions.sinceSha`; the
+  Inspector post-processing splice is removed while layout, markers, budget
+  clamp and anti-injection stay unchanged (details in
+  [github-review-comment-mapping.md](github-review-comment-mapping.md)).
+
 ## Compatibility
 
 - **Old Inspector, new schema** — pre-0167 inserts omit `app_version` → `NULL` →

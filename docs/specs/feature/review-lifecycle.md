@@ -1145,7 +1145,8 @@ decision is bound to the bytes it approved: the snapshot is stored as the attemp
 before the charge and the decision records its digest, head, measured bytes and effective limit, so a
 rebuilt snapshot that differs in size or content never inherits the admission — the stored artifact is
 what the paid step runs on, and that artifact IS the FULL prepared input (report context, target bodies,
-recheck targets and evidence): nothing is truncated or projected to fit. The prepare step hands its
+recheck targets and evidence, full-PR changed paths and head CI status): nothing is truncated or
+projected to fit. The prepare step hands its
 successor only a reference (attempt, head, bytes, digest); the paid step resolves the full artifact
 from D1, and an input whose full form exceeds the bound is a DETERMINISTIC refusal
 (`review.input.oversized`) rather than a degraded projection — there is no compact fallback, no
