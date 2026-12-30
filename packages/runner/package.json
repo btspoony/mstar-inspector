@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@mstar-harness/engine": "7.0.0-rc.3",
+    "@mstar-harness/engine": "7.0.0-rc.7",
     "@oh-my-pi/pi-coding-agent": "19.9.0"
   }
 }

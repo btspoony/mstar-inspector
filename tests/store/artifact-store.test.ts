@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { ArtifactKind } from "@mstar-harness/engine/workflow";
+import type { ArtifactKind } from "@mstar-harness/engine/run";
 import type { MstarReviewFinding, MstarReviewV1 } from "@mstar-harness/engine/review-qc";
 import {
   createArtifactStore,

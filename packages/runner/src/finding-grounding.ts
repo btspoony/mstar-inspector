@@ -12,6 +12,7 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import {
+  filterTruncatedScopes,
   synthesizeReview,
   type MstarReviewFinding,
   type MstarReviewV1,
@@ -821,10 +822,12 @@ function validCoverageFields(
   const out: Pick<MstarReviewV1, "coverage_notes" | "truncated_scopes"> = {};
   const notes = envelope.coverage_notes?.filter((entry) => typeof entry === "string" && entry.trim() !== "");
   if (notes !== undefined && notes.length > 0) out.coverage_notes = notes;
-  const scopes = envelope.truncated_scopes?.filter(
-    (entry) => typeof entry === "string" && entry.trim() !== "" && !/[\r\n]/.test(entry),
+  const scopes = filterTruncatedScopes(
+    envelope.truncated_scopes?.filter(
+      (entry) => typeof entry === "string" && entry.trim() !== "" && !/[\r\n]/.test(entry),
+    ) ?? [],
   );
-  if (scopes !== undefined && scopes.length > 0) out.truncated_scopes = scopes;
+  if (scopes.length > 0) out.truncated_scopes = scopes;
   return out;
 }
 

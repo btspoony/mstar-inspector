@@ -104,11 +104,13 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AuthStorage, ModelRegistry } from "@oh-my-pi/pi-coding-agent";
 import {
+  isCiStatus,
   isReviewLevel,
   REVIEW_LEVELS,
   type AgentRuntime,
   type AgentRuntimeRunInput,
   type CapabilityHost,
+  type CiStatus,
   type CustomProviderDeclaration,
   type CustomProviderModelMeta,
   type CustomProviderModelsMeta,
@@ -277,6 +279,8 @@ export type RunnerInputJson = {
   outerDeadlineEpochMs?: number;
   seats?: number;
   prContext?: PrContext;
+  prChangedPaths?: readonly string[];
+  ciStatus?: CiStatus;
   priorFindings?: PriorFinding[];
   reviewPolicy?: ReviewPolicyInput;
   contextIncomplete?: boolean;
@@ -505,6 +509,23 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
       return { number: issue.number, title: issue.title, body: issue.body };
     });
     input.prContext = { prBody: prContext.prBody, issues };
+  }
+  if (record.prChangedPaths !== undefined) {
+    if (
+      !Array.isArray(record.prChangedPaths) ||
+      record.prChangedPaths.some(
+        (path) => typeof path !== "string" || path.trim() === "" || /[\r\n]/.test(path),
+      )
+    ) {
+      throw new Error("input JSON field `prChangedPaths` must be an array of single-line non-blank strings when present");
+    }
+    input.prChangedPaths = record.prChangedPaths;
+  }
+  if (record.ciStatus !== undefined) {
+    if (!isCiStatus(record.ciStatus)) {
+      throw new Error("input JSON field `ciStatus` must be one of green | failing | pending | none when present");
+    }
+    input.ciStatus = record.ciStatus;
   }
   if (record.contextIncomplete !== undefined) {
     if (typeof record.contextIncomplete !== "boolean") {
@@ -1015,6 +1036,8 @@ type StoredSnapshot = {
     recheckInput?: unknown;
     recheckAssignmentMaxBytes?: unknown;
     prContext?: unknown;
+    prChangedPaths?: unknown;
+    ciStatus?: unknown;
     priorFindings?: unknown;
     reviewPolicy?: unknown;
     captureFailed?: unknown;
@@ -1111,6 +1134,23 @@ export async function hydrateArtifact(input: RunnerInputJson): Promise<void> {
       input.recheckAssignmentMaxBytes = prepared.recheckAssignmentMaxBytes as number;
     }
     if (prepared.prContext !== undefined) input.prContext = prepared.prContext as PrContext;
+    if (prepared.prChangedPaths !== undefined) {
+      if (
+        !Array.isArray(prepared.prChangedPaths) ||
+        prepared.prChangedPaths.some(
+          (path) => typeof path !== "string" || path.trim() === "" || /[\r\n]/.test(path),
+        )
+      ) {
+        throw new Error("the stored review input carries malformed prChangedPaths");
+      }
+      input.prChangedPaths = prepared.prChangedPaths as string[];
+    }
+    if (prepared.ciStatus !== undefined) {
+      if (!isCiStatus(prepared.ciStatus)) {
+        throw new Error("the stored review input carries a malformed ciStatus");
+      }
+      input.ciStatus = prepared.ciStatus;
+    }
     if (prepared.captureFailed === true || prepared.pendingApplyFailed === true) input.contextIncomplete = true;
     if (prepared.priorFindings !== undefined) {
       const priorFindings = validatePriorFindings(prepared.priorFindings);
@@ -1650,6 +1690,8 @@ export async function main(
           ? { outerDeadlineEpochMs: json.outerDeadlineEpochMs }
           : {}),
         ...(json.prContext !== undefined ? { prContext: json.prContext } : {}),
+        ...(json.prChangedPaths !== undefined ? { prChangedPaths: json.prChangedPaths } : {}),
+        ...(json.ciStatus !== undefined ? { ciStatus: json.ciStatus } : {}),
         ...(json.priorFindings !== undefined ? { priorFindings: json.priorFindings } : {}),
         ...(json.reviewPolicy !== undefined ? { reviewPolicy: json.reviewPolicy } : {}),
         ...(json.contextIncomplete === true ? { contextIncomplete: true } : {}),

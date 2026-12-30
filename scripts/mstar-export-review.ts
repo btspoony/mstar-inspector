@@ -23,7 +23,7 @@ import {
   loadStoreModule,
   resolveArtifactPath,
   type ArtifactStore,
-} from "@mstar-harness/engine/workflow";
+} from "@mstar-harness/engine/run";
 import { resolveHarnessDir } from "@mstar-harness/engine/kernel";
 import { validateMstarReviewV1 } from "@mstar-harness/engine/review-qc";
 

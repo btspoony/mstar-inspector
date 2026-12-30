@@ -7,7 +7,7 @@ import {
   type ArtifactDoc,
   type ArtifactRef,
   type ArtifactStore,
-} from "@mstar-harness/engine/workflow";
+} from "@mstar-harness/engine/run";
 import { manualRerunIdemKey, type IdempotencyKey } from "../contracts/idem";
 import { OMP_SANDBOX_IMAGE_PINS } from "../contracts/sandbox-images";
 import type { D1Like, ReviewRow } from "./types";
