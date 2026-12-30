@@ -1,0 +1,8 @@
+---
+category: Changed
+---
+
+- **Engine pin upgrade and `gatePassed` parity:** upgraded the pinned `@mstar-harness/engine` and `@mstar-harness/cli` to `7.0.0-rc.9` across the Package, runner, sandbox CLI, runtime contract and sandbox image surfaces, with the `# image-inputs:` fingerprint refreshed by `bun scripts/check-image-inputs.ts --base origin/main --write`. Prepared attempts now derive the effective Check gate (`reviewGate`) from the workspace defaults already read by `getForExecution`, with zero extra D1 queries, and publish passes caller-computed `gatePassed` (`evaluateReviewGate(...).pass`) into `renderReviewMarkdown` / `renderVerdictHead` so the Gate Card header matches the Check Run outcome. The rc.9 Override Invariant keeps `needs fixes`, `blocked` and `incomplete` reviews from ever rendering `Gate <floor> passed`, `gatePassed: false` suppresses `passed` on a floor-meeting `ship it`, and legacy in-flight snapshots without `reviewGate` omit `gatePassed` so the engine falls back to its built-in Override Invariant and score floor.
+
+<!-- CN -->
+- **引擎版本升级与 `gatePassed` 一致性：** 将 `@mstar-harness/engine` 与 `@mstar-harness/cli` 的锁定版本升级到 `7.0.0-rc.9`，覆盖 Package、runner、沙箱 CLI、运行时契约与沙箱镜像等固定版本的位置，`# image-inputs:` 指纹由 `bun scripts/check-image-inputs.ts --base origin/main --write` 刷新。准备阶段现在直接从 `getForExecution` 已读取的工作区默认值推导生效的 Check 门禁（`reviewGate`），不新增任何 D1 查询；发布时把调用方计算的 `gatePassed`（`evaluateReviewGate(...).pass`）传入 `renderReviewMarkdown` / `renderVerdictHead`，使 Gate Card 头部与 Check Run 结论一致。rc.9 的 Override Invariant 保证 `needs fixes`、`blocked`、`incomplete` 永不会渲染 `Gate <floor> passed`，`gatePassed: false` 会抑制分数达标 `ship it` 上的 `passed`，而缺少 `reviewGate` 的旧版在途快照会省略 `gatePassed`，由引擎回退到内置 Override Invariant 与分数门槛。
