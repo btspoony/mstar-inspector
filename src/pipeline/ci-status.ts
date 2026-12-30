@@ -18,12 +18,14 @@ export type CheckRunLike = {
 };
 
 export const DEFAULT_CI_STATUS_TIMEOUT_MS = 2_500;
+/** Tail margin kept after a worst-case CI timeout for base-rules fetch and budget anchoring. */
+export const CI_STATUS_BUDGET_RESERVE_MS = DEFAULT_CI_STATUS_TIMEOUT_MS;
 
-/** The prepare CI-status fetch window: the default cap, narrowed to the runner cutoff still ahead. */
+/** The prepare CI-status fetch window: the default cap, narrowed to the runner cutoff still ahead minus the tail reserve. */
 export function ciStatusTimeoutMs(runnerCutoffMs: number, now = Date.now()): number {
-  const remaining = runnerCutoffMs - now;
-  if (remaining <= 0) return 0;
-  return Math.min(DEFAULT_CI_STATUS_TIMEOUT_MS, remaining);
+  const available = runnerCutoffMs - now - CI_STATUS_BUDGET_RESERVE_MS;
+  if (available <= 0) return 0;
+  return Math.min(DEFAULT_CI_STATUS_TIMEOUT_MS, available);
 }
 
 /**

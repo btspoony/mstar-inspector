@@ -531,7 +531,7 @@ describe("prepareAttempt", () => {
     expect(h.sandbox.calls.filter((call) => h.sandbox.gitOps.get(call.cmd) === "clone")).toHaveLength(1);
   });
 
-  test("prepare caps getCiStatus at the remaining runner cutoff", async () => {
+  test("prepare caps getCiStatus at the remaining runner cutoff minus the tail reserve", async () => {
     const { deps } = await makeDeps();
     const payload = makePayload();
     registerGitOpsCommands(h.sandbox, payload);
@@ -549,15 +549,46 @@ describe("prepareAttempt", () => {
       const runnerCutoff = ref.deadlineMs - attemptPostRunnerReserveMs(null);
       h.fakeSandbox.runCommand = async (cmd, opts) => {
         if (cmd === prBody) {
-          clock.now = runnerCutoff - 1_200;
+          clock.now = runnerCutoff - 4_000;
           return { stdout: JSON.stringify({ body: "" }), stderr: "", exitCode: 0 };
         }
         return originalRun(cmd, opts);
       };
       const step = await prepareAttempt(deps, ref);
       if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
-      expect(ciCalls).toEqual([{ timeoutMs: 1_200 }]);
+      expect(ciCalls).toEqual([{ timeoutMs: 1_500 }]);
       expect(step.prepared.ciStatus).toBe("green");
+    });
+  });
+
+  test("a CI fetch that burns its timeout still leaves prepare able to anchor the runner budget", async () => {
+    const { deps } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const prBody = prBodyCommand(TEST_OWNER, TEST_REPO, TEST_PR_NUMBER);
+    const originalRun = h.fakeSandbox.runCommand;
+    let ciTimeoutMs = 0;
+
+    await withFrozenClock(async (clock) => {
+      h.fakeCommenter.getCiStatus = async (input) => {
+        ciTimeoutMs = input.timeoutMs ?? 0;
+        clock.now += ciTimeoutMs;
+        return "none";
+      };
+      const ref = makeRef(payload);
+      const runnerCutoff = ref.deadlineMs - attemptPostRunnerReserveMs(null);
+      h.fakeSandbox.runCommand = async (cmd, opts) => {
+        if (cmd === prBody) {
+          clock.now = runnerCutoff - 4_000;
+          return { stdout: JSON.stringify({ body: "" }), stderr: "", exitCode: 0 };
+        }
+        return originalRun(cmd, opts);
+      };
+      const step = await prepareAttempt(deps, ref);
+      if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+      expect(ciTimeoutMs).toBe(1_500);
+      expect(step.prepared.ciStatus).toBe("none");
     });
   });
 

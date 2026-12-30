@@ -23,9 +23,10 @@ function run(overrides: Partial<CheckRunLike> = {}): CheckRunLike {
 }
 
 describe("ciStatusTimeoutMs", () => {
-  test("caps at the default window and returns zero once the runner cutoff is spent", () => {
+  test("caps at the default window minus the tail reserve and returns zero once it is spent", () => {
     expect(ciStatusTimeoutMs(10_000, 0)).toBe(DEFAULT_CI_STATUS_TIMEOUT_MS);
-    expect(ciStatusTimeoutMs(10_000, 8_800)).toBe(1_200);
+    expect(ciStatusTimeoutMs(10_000, 6_000)).toBe(1_500);
+    expect(ciStatusTimeoutMs(10_000, 7_500)).toBe(0);
     expect(ciStatusTimeoutMs(10_000, 10_000)).toBe(0);
     expect(ciStatusTimeoutMs(10_000, 12_000)).toBe(0);
   });
