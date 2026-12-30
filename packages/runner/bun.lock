@@ -5,7 +5,7 @@
     "": {
       "name": "@mstar-inspector/runner",
       "dependencies": {
-        "@mstar-harness/engine": "7.0.0-rc.10",
+        "@mstar-harness/engine": "7.0.0",
         "@oh-my-pi/pi-coding-agent": "19.9.0",
       },
     },
@@ -19,7 +19,7 @@
 
     "@babel/types": ["@babel/types@8.1.8", "", { "dependencies": { "@babel/helper-string-parser": "^8.1.8", "@babel/helper-validator-identifier": "^8.1.8" } }, "sha512-w3mTVpalNxUkJYefGAdlRZv+58cxy/DbyR1/78a98hZosWRkGxWGy4Kj4kuMxB0N25vOrKo26G1TU4N+43Loqw=="],
 
-    "@mstar-harness/engine": ["@mstar-harness/engine@7.0.0-rc.10", "", { "dependencies": { "github-slugger": "^2.0.0", "hast-util-from-html": "^2.1.0", "mdast-util-from-markdown": "^2.0.3", "mdast-util-gfm": "^3.1.0", "mdast-util-to-string": "^4.0.0", "micromark-extension-gfm": "^3.0.0", "yaml": "^2.8.1", "zod": "^4.4.3" } }, "sha512-OJUOuhBbOz86o8QhciP1/MnG4nZmyGeNfZN4JPUyINPlgFwGpRoOidBFXPKe+UCu9twnqqckvQ6mDbew4nE1hw=="],
+    "@mstar-harness/engine": ["@mstar-harness/engine@7.0.0", "", { "dependencies": { "github-slugger": "^2.0.0", "hast-util-from-html": "^2.1.0", "mdast-util-from-markdown": "^2.0.3", "mdast-util-gfm": "^3.1.0", "mdast-util-to-string": "^4.0.0", "micromark-extension-gfm": "^3.0.0", "yaml": "^2.8.1", "zod": "^4.4.3" } }, "sha512-YK8M4NIyndNSwfsr24laM7nigBHCfweXrr7wVw/+hCCfd0cshtGvxymgXbcxp12JT5fUXGfVKAxmPQqL1f30pg=="],
 
     "@oh-my-pi/omp-stats": ["@oh-my-pi/omp-stats@19.9.0", "", { "dependencies": { "@oh-my-pi/pi-ai": "19.9.0", "@oh-my-pi/pi-catalog": "19.9.0", "@oh-my-pi/pi-utils": "19.9.0", "lucide-react": "^1.79.0", "react": "19.3.1", "react-dom": "19.3.1" }, "bin": { "omp-stats": "src/index.ts" } }, "sha512-TIs8wlTBVmAvcoUdH2E+4sj6hQh4OlWdJUbBCs6mxThze98C5CvJFK7xcmbFzHcNeVJjOV0+lAp1g/WDWXH2gQ=="],
 
