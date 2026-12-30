@@ -42,6 +42,13 @@ export function classifyCheckRuns(runs: readonly CheckRunLike[]): CiStatus {
   return "none";
 }
 
+function isCheckRunEntry(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const entry = value as Record<string, unknown>;
+  if (typeof entry.name !== "string" || typeof entry.status !== "string") return false;
+  return entry.conclusion === null || entry.conclusion === undefined || typeof entry.conclusion === "string";
+}
+
 /** Exclude only this App's own review Check Run; never third-party apps. */
 export function isSelfCheckRun(run: CheckRunLike, githubAppId?: number): boolean {
   if (run.name !== CHECK_NAME) return false;
@@ -83,6 +90,7 @@ export async function fetchCiStatus(input: FetchCiStatusInput): Promise<CiStatus
   };
   const base = `https://api.github.com/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}`;
   const timeoutMs = input.timeoutMs ?? DEFAULT_CI_STATUS_TIMEOUT_MS;
+  if (timeoutMs <= 0) return "none";
   try {
     const response = await fetchImpl(
       `${base}/commits/${encodeURIComponent(input.headSha)}/check-runs?filter=latest&per_page=100`,
@@ -93,6 +101,7 @@ export async function fetchCiStatus(input: FetchCiStatusInput): Promise<CiStatus
     if (typeof body !== "object" || body === null || !("check_runs" in body)) return "none";
     const runs = body.check_runs;
     if (!Array.isArray(runs)) return "none";
+    if (!runs.every(isCheckRunEntry)) return "none";
     if (runs.length === 0) {
       const statusResponse = await fetchImpl(
         `${base}/commits/${encodeURIComponent(input.headSha)}/status?per_page=100`,

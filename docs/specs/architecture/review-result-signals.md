@@ -204,7 +204,8 @@ Owner modules: `src/pipeline/ci-status.ts`,
 - **Engine pin:** `@mstar-harness/engine` is pinned to `7.0.0-rc.7` in the
   Worker and runner manifests, and the sandbox image clones the matching
   `mstar-harness` ref `f6328026d9052135f645d5e53da5908c141dbc29` (the image
-  input fingerprint in `src/contracts/sandbox-images.ts` moves with it).
+  input fingerprint is the `# image-inputs:` line in `sandbox-image/Dockerfile`;
+  the version/`harnessRef` pins in `src/contracts/sandbox-images.ts` move with it).
 - **Non-self `ciStatus`:** collected Worker-side during `prepare` through the
   existing `review-write` installation grant (`ReviewCommenter.getCiStatus` →
   `fetchCiStatus`) with zero new sandbox steps. Only Inspector's own review

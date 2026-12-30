@@ -1415,6 +1415,7 @@ export type ReviewCommenter = {
     scope: Scope;
     headSha: string;
     githubAppId?: number;
+    timeoutMs?: number;
   }): Promise<CiStatus>;
 };
 /**
@@ -3121,8 +3122,10 @@ export function createReviewCommenter(env: CommenterEnv, options?: ReviewComment
       return listDiscussionWithOctokit(octokit as unknown as GraphqlOctokit, input);
     },
     async getCiStatus(input) {
+      const timeoutMs = input.timeoutMs ?? DEFAULT_CI_STATUS_TIMEOUT_MS;
+      if (timeoutMs <= 0) return "none";
       const { promise: timeout, resolve } = Promise.withResolvers<CiStatus>();
-      const timer = setTimeout(() => resolve("none"), DEFAULT_CI_STATUS_TIMEOUT_MS);
+      const timer = setTimeout(() => resolve("none"), timeoutMs);
       const work = (async (): Promise<CiStatus> => {
         try {
           const grant = await mintGrant({
@@ -3137,6 +3140,7 @@ export function createReviewCommenter(env: CommenterEnv, options?: ReviewComment
             token: grant.token,
             ...(input.githubAppId === undefined ? {} : { githubAppId: input.githubAppId }),
             ...(boundedFetch === undefined ? {} : { fetchImpl: boundedFetch }),
+            timeoutMs,
           });
         } catch {
           return "none";

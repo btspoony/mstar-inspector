@@ -3556,6 +3556,23 @@ describe("createReviewCommenter — bounded transport seam + live App identity (
     }
   });
 
+  test("getCiStatus honours a caller timeoutMs and skips fetch when non-positive", async () => {
+    let fetchCalled = false;
+    const commenter = createReviewCommenter(
+      { ...ENV, PRIVATE_KEY: await testAppPem() },
+      {
+        fetchImpl: async () => {
+          fetchCalled = true;
+          return new Response("nope", { status: 500 });
+        },
+      },
+    );
+    expect(
+      await commenter.getCiStatus!({ scope: SCOPE, headSha: "a".repeat(40), timeoutMs: 0 }),
+    ).toBe("none");
+    expect(fetchCalled).toBe(false);
+  });
+
   test("a non-blank answer that is not the expected shape fails closed to null (identity unavailable)", async () => {
     severGlobalFetch();
     const commenter = createReviewCommenter(

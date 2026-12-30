@@ -274,6 +274,7 @@ import {
   type PrContext,
 } from "../../packages/shared/src/report-wire";
 import { isCiStatus, type CiStatus } from "../../packages/shared/src/runtime";
+import { DEFAULT_CI_STATUS_TIMEOUT_MS } from "./ci-status";
 import {
   FAILURE_SUMMARIES,
   REVIEW_HALT_CODES,
@@ -5639,15 +5640,19 @@ async function preparePhase(
     caCertPath,
   );
   let ciStatus: CiStatus = "none";
-  try {
-    ciStatus =
-      (await commenter.getCiStatus?.({
-        scope: lifecycleScope,
-        headSha,
-        githubAppId,
-      })) ?? "none";
-  } catch {
-    ciStatus = "none";
+  const ciBudgetMs = Math.min(DEFAULT_CI_STATUS_TIMEOUT_MS, roundBudget.runnerCutoffMs - Date.now());
+  if (ciBudgetMs > 0) {
+    try {
+      ciStatus =
+        (await commenter.getCiStatus?.({
+          scope: lifecycleScope,
+          headSha,
+          githubAppId,
+          timeoutMs: ciBudgetMs,
+        })) ?? "none";
+    } catch {
+      ciStatus = "none";
+    }
   }
 
   // Bound the whole base-rules fetch to ONE aggregate window before anchoring

@@ -72,6 +72,15 @@ describe("parseFullDiffChangedPaths", () => {
     ].join("\n");
     expect(sanitizeChangedPaths(parseFullDiffChangedPaths(diff))).toEqual(["café.txt"]);
   });
+
+  test("decodes C-quoted \\a, \\b, \\f and \\v escapes", () => {
+    const diff = [
+      'diff --git "a/esc\\a\\b\\f\\v.txt" "b/esc\\a\\b\\f\\v.txt"',
+      "--- /dev/null",
+      '+++ "b/esc\\a\\b\\f\\v.txt"',
+    ].join("\n");
+    expect(sanitizeChangedPaths(parseFullDiffChangedPaths(diff))).toEqual(["esc\u0007\u0008\u000c\u000b.txt"]);
+  });
 });
 
 describe("expandNumstatChangedPaths and sanitizeChangedPaths", () => {

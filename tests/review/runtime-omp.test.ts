@@ -2997,7 +2997,7 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
     seatResults = [{ data: seatRecheckDoc() }, { data: seatPayload() }, { data: seatPayload({ findings: [] }) }];
     const clean = await ompAgentRuntime.runReview({
       ...BASE_INPUT,
-      prContext: { prBody: "", issues: [{ number: 7, title: "Spec", body: "- AC" }] },
+      prContext: { prBody: "", issues: [{ number: 7, title: "Spec", body: "- AC-1" }] },
       recheck: recheckInput(),
     });
     expect(clean.envelope.tally?.confidence).toEqual({ pct: 87, tier: "high" });
@@ -3006,7 +3006,7 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
     seatResults = [{ data: seatRecheckDoc() }, { data: seatPayload() }, { data: seatPayload({ findings: [] }) }];
     const incomplete = await ompAgentRuntime.runReview({
       ...BASE_INPUT,
-      prContext: { prBody: "", issues: [{ number: 7, title: "Spec", body: "- AC" }] },
+      prContext: { prBody: "", issues: [{ number: 7, title: "Spec", body: "- AC-1" }] },
       recheck: recheckInput(),
       contextIncomplete: true,
     });
@@ -4453,6 +4453,11 @@ describe("ompAgentRuntime.runReview — report seat (mstar.report/v1)", () => {
     expect(result.envelope.verdict).toBe("blocked");
     expect(result.envelope.tally?.dimensions?.spec_alignment.applicable).toBe(true);
     expect(result.envelope.tally?.dimensions?.spec_alignment.factors).toContain("unmet-ac-unsafe");
+    const reportSchema = subagentRequests[1]!.outputSchema;
+    expect(reportSchema !== null && typeof reportSchema === "object" && "properties" in reportSchema).toBe(true);
+    if (reportSchema !== null && typeof reportSchema === "object" && "properties" in reportSchema) {
+      expect(reportSchema.properties).toHaveProperty("unmetAc");
+    }
 
     seatResults = [{ data: seatPayload({ findings: [] }) }, { error: "model unavailable" }];
     const spy = spyOn(console, "error").mockImplementation(() => {});

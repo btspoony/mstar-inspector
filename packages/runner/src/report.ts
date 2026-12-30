@@ -89,14 +89,16 @@ function validateUnmetAc(value: unknown): { ok: true; entries: UnmetAcEntry[] } 
  */
 export function hasExplicitAcceptanceCriteria(prContext: PrContext | undefined): boolean {
   if (prContext === undefined || prContext.issues.length === 0) return false;
-  const heading = /^\s*(?:#{1,6}\s*)?(?:\*\*)?(?:acceptance\s+criteria|ac\s+checklist)\b/i;
+  const heading =
+    /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?(?:acceptance\s+(?:criteria|checklist)|ac\s+checklist|acs?)\b(?:\*\*|__)?\s*:?\s*$/i;
   const checkbox = /^\s*[-*+]\s+\[[ xX]\]\s+\S/;
-  const acItem = /^\s*(?:[-*+]\s+(?:\w+\s+)?|\d+[.)]\s+)?(?:AC(?:[-_ ]?\d+)?\b|acceptance\s+criterion\b)/i;
+  const acItem =
+    /^\s*(?:[-*+]\s+(?:\w+\s+)?|\d+[.)]\s+)?(?:\*\*|__)?(?:AC[-_ ]?\d+\b|acceptance\s+criterion\b)/i;
   return prContext.issues.some((issue) => {
     const lines = `${issue.title}\n${issue.body}`.split(/\r?\n/);
     const hasChecklistItem = lines.some((line) => checkbox.test(line) || acItem.test(line));
     if (hasChecklistItem) return true;
-    const hasHeading = lines.some((line) => heading.test(line) || /\bacceptance\s+criteria\b\s*:/i.test(line));
+    const hasHeading = lines.some((line) => heading.test(line) || /^\s*(?:\*\*|__)?acceptance\s+criteria(?:\*\*|__)?\s*:/i.test(line));
     return hasHeading && lines.some((line) => /^\s*(?:[-*+]|\d+[.)])\s+\S/.test(line));
   });
 }
@@ -262,6 +264,7 @@ export async function runReportSeat(input: {
   signal?: AbortSignal;
   usage?: SubagentUsageSource[];
   onEmpty?: (reason: ReportSeatEmptyReason) => void;
+  runSeat?: typeof runStructuredSubagent;
 }): Promise<ReportSeatOutcome | null> {
   const external = input.signal ?? new AbortController().signal;
   if (external.aborted) {
@@ -284,10 +287,11 @@ export async function runReportSeat(input: {
     controller.abort();
   }, maxRuntimeMs);
   const allowUnmetAc = hasExplicitAcceptanceCriteria(input.prContext);
+  const runSeat = input.runSeat ?? runStructuredSubagent;
   let data: unknown;
   let result: Awaited<ReturnType<typeof runStructuredSubagent>>;
   try {
-    result = await runStructuredSubagent({
+    result = await runSeat({
       session: input.session,
       invocationKind: "task",
       assignment: reportAssignment({
