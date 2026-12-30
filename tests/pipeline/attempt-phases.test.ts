@@ -38,6 +38,7 @@ import {
 } from "../../src/dashboard/app-config-store";
 import { runnerProviderConfigDocumentBytes } from "../../src/pipeline/review-attempt";
 import {
+  attemptPostRunnerReserveMs,
   CUSTOM_PROVIDER_MAX_BYTES,
   EXEC_TIMEOUT_GIT_MS,
   PROVIDER_CONFIG_RESERVE_BYTES,
@@ -54,6 +55,7 @@ import {
 } from "../../src/pipeline/sandbox-observer";
 import { withFrozenClock } from "../helpers/clock";
 import {
+  prBodyCommand,
   pullRequestBaseShaCommand,
   repoBaseRulesContentCommand,
   repoBaseRulesSizeCommand,
@@ -527,6 +529,68 @@ describe("prepareAttempt", () => {
 
     expect(step).toEqual({ kind: "settled", outcome: { kind: "ok" } });
     expect(h.sandbox.calls.filter((call) => h.sandbox.gitOps.get(call.cmd) === "clone")).toHaveLength(1);
+  });
+
+  test("prepare caps getCiStatus at the remaining runner cutoff", async () => {
+    const { deps } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ciCalls: Array<{ timeoutMs?: number }> = [];
+    h.fakeCommenter.getCiStatus = async (input) => {
+      ciCalls.push({ timeoutMs: input.timeoutMs });
+      return "green";
+    };
+    const prBody = prBodyCommand(TEST_OWNER, TEST_REPO, TEST_PR_NUMBER);
+    const originalRun = h.fakeSandbox.runCommand;
+
+    await withFrozenClock(async (clock) => {
+      const ref = makeRef(payload);
+      const runnerCutoff = ref.deadlineMs - attemptPostRunnerReserveMs(null);
+      h.fakeSandbox.runCommand = async (cmd, opts) => {
+        if (cmd === prBody) {
+          clock.now = runnerCutoff - 1_200;
+          return { stdout: JSON.stringify({ body: "" }), stderr: "", exitCode: 0 };
+        }
+        return originalRun(cmd, opts);
+      };
+      const step = await prepareAttempt(deps, ref);
+      if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+      expect(ciCalls).toEqual([{ timeoutMs: 1_200 }]);
+      expect(step.prepared.ciStatus).toBe("green");
+    });
+  });
+
+  test("prepare skips getCiStatus once the runner cutoff is spent", async () => {
+    const { deps } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    let ciCalled = false;
+    h.fakeCommenter.getCiStatus = async () => {
+      ciCalled = true;
+      return "green";
+    };
+    const prBody = prBodyCommand(TEST_OWNER, TEST_REPO, TEST_PR_NUMBER);
+    const originalRun = h.fakeSandbox.runCommand;
+
+    await withFrozenClock(async (clock) => {
+      const ref = makeRef(payload);
+      const runnerCutoff = ref.deadlineMs - attemptPostRunnerReserveMs(null);
+      h.fakeSandbox.runCommand = async (cmd, opts) => {
+        if (cmd === prBody) {
+          clock.now = runnerCutoff;
+          return { stdout: JSON.stringify({ body: "" }), stderr: "", exitCode: 0 };
+        }
+        return originalRun(cmd, opts);
+      };
+      const step = await prepareAttempt(deps, ref);
+      expect(step.kind).toBe("failed");
+      if (step.kind === "failed") {
+        expect(step.failure).toMatchObject({ class: "budget", phase: "prepare", window: "preparation" });
+      }
+      expect(ciCalled).toBe(false);
+    });
   });
 
   test("the handoff is data: no sandbox, no token, no Set survives a JSON round-trip", async () => {

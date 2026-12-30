@@ -274,7 +274,7 @@ import {
   type PrContext,
 } from "../../packages/shared/src/report-wire";
 import { isCiStatus, type CiStatus } from "../../packages/shared/src/runtime";
-import { DEFAULT_CI_STATUS_TIMEOUT_MS } from "./ci-status";
+import { ciStatusTimeoutMs } from "./ci-status";
 import {
   FAILURE_SUMMARIES,
   REVIEW_HALT_CODES,
@@ -5640,7 +5640,7 @@ async function preparePhase(
     caCertPath,
   );
   let ciStatus: CiStatus = "none";
-  const ciBudgetMs = Math.min(DEFAULT_CI_STATUS_TIMEOUT_MS, roundBudget.runnerCutoffMs - Date.now());
+  const ciBudgetMs = ciStatusTimeoutMs(roundBudget.runnerCutoffMs);
   if (ciBudgetMs > 0) {
     try {
       ciStatus =

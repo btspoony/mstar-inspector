@@ -19,6 +19,13 @@ export type CheckRunLike = {
 
 export const DEFAULT_CI_STATUS_TIMEOUT_MS = 2_500;
 
+/** The prepare CI-status fetch window: the default cap, narrowed to the runner cutoff still ahead. */
+export function ciStatusTimeoutMs(runnerCutoffMs: number, now = Date.now()): number {
+  const remaining = runnerCutoffMs - now;
+  if (remaining <= 0) return 0;
+  return Math.min(DEFAULT_CI_STATUS_TIMEOUT_MS, remaining);
+}
+
 /**
  * Classify the non-self check runs of one commit:
  * failing conclusions > any non-completed run > at least one success > none.

@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  ciStatusTimeoutMs,
   classifyCheckRuns,
+  DEFAULT_CI_STATUS_TIMEOUT_MS,
   fetchCiStatus,
   isSelfCheckRun,
   type CheckRunLike,
@@ -19,6 +21,15 @@ function run(overrides: Partial<CheckRunLike> = {}): CheckRunLike {
     ...overrides,
   };
 }
+
+describe("ciStatusTimeoutMs", () => {
+  test("caps at the default window and returns zero once the runner cutoff is spent", () => {
+    expect(ciStatusTimeoutMs(10_000, 0)).toBe(DEFAULT_CI_STATUS_TIMEOUT_MS);
+    expect(ciStatusTimeoutMs(10_000, 8_800)).toBe(1_200);
+    expect(ciStatusTimeoutMs(10_000, 10_000)).toBe(0);
+    expect(ciStatusTimeoutMs(10_000, 12_000)).toBe(0);
+  });
+});
 
 describe("classifyCheckRuns", () => {
   test("maps failure conclusions to failing ahead of pending", () => {

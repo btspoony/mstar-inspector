@@ -90,7 +90,7 @@ function validateUnmetAc(value: unknown): { ok: true; entries: UnmetAcEntry[] } 
 export function hasExplicitAcceptanceCriteria(prContext: PrContext | undefined): boolean {
   if (prContext === undefined || prContext.issues.length === 0) return false;
   const heading =
-    /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?(?:acceptance\s+(?:criteria|checklist)|ac\s+checklist|acs?)\b(?:\*\*|__)?\s*:?\s*$/i;
+    /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?(?:acceptance\s+(?:criteria|checklist)|ac\s+checklist|acs?)(?:\*\*|__)?\s*:?\s*(?:\*\*|__)?\s*$/i;
   const checkbox = /^\s*[-*+]\s+\[[ xX]\]\s+\S/;
   const acItem =
     /^\s*(?:[-*+]\s+(?:\w+\s+)?|\d+[.)]\s+)?(?:\*\*|__)?(?:AC[-_ ]?\d+\b|acceptance\s+criterion\b)/i;
