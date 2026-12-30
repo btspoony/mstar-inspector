@@ -1702,7 +1702,7 @@ function unquoteGitPath(raw: string): string {
         continue;
       }
     }
-    const escapes: Record<string, number> = { t: 9, n: 10, r: 13, '"': 34, "\\": 92 };
+    const escapes: Record<string, number> = { t: 9, n: 10, r: 13, a: 7, b: 8, f: 12, v: 11, '"': 34, "\\": 92 };
     if (escapes[next] !== undefined) {
       bytes.push(escapes[next]!);
       i += 1;
@@ -1726,6 +1726,7 @@ export function parseFullDiffChangedPaths(diffText: string): string[] {
   let renameTo: string | null = null;
   let oldPath: string | null = null;
   let newPath: string | null = null;
+  let inHunk = false;
 
   const flush = (): void => {
     const record: string[] = [];
@@ -1765,6 +1766,7 @@ export function parseFullDiffChangedPaths(diffText: string): string[] {
     renameTo = null;
     oldPath = null;
     newPath = null;
+    inHunk = false;
   };
 
   for (const line of diffText.split("\n")) {
@@ -1774,6 +1776,11 @@ export function parseFullDiffChangedPaths(diffText: string): string[] {
       continue;
     }
     if (gitHeaderRest === null) continue;
+    if (line.startsWith("@@")) {
+      inHunk = true;
+      continue;
+    }
+    if (inHunk) continue;
     if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
       renameFrom = unquoteGitPath(line.slice(line.indexOf(" from ") + 6));
       continue;
@@ -1820,6 +1827,13 @@ export function expandNumstatChangedPaths(numstatLines: readonly string[]): stri
   return paths;
 }
 
+/** Parse only complete lines of a bounded diff prefix; a clipped last line is dropped. */
+function parseDiffPrefixPaths(prefix: string | undefined): string[] {
+  if (prefix === undefined) return [];
+  const lastNewline = prefix.lastIndexOf("\n");
+  return lastNewline < 0 ? [] : parseFullDiffChangedPaths(prefix.slice(0, lastNewline + 1));
+}
+
 export function resolvePrChangedPaths(input: {
   parsedFullPaths: readonly string[] | undefined;
   sinceSha: string | null;
@@ -1832,9 +1846,7 @@ export function resolvePrChangedPaths(input: {
       : input.sinceSha === null
         ? expandNumstatChangedPaths(input.numstatLines)
         : [
-            ...(input.lineCommentDiffPrefix === undefined
-              ? []
-              : parseFullDiffChangedPaths(input.lineCommentDiffPrefix)),
+            ...parseDiffPrefixPaths(input.lineCommentDiffPrefix),
             ...expandNumstatChangedPaths(input.numstatLines),
           ];
   return sanitizeChangedPaths(raw);

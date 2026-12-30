@@ -6,4 +6,3 @@ category: Changed
 
 <!-- CN -->
 - **Scoring V2 信号与引擎版本：** 将 `mstar-harness` 引擎锁定升级到 `7.0.0-rc.7`；Worker 现在为被评审的 head 采集非自身的 `ciStatus`（仅排除 Inspector 自己的 Check Run，`cancelled` 永不算失败，获取失败时 fail-open 为 `none`，不新增沙箱步骤），并采集全 PR 的 `prChangedPaths`（在 2 MiB 有界读取内的 diff 做内存解析，超过时回退到 numstat/前缀，并通过 `PreparedAttempt`、R2 快照、`RunnerInputJson` 与 `AgentRuntimeRunInput` 透传）。`buildScoringSignals` 基于这些路径驱动 `changedPaths`/`hasExecutableChanges`；`hasSpec` 仅在关联 issue 带有显式验收标准清单时为真；报告 seat 可选返回的内部 `unmetAc` 会在报告完成后重新合成 `spec_alignment`；被过滤的 `truncated_scopes` 会剔除否定性/无意义的免责声明；`sinceSha` 原生传给引擎 `renderReviewMarkdown`（移除 Inspector 后处理拼接，布局、marker、预算截断与防注入保持不变）。沙箱镜像的 `# image-inputs:` 指纹刷新为 `693c2033c221dcc7a4798eabb3986edf`。
-

@@ -50,6 +50,20 @@ describe("parseFullDiffChangedPaths", () => {
     ]);
   });
 
+  test("ignores hunk content lines that look like file headers", () => {
+    const diff = [
+      "diff --git a/src/auth.ts b/src/auth.ts",
+      "--- a/src/auth.ts",
+      "+++ b/src/auth.ts",
+      "@@ -1,2 +1,2 @@",
+      "--- not-a-path",
+      "+++ not-a-path",
+    ].join("\n");
+    const paths = sanitizeChangedPaths(parseFullDiffChangedPaths(diff));
+    expect(paths).toEqual(["src/auth.ts"]);
+    expect(paths).not.toContain("not-a-path");
+  });
+
   test("decodes octal C-quoted UTF-8 paths", () => {
     const diff = [
       'diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"',
@@ -114,6 +128,21 @@ describe("resolvePrChangedPaths — >2 MiB fallbacks", () => {
         numstatLines: ["2\t0\tsrc/auth.ts", "1\t0\tREADME.md"],
       }),
     ).toEqual(["src/auth.ts", "README.md"]);
+  });
+
+  test("drops an incomplete trailing prefix line before parsing", () => {
+    expect(
+      resolvePrChangedPaths({
+        parsedFullPaths: undefined,
+        sinceSha: "b".repeat(40),
+        lineCommentDiffPrefix: [
+          "diff --git a/src/auth.ts b/src/auth.ts",
+          "--- a/src/auth.ts",
+          "+++ b/src/au",
+        ].join("\n"),
+        numstatLines: [],
+      }),
+    ).toEqual(["src/auth.ts"]);
   });
 });
 

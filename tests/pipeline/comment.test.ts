@@ -1,5 +1,5 @@
 
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, jest, mock, test } from "bun:test";
 import {
   CALIBRATION_STATUSES,
   REVIEW_EMOJI,
@@ -3531,6 +3531,29 @@ describe("createReviewCommenter — bounded transport seam + live App identity (
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "POST https://api.github.com/app/installations/123/access_tokens",
     ]);
+  });
+
+  test("getCiStatus bounds token mint plus CI fetch under one short timeout and clears its timer", async () => {
+    const pem = await testAppPem();
+    jest.useFakeTimers();
+    try {
+      const pending = Promise.withResolvers<Response>();
+      const commenter = createReviewCommenter(
+        { ...ENV, PRIVATE_KEY: pem },
+        { fetchImpl: () => pending.promise },
+      );
+      const promise = commenter.getCiStatus!({ scope: SCOPE, headSha: "a".repeat(40) });
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+      expect(jest.getTimerCount()).toBeGreaterThan(0);
+      jest.advanceTimersByTime(2_500);
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+      await expect(promise).resolves.toBe("none");
+      expect(jest.getTimerCount()).toBe(0);
+      pending.resolve(new Response("late", { status: 500 }));
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("a non-blank answer that is not the expected shape fails closed to null (identity unavailable)", async () => {

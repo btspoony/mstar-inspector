@@ -17,7 +17,7 @@ export type CheckRunLike = {
   app?: { id?: unknown } | null;
 };
 
-const DEFAULT_CI_STATUS_TIMEOUT_MS = 2_500;
+export const DEFAULT_CI_STATUS_TIMEOUT_MS = 2_500;
 
 /**
  * Classify the non-self check runs of one commit:
@@ -89,8 +89,10 @@ export async function fetchCiStatus(input: FetchCiStatusInput): Promise<CiStatus
       { headers, signal: AbortSignal.timeout(timeoutMs) },
     );
     if (response.status !== 200) return "none";
-    const body = (await response.json()) as { check_runs?: unknown };
-    const runs = Array.isArray(body?.check_runs) ? (body.check_runs as CheckRunLike[]) : [];
+    const body: unknown = await response.json();
+    if (typeof body !== "object" || body === null || !("check_runs" in body)) return "none";
+    const runs = body.check_runs;
+    if (!Array.isArray(runs)) return "none";
     if (runs.length === 0) {
       const statusResponse = await fetchImpl(
         `${base}/commits/${encodeURIComponent(input.headSha)}/status?per_page=100`,

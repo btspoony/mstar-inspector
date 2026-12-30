@@ -559,7 +559,7 @@ function normalizeFindings(findings: readonly MstarReviewFinding[]): MstarReview
   return findings.map(normalizeFinding);
 }
 
-function normalizeEnvelope(envelope: unknown): unknown {
+export function normalizeEnvelope(envelope: unknown): unknown {
   if (typeof envelope !== "object" || envelope === null) return envelope;
   const record = envelope as Record<string, unknown>;
   let next: Record<string, unknown> | undefined;
@@ -579,7 +579,9 @@ function normalizeEnvelope(envelope: unknown): unknown {
     const filtered = raw.filter((entry): entry is string => accept(entry));
     const nextFiltered =
       key === "truncated_scopes" ? filterTruncatedScopes(filtered as string[]) : filtered;
-    if (nextFiltered.length === raw.length) continue;
+    if (nextFiltered.length === raw.length && nextFiltered.every((value, index) => value === raw[index])) {
+      continue;
+    }
     next ??= { ...record };
     if (nextFiltered.length > 0) next[key] = nextFiltered;
     else delete next[key];
@@ -2183,6 +2185,8 @@ async function runDeepReview(
             scoring: buildScoringSignals({
               level: input.level,
               reconFacts: input.reconFacts,
+              prChangedPaths: input.prChangedPaths,
+              ciStatus: input.ciStatus,
               prContext: input.prContext,
               contextIncomplete: input.contextIncomplete,
               incomplete: stoppedIncomplete,

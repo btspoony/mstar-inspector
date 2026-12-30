@@ -60,7 +60,7 @@ import {
   REVIEW_MARKER_RE,
 } from "./review-markers";
 import { classifyGithubRateLimit } from "../contracts/failure-stages";
-import { fetchCiStatus, type CiStatus } from "./ci-status";
+import { DEFAULT_CI_STATUS_TIMEOUT_MS, fetchCiStatus, type CiStatus } from "./ci-status";
 
 export type { ListDiscussionInput };
 export type { DiscoveryResult, ResolveOutcome };
@@ -3121,22 +3121,31 @@ export function createReviewCommenter(env: CommenterEnv, options?: ReviewComment
       return listDiscussionWithOctokit(octokit as unknown as GraphqlOctokit, input);
     },
     async getCiStatus(input) {
+      const { promise: timeout, resolve } = Promise.withResolvers<CiStatus>();
+      const timer = setTimeout(() => resolve("none"), DEFAULT_CI_STATUS_TIMEOUT_MS);
+      const work = (async (): Promise<CiStatus> => {
+        try {
+          const grant = await mintGrant({
+            installationId: input.scope.installationId,
+            repo: input.scope.repo,
+            purpose: "review-write",
+          });
+          return await fetchCiStatus({
+            owner: input.scope.owner,
+            repo: input.scope.repo,
+            headSha: input.headSha,
+            token: grant.token,
+            ...(input.githubAppId === undefined ? {} : { githubAppId: input.githubAppId }),
+            ...(boundedFetch === undefined ? {} : { fetchImpl: boundedFetch }),
+          });
+        } catch {
+          return "none";
+        }
+      })();
       try {
-        const grant = await mintGrant({
-          installationId: input.scope.installationId,
-          repo: input.scope.repo,
-          purpose: "review-write",
-        });
-        return await fetchCiStatus({
-          owner: input.scope.owner,
-          repo: input.scope.repo,
-          headSha: input.headSha,
-          token: grant.token,
-          ...(input.githubAppId === undefined ? {} : { githubAppId: input.githubAppId }),
-          ...(boundedFetch === undefined ? {} : { fetchImpl: boundedFetch }),
-        });
-      } catch {
-        return "none";
+        return await Promise.race([work, timeout]);
+      } finally {
+        clearTimeout(timer);
       }
     },
     /**

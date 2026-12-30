@@ -396,6 +396,7 @@ const {
   reportFailedStage,
   reportEligibility,
   recomputeFilteredEnvelope,
+  normalizeEnvelope,
   buildScoringSignals,
   resynthesizeAfterReport,
   SUMMARY_MD_BUDGET,
@@ -442,6 +443,7 @@ const {
     findings: unknown[],
     scoring?: Record<string, unknown>,
   ) => Record<string, unknown>;
+  normalizeEnvelope: (envelope: unknown) => unknown;
   seatStopLine: (seat: string, reason: string | undefined) => string;
   seatStartStage: (seat: string) => string;
   seatDoneStage: (seat: string, turns: number | undefined) => string;
@@ -2145,6 +2147,22 @@ describe("ompAgentRuntime.runReview — deep parent path", () => {
     });
   });
 
+  test("a stopped deep turn scores with the PR changed paths and CI status", async () => {
+    parentAgentEnd = [stoppedTurn("partial notes")];
+    const { envelope: failing } = await ompAgentRuntime.runReview({
+      ...DEEP_INPUT,
+      ciStatus: "failing",
+    });
+    expect(failing.tally?.dimensions?.verification_hygiene.factors).toContain("ci-failing");
+
+    parentAgentEnd = [stoppedTurn("partial notes")];
+    const { envelope: docsOnly } = await ompAgentRuntime.runReview({
+      ...DEEP_INPUT,
+      prChangedPaths: ["docs/readme.md"],
+    });
+    expect(docsOnly.tally?.dimensions?.verification_hygiene.applicable).toBe(false);
+  });
+
   test("the gathered summary is bounded by the published body budget, its cut marked", async () => {
     parentAgentEnd = [stoppedTurn("x".repeat(SUMMARY_MD_BUDGET + 1))];
 
@@ -3083,6 +3101,12 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
     expect(docsOnly.changedPaths).toEqual(["README.md", "docs/guide.md"]);
     expect(docsOnly.hasExecutableChanges).toBe(false);
     expect(docsOnly.ciStatus).toBe("failing");
+  });
+
+  test("normalizeEnvelope writes back value-only truncated-scope trim changes", () => {
+    expect(normalizeEnvelope({ truncated_scopes: [" src/big.ts (truncated) "] })).toEqual({
+      truncated_scopes: ["src/big.ts (truncated)"],
+    });
   });
 
   test("buildScoringSignals and recomputeFilteredEnvelope filter negative truncated-scope disclaimers", () => {

@@ -105,6 +105,23 @@ describe("fetchCiStatus", () => {
     expect(urls[1]).toContain("/status?per_page=100");
   });
 
+  test("malformed check_runs fails open to none without falling back to combined status", async () => {
+    const urls: string[] = [];
+    const result = await fetchCiStatus({
+      owner: "acme",
+      repo: "widgets",
+      headSha: "a".repeat(40),
+      token: "ghs_test",
+      fetchImpl: async (input) => {
+        urls.push(String(input));
+        if (String(input).includes("/check-runs")) return Response.json({ check_runs: "invalid" });
+        return Response.json({ state: "success" });
+      },
+    });
+    expect(result).toBe("none");
+    expect(urls).toHaveLength(1);
+  });
+
   test("a self-only check run set yields none", async () => {
     const result = await fetchCiStatus({
       owner: "acme",
