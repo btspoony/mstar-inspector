@@ -4080,4 +4080,111 @@ describe("Gate Card V1.1 placement and legacy V1 identity (contract §5)", () =>
     expect(legacyWithReport.indexOf("**What this PR does**")).toBeGreaterThan(legacyWithReport.indexOf("| 0 | **2** | 0 | **1** |"));
     expect(legacyWithReport.indexOf("**What this PR does**")).toBeLessThan(legacyWithReport.indexOf("### Findings"));
   });
+
+  describe("gatePassed parity (Override Invariant)", () => {
+    const headSha = "0123456789abcdef0123456789abcdef01234567";
+    const publicationMarker = buildPublicationMarker({
+      publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      headSha,
+      kind: "review",
+    });
+    const reviewFor = (
+      verdict: "needs fixes" | "blocked" | "incomplete" | "ship it",
+      scorePct: number,
+    ): ReviewOutput => ({
+      ...v2Output,
+      verdict,
+      ...(verdict === "incomplete"
+        ? { incomplete: { reason: "runner timed out", unscanned: ["tests/a.ts"] } }
+        : {}),
+      tally: { ...v2Output.tally!, verdict, scorePct },
+    });
+
+    for (const verdict of ["needs fixes", "blocked", "incomplete"] as const) {
+      test(`${verdict} at or above the floor never renders 'passed' even with gatePassed: true`, () => {
+        const body = buildReviewBody(
+          reviewFor(verdict, 94),
+          0,
+          undefined,
+          REVIEW_BODY_LIMIT,
+          null,
+          undefined,
+          null,
+          { round: 2, headSha, gateFloor: 80, gatePassed: true },
+        );
+        expect(body).toContain("Gate 80");
+        expect(body).not.toContain("Gate 80 passed");
+      });
+    }
+
+    test("blocked through buildPreparedReviewBody with gatePassed: true never renders 'passed'", () => {
+      const body = buildPreparedReviewBody({
+        output: reviewFor("blocked", 94),
+        omittedFindings: 0,
+        round: 2,
+        headSha,
+        publicationMarker,
+        gateFloor: 80,
+        gatePassed: true,
+      });
+      expect(body).toContain("Gate 80");
+      expect(body).not.toContain("Gate 80 passed");
+    });
+
+    test("ship it at or above the floor renders 'passed' with gatePassed: true", () => {
+      const body = buildReviewBody(
+        reviewFor("ship it", 94),
+        0,
+        undefined,
+        REVIEW_BODY_LIMIT,
+        null,
+        undefined,
+        null,
+        { round: 2, headSha, gateFloor: 80, gatePassed: true },
+      );
+      expect(body).toContain("Gate 80 passed");
+    });
+
+    test("ship it at or above the floor renders 'passed' when gatePassed is omitted (rc.9 fallback)", () => {
+      const body = buildReviewBody(
+        reviewFor("ship it", 94),
+        0,
+        undefined,
+        REVIEW_BODY_LIMIT,
+        null,
+        undefined,
+        null,
+        { round: 2, headSha, gateFloor: 80 },
+      );
+      expect(body).toContain("Gate 80 passed");
+    });
+
+    test("ship it at or above the floor omits 'passed' when buildPreparedReviewBody receives gatePassed: false", () => {
+      const body = buildPreparedReviewBody({
+        output: reviewFor("ship it", 94),
+        omittedFindings: 0,
+        round: 2,
+        headSha,
+        publicationMarker,
+        gateFloor: 80,
+        gatePassed: false,
+      });
+      expect(body).toContain("Gate 80");
+      expect(body).not.toContain("Gate 80 passed");
+    });
+
+    test("ship it below the floor omits 'passed' with gatePassed: false", () => {
+      const body = buildPreparedReviewBody({
+        output: reviewFor("ship it", 45),
+        omittedFindings: 0,
+        round: 2,
+        headSha,
+        publicationMarker,
+        gateFloor: 80,
+        gatePassed: false,
+      });
+      expect(body).toContain("Gate 80");
+      expect(body).not.toContain("Gate 80 passed");
+    });
+  });
 });

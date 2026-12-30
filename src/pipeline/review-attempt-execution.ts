@@ -326,7 +326,10 @@ import {
 import { readWorkspaceRerunBadgeSettings } from "../store/workspace-rerun-badge";
 import { deploymentModeOf, type DeploymentMode } from "../worker/env";
 import {
+  checkGateOf,
   createTargetsStore,
+  effectiveTargetSettings,
+  parseWorkspaceDefaults,
   reviewConfigOverrideMask,
   REVIEW_CONFIG_OVERRIDE_BITS,
 } from "../dashboard/targets-store";
@@ -342,9 +345,11 @@ import { type CustomProviderConsumerConfig } from "../dashboard/app-config-store
 import {
   CHECK_SUMMARIES,
   createCheckBeginLatch,
+  evaluateReviewGate,
   type CheckBeginLatch,
   type CheckPromotion,
   type CheckTerminalOutcome,
+  type ReviewGate,
 } from "./checks";
 import { releaseInflight, type InflightKey, type InflightRefusal } from "../store/inflight-store";
 import { releaseManualRerunClaim } from "../store/review-rerun-claims";
@@ -3176,6 +3181,8 @@ export type PreparedAttempt = {
   reviewPolicy?: ReviewPolicyInput;
   /** Effective Check gate floor resolved during prepare; omitted when unavailable. */
   gateFloor?: number;
+  /** Effective Check gate resolved during prepare; `null` when unreadable, omitted on legacy snapshots. */
+  reviewGate?: ReviewGate | null;
   reconFacts: string[];
   recheckInput: RecheckInput | undefined;
   recheckAssignmentMaxBytes: number | undefined;
@@ -5730,11 +5737,21 @@ async function preparePhase(
           prNumber: payload.pr_number,
         });
   let gateFloor: number | undefined;
+  let reviewGate: ReviewGate | null | undefined;
   if (targetRow !== null) {
     const overridden =
       (reviewConfigOverrideMask(targetRow) & REVIEW_CONFIG_OVERRIDE_BITS.check_min_score) !== 0;
     const raw = overridden ? targetRow.check_min_score : targetRow.workspace_check_min_score;
     gateFloor = isCheckMinScoreValue(raw) ? raw : DEFAULT_CHECK_MIN_SCORE;
+    const defaults = parseWorkspaceDefaults({
+      check_min_score: targetRow.workspace_check_min_score ?? null,
+      default_review_trigger_mode: targetRow.workspace_default_review_trigger_mode ?? null,
+      default_review_level: targetRow.workspace_default_review_level ?? null,
+      default_check_pass_verdicts: targetRow.workspace_default_check_pass_verdicts ?? null,
+      default_review_drafts: targetRow.workspace_default_review_drafts ?? null,
+      default_review_enabled: targetRow.workspace_default_review_enabled ?? null,
+    });
+    reviewGate = checkGateOf(effectiveTargetSettings(targetRow, defaults));
   }
   const admittedSnapshot: PreparedAttempt = {
       headSha,
@@ -5754,6 +5771,7 @@ async function preparePhase(
       seatSelection,
       ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
       ...(gateFloor === undefined ? {} : { gateFloor }),
+      ...(reviewGate === undefined ? {} : { reviewGate }),
       reconFacts,
       recheckInput,
       recheckAssignmentMaxBytes,
@@ -7137,6 +7155,16 @@ async function collectPhase(
   const publicationId = crypto.randomUUID();
   const publicationMarker = buildPublicationMarker({ publicationId, headSha, kind: "review" });
   const rerunBadge = await resolveRerunBadge(deps, payload);
+  const gatePassed =
+    prepared.gateFloor !== undefined && prepared.reviewGate !== undefined
+      ? prepared.reviewGate === null
+        ? false
+        : evaluateReviewGate(prepared.reviewGate, {
+            verdict: output.verdict,
+            scorePct: output.tally?.scorePct ?? null,
+            confidence: output.tally?.confidence ?? null,
+          }).pass
+      : undefined;
   const preparedBody = buildPreparedReviewBody({
     output,
     // A recovered result was capped before it crossed the step boundary, so the
@@ -7152,6 +7180,7 @@ async function collectPhase(
     fixPrompt: { secretValues: progress.secretValues },
     rerunBadge,
     ...(prepared.gateFloor === undefined ? {} : { gateFloor: prepared.gateFloor }),
+    ...(gatePassed === undefined ? {} : { gatePassed }),
   });
   const bodySha256 = await sha256Hex(preparedBody);
 
@@ -9701,6 +9730,20 @@ export function decodeWorkflowInput(
   if (prepared.ciStatus !== undefined && !isCiStatus(prepared.ciStatus)) return null;
   if (prepared.gateFloor !== undefined) {
     if (!isCheckMinScoreValue(prepared.gateFloor)) return null;
+  }
+  if (prepared.reviewGate !== undefined && prepared.reviewGate !== null) {
+    const gate = prepared.reviewGate as unknown as Record<string, unknown>;
+    if (
+      typeof gate.minScore !== "number" ||
+      !Number.isFinite(gate.minScore) ||
+      !Array.isArray(gate.passVerdicts) ||
+      !gate.passVerdicts.every((verdict) => typeof verdict === "string") ||
+      (gate.minConfidence !== undefined &&
+        gate.minConfidence !== null &&
+        (typeof gate.minConfidence !== "number" || !Number.isFinite(gate.minConfidence)))
+    ) {
+      return null;
+    }
   }
   if (prepared.priorFindings !== undefined) {
     const priorFindings = validatePriorFindings(prepared.priorFindings);

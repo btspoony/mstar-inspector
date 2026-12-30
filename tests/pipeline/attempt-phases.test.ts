@@ -946,6 +946,131 @@ describe("prepareAttempt", () => {
   });
 });
 
+describe("reviewGate derivation and workspace gate defaults", () => {
+  async function preparedAttempt(): Promise<{ ref: AttemptRef; prepared: PreparedAttempt }> {
+    const { deps } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    const step = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    return { ref, prepared: step.prepared };
+  }
+
+  test("prepareAttempt inherits workspace gate defaults into reviewGate", async () => {
+    const { deps, db } = await makeDeps();
+    db.raw
+      .prepare(
+        `UPDATE workspaces SET check_min_score = 70, default_check_pass_verdicts = '["ship it"]' WHERE id = 'default'`,
+      )
+      .run();
+    db.raw
+      .prepare(
+        `UPDATE review_targets
+            SET follow_workspace_defaults = 1, review_config_override_mask = 0
+          WHERE app_id = ?`,
+      )
+      .run(TEST_APP_ID);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const step = await prepareAttempt(deps, makeRef(payload));
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    expect(step.prepared.reviewGate).toEqual({ minScore: 70, passVerdicts: ["ship it"] });
+  });
+
+  test("a target gate override wins over the workspace defaults", async () => {
+    const { deps, db } = await makeDeps();
+    db.raw
+      .prepare(
+        `UPDATE workspaces SET check_min_score = 70, default_check_pass_verdicts = '["ship it"]' WHERE id = 'default'`,
+      )
+      .run();
+    db.raw
+      .prepare(
+        `UPDATE review_targets
+            SET follow_workspace_defaults = 0, review_config_override_mask = 12,
+                check_min_score = 65, check_pass_verdicts = '["ship it","needs fixes"]'
+          WHERE app_id = ?`,
+      )
+      .run(TEST_APP_ID);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const step = await prepareAttempt(deps, makeRef(payload));
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    expect(step.prepared.reviewGate).toEqual({ minScore: 65, passVerdicts: ["ship it", "needs fixes"] });
+  });
+
+  test("an unreadable target gate override fails closed to reviewGate null", async () => {
+    const { deps, db } = await makeDeps();
+    db.raw
+      .prepare(
+        `UPDATE workspaces SET check_min_score = 70, default_check_pass_verdicts = '["ship it"]' WHERE id = 'default'`,
+      )
+      .run();
+    db.raw
+      .prepare(
+        `UPDATE review_targets
+            SET follow_workspace_defaults = 0, review_config_override_mask = 12,
+                check_min_score = 65, check_pass_verdicts = '["not-a-verdict"]'
+          WHERE app_id = ?`,
+      )
+      .run(TEST_APP_ID);
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const step = await prepareAttempt(deps, makeRef(payload));
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    expect(step.prepared.reviewGate).toBeNull();
+  });
+
+  test("decodeWorkflowInput keeps legacy snapshots without reviewGate, preserves a valid gate, and refuses an invalid one", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    const expectSnapshot = {
+      attemptId: ref.attemptId,
+      payload: ref.payload,
+      deadlineMs: ref.deadlineMs,
+      reviewedHeadSha: prepared.headSha,
+    };
+    const base = JSON.parse(snapshotJson(ref, prepared)) as { prepared: Record<string, unknown> };
+
+    const legacy = structuredClone(base);
+    delete legacy.prepared.reviewGate;
+    const legacyDecoded = decodeWorkflowInput(JSON.stringify(legacy), expectSnapshot);
+    if (legacyDecoded === null) throw new Error("the legacy snapshot did not decode");
+    expect(legacyDecoded.prepared.reviewGate).toBeUndefined();
+
+    const gate = { minScore: 70, passVerdicts: ["ship it"] };
+    const valid = structuredClone(base);
+    valid.prepared.reviewGate = gate;
+    const validDecoded = decodeWorkflowInput(JSON.stringify(valid), expectSnapshot);
+    if (validDecoded === null) throw new Error("the gate-bearing snapshot was refused");
+    expect(validDecoded.prepared.reviewGate).toEqual(gate);
+
+    const invalid = structuredClone(base);
+    invalid.prepared.reviewGate = { minScore: "x", passVerdicts: [] };
+    expect(decodeWorkflowInput(JSON.stringify(invalid), expectSnapshot)).toBeNull();
+  });
+
+  test("getForExecution reads the workspace gate defaults in one statement", async () => {
+    const db = await createSeededTestD1();
+    const statements: string[] = [];
+    const spy: D1Like = {
+      prepare: (query) => {
+        statements.push(query);
+        return db.prepare(query);
+      },
+      batch: (batch) => db.batch(batch),
+    };
+    const row = await createTargetsStore(spy as never).getForExecution(`target-${TEST_APP_ID}`);
+    expect(row).not.toBeNull();
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).toContain("default_check_pass_verdicts");
+  });
+});
+
 describe("the restart round trip", () => {
   test("prepare → review → collect → publish → cleanup runs from persisted records alone", async () => {
     const { deps, db } = await makeDeps();
