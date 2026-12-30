@@ -27,7 +27,7 @@ Apply these tie-breakers in priority order. Each names its scope, tradeoff order
 
 ## P4 — Single Authoritative Sources Over Synchronized Copies
 - **Scope**: Design tokens, review rules, billing wires, ADR anchors and repeated documentation.
-- **Tradeoff order**: One canonical owner > generated artifact > explicit pointer > duplicated copy. Edit token sources and `DESIGN.md` through their generators and drift checks; keep `.mstar-inspector.md` plus `customRules` as the sole in-repo rule inputs; cite ADR symbols, tables, migrations or spec headings rather than fragile line numbers.
+- **Tradeoff order**: One canonical owner > generated artifact > explicit pointer > duplicated copy. Generate token outputs from their single source, sync `DESIGN.md`, and run `scripts/design-system-check.ts` for fixture/frontmatter parity; workspace `customRules` and base-SHA-only in-repo instructions `.mstar-inspector.md` / `.github/mstar-inspector.md` are distinct rule layers, with in-repo instructions subordinate to workspace/repository rules; cite ADR symbols, tables, migrations or spec headings rather than fragile line numbers.
 - **Counter-example**: A historical record may retain a superseded value as history, but runtime consumers must not consult it as a second source.
 
 ## P5 — Deterministic Gates and Shape-Only Tests Over Unchecked Prose
