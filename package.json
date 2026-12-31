@@ -1,6 +1,6 @@
 {
   "name": "mstar-inspector",
-  "version": "1.13.0",
+  "version": "1.14.0",
   "private": true,
   "type": "module",
   "description": "GitHub App inspector gateway (Hono Worker on Cloudflare)",
