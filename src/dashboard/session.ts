@@ -317,6 +317,7 @@ export function safeReturnPath(value: string | null | undefined): string | null 
   if (value.includes("//") || value.includes("\\")) return null;
   const queryAt = value.indexOf("?");
   const rawPath = queryAt === -1 ? value : value.slice(0, queryAt);
+  if (rawPath === "/dashboard/logout" || rawPath.startsWith("/dashboard/logout/")) return null;
   if (
     !rawPath.startsWith("/setup/") &&
     rawPath !== "/mcp/oauth/authorize" &&
