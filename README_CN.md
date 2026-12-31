@@ -232,7 +232,7 @@ flowchart LR
 webhook、可见性）。不存在跨 App 泄漏的部署级 provider key 或模型链旋钮。
 
 - **Provider key（BYOK）**—— 加密存 D1，只从该 Bot 自己的配置注入审查容器，经内置 provider
-  白名单（当前仅有 `opencode`；历史存储的 Anthropic、OpenAI、Gemini、Ark、OpenRouter、Groq 等 id 在运行时仍可解析）。
+  白名单（当前仅有 `opencode`；历史存储的 Anthropic、OpenAI、Gemini、OpenRouter、Groq 等 id 在运行时仍可解析；`ark` 已退役（需配置 `volcengine` catalog template），`cursor` 已移除）。
   其他 provider 可在同一页面声明为自定义 provider。
 - **模型链**——逗号分隔的模型选择器，首个 = 主模型，其余 = 回退链；App 拥有默认链以及可选命名链与按席位分配（席位未指定时回退到默认链）。运行器按主/回退故障转移使用模型链——先用主模型，只有失败后才切换到下一个选择器，绝不并行运行多个模型。
 - **Fail-closed**——没有链的 App，或链引用了未配 key 的 provider 的 App，审查将以结构化错误 fail-closed（settings 页可见 + `review_failures` 表），且发生在任何 sandbox / token 工作之前。为 App 开启审查前先配齐。
