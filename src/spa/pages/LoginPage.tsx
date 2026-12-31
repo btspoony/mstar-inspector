@@ -30,6 +30,7 @@ function safeLoginReturnTo(search: string): string | null {
   if (raw.includes("//") || raw.includes("\\")) return null;
   const queryAt = raw.indexOf("?");
   const rawPath = queryAt === -1 ? raw : raw.slice(0, queryAt);
+  if (rawPath === "/dashboard/logout" || rawPath.startsWith("/dashboard/logout/")) return null;
   if (rawPath !== "/dashboard" && !rawPath.startsWith("/dashboard/")) return null;
   for (const segment of rawPath.split("/")) {
     let decoded: string;
