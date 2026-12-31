@@ -8,6 +8,16 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-31
+
+### Changed
+
+- **Automatic Credit refunds for platform-fault reviews:** a charged review attempt that finishes in any of the eight closed platform-fault no-deliverable failure codes without a durable publication now automatically returns its charged Credits to the workspace exactly once, keyed by the execution token, so retries, recovery and reconciliation never refund twice; preempted, degraded-published, cleanup-limited and already-published attempts are excluded, the eight failure summaries state the automatic return, and the new implemented ADR carries the contract.
+- **Billing catalog and Free shared-bot refusal safety:** the dashboard catalog no longer appends an immutable catalog snapshot from a degraded Free shared-bot switch read, and webhook Free shared-bot eligibility refusals (GitHub account age gate or platform disable) now carry their own truthful failure code and copy instead of the platform-closed delivery deferral; the billing-wire single-source ADR's Unlimited banner wording now matches the shipped Free/metered behavior.
+- **MCP OAuth concurrent tabs and manual rerun sweep:** MCP OAuth CSRF state is isolated per authorization request so two picker tabs no longer invalidate each other, and the orphaned manual rerun claim reconciler bounds its per-pass D1 work before the ordinary and owed lanes while keeping the deterministic transition rules unchanged.
+- **Unwired export decisions and Top-Up paired proof:** the four unwired exports received explicit wiring-or-removal decisions with citing specs and knowledge aligned, and the peer-server interface plus round-trip suite now cover the Top-Up checkout handoff, pack-bearing catalog sync, `credit.top_up_purchased` and `credit.top_up_refunded` with synthetic fixtures only.
+- **Public `wrangler.jsonc` template and fail-closed config renderer**: the tracked `wrangler.jsonc` no longer carries real Cloudflare D1/KV identifiers or the production route host/zone; those positions now hold explicit synthetic placeholders (`__STAGING_KV_ID__`, `__STAGING_D1_ID__`, `__PROD_KV_ID__`, `__PROD_D1_ID__`, `__PROD_ROUTE_HOST__`, `__PROD_ZONE_NAME__`), while every other binding, queue, migration, observability, asset, var, comment and `containers` entry is unchanged. A new `scripts/render-wrangler-config.ts` parses the JSONC template without corrupting string URLs, validates the required values fail-closed (shape, empty/whitespace, placeholder), writes a `0600` JSON config with zero leftover placeholders and never prints injected values. Both deploy workflows now render `./wrangler.deploy.jsonc` from six GitHub Actions Variables (`STAGING_KV_ID`, `STAGING_D1_ID`, `PROD_KV_ID`, `PROD_D1_ID`, `PROD_ROUTE_HOST`, `PROD_ZONE_NAME`), pass `--config ./wrangler.deploy.jsonc` to every config-bound `wrangler` command, and clean the rendered file up after every run; `wrangler.local.jsonc`, `wrangler.deploy.jsonc` and `.wrangler.env` are gitignored. Local operators render `wrangler.local.jsonc` with `bun scripts/render-wrangler-config.ts --out wrangler.local.jsonc` and use `wrangler --config wrangler.local.jsonc ...` (documented in `docs/deploy.md`, `README.md` and `README_CN.md`).
+
 ## [1.13.0] - 2026-12-30
 
 ### Changed
