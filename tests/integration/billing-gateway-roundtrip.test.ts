@@ -1291,6 +1291,167 @@ describe("Top-Up purchase and refund cross the signed intake once", () => {
   });
 });
 
+describe("the peer server serves the Top-Up pack catalog, checkout handoff and credit events", () => {
+  test("a pack-bearing catalog sync pins the pack, checkout signs the handoff and purchase/refund reach one lot", async () => {
+    const token = crypto.randomUUID();
+    const peer = await startBillingPeer({
+      workspaceId: WORKSPACE,
+      token,
+      handoffUrl: HANDOFF_URL,
+      secret: SECRET,
+      sessionSecret: SESSION_SECRET,
+    });
+    try {
+      const signedPeerPost = async (path: string, raw: string): Promise<Response> => {
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        return fetch(`${peer.url}${path}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [BILLING_TIMESTAMP_HEADER]: timestamp,
+            [BILLING_SIGNATURE_HEADER]: await oracleSignature(SECRET, `${timestamp}.${raw}`),
+          },
+          body: raw,
+        });
+      };
+
+      const catalogAt = new Date(NOW - 60_000).toISOString();
+      const catalogRaw = JSON.stringify({
+        version: 1,
+        generatedAt: catalogAt,
+        plans: [
+          { planId: "free", sku: "free_monthly", priceCents: 0, currency: "USD", billingPeriod: "month", active: true },
+          { planId: PLAN_ID, sku: "pro_monthly", priceCents: 2000, currency: "USD", billingPeriod: "month", active: true },
+          { planId: "scale", sku: "scale_monthly", priceCents: 9000, currency: "USD", billingPeriod: "month", active: true },
+        ],
+        packs: [
+          { packId: "topup_100", sku: "topup_100", priceCents: 1000, currency: "USD", billingPeriod: "one_time", active: true },
+        ],
+      });
+      const synced = await signedPeerPost("/api/billing/catalog", catalogRaw);
+      expect(synced.status).toBe(200);
+      const syncBody = (await synced.json()) as { packVersions?: Record<string, string> };
+      const packVersionId = `topup_100:${catalogAt}`;
+      expect(syncBody.packVersions).toEqual({ topup_100: packVersionId });
+
+      const session = await fetch(`${peer.url}/_harness/session`, {
+        method: "POST",
+        headers: { "x-peer-token": token },
+      });
+      expect(session.status).toBe(200);
+      const { cookie } = (await session.json()) as { cookie: string };
+      const checkoutRequest = {
+        packId: "topup_100",
+        quantity: 2,
+        intentKey: "intent-peer-topup-1",
+      };
+      const checkout = await fetch(`${peer.url}/dashboard/${WORKSPACE}/api/billing/top-up/checkout`, {
+        method: "POST",
+        headers: { Accept: "application/json", "content-type": "application/json", Cookie: cookie },
+        body: JSON.stringify(checkoutRequest),
+      });
+      expect(checkout.status).toBe(200);
+      const checkoutBody = (await checkout.json()) as HandoffBody;
+      expect(checkoutBody.commandId).toBe(`${WORKSPACE}:credit.top_up_checkout:intent-peer-topup-1`);
+      expect(checkoutBody.signature).toBe(await oracleSignature(SECRET, checkoutBody.payload));
+      expect(decodeHandoff(checkoutBody)).toMatchObject({
+        kind: "credit.top_up_checkout",
+        packId: "topup_100",
+        packVersionId,
+        quantity: 2,
+        returnUrl: `${peer.url}/dashboard/${WORKSPACE}/settings`,
+      });
+
+      const purchase = canonicalEvent({
+        type: "credit.top_up_purchased",
+        sourceEventId: "evt-peer-topup-buy-1",
+        sequence: 1,
+        payload: {
+          purchaseRef: "buy-peer-1",
+          packId: "topup_100",
+          packVersionId,
+          quantity: 2,
+          amountCents: 2000,
+        },
+      });
+      const purchaseRaw = JSON.stringify(purchase);
+      const bought = await signedPeerPost("/api/billing/events", purchaseRaw);
+      expect(bought.status).toBe(200);
+      expect(await bought.json()).toEqual({ outcome: "applied", sequence: 1 });
+      const replay = await signedPeerPost("/api/billing/events", purchaseRaw);
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toEqual({ outcome: "duplicate", sequence: 1 });
+
+      const refunded = await signedPeerPost(
+        "/api/billing/events",
+        JSON.stringify(
+          canonicalEvent({
+            type: "credit.top_up_refunded",
+            sourceEventId: "evt-peer-topup-refund-1",
+            sequence: 2,
+            payload: {
+              purchaseRef: "buy-peer-1",
+              refundId: "rf-peer-1",
+              kind: "partial",
+              amountCents: 2000,
+              cumulativeAmountCents: 500,
+            },
+          }),
+        ),
+      );
+      expect(refunded.status).toBe(200);
+      expect(await refunded.json()).toEqual({ outcome: "applied", sequence: 2 });
+
+      const facts = await peer.state();
+      expect(facts.catalog).toEqual({
+        generatedAt: catalogAt,
+        packVersions: [
+          {
+            id: packVersionId,
+            packId: "topup_100",
+            effectiveFrom: catalogAt,
+            priceCents: 1000,
+            creditMicros: 100_000_000,
+            maxQuantity: 10,
+          },
+        ],
+      });
+      expect(facts.commands).toEqual([
+        {
+          commandId: `${WORKSPACE}:credit.top_up_checkout:intent-peer-topup-1`,
+          kind: "credit.top_up_checkout",
+          status: "sent",
+        },
+      ]);
+      expect(facts.events.map((event) => [event.source, event.sequence, event.type, event.outcome])).toEqual([
+        ["gateway", 1, "credit.top_up_purchased", "applied"],
+        ["gateway", 2, "credit.top_up_refunded", "applied"],
+      ]);
+      expect(facts.lots).toEqual([
+        {
+          source: "top_up",
+          grantedMicros: 200_000_000,
+          remainingMicros: 150_000_000,
+          expiresAt: null,
+          catalogVersionId: null,
+        },
+      ]);
+      expect(facts.topUpPurchases).toEqual([
+        {
+          purchaseRef: "buy-peer-1",
+          packId: "topup_100",
+          packVersionId,
+          quantity: 2,
+          amountCents: 2000,
+          refundedCents: 500,
+        },
+      ]);
+    } finally {
+      await peer.dispose();
+    }
+  });
+});
+
 describe("shared-bot admission spends Top-Up and comp Credits past the monthly RP ceiling", () => {
   const PACK_VERSION_ID = "topup_100:2025-12-01T00:00:00.000Z";
   const BOT_WORKSPACE = "ws-provider";
