@@ -1,6 +1,6 @@
 # ADR: Derive Blocked from the bot row, and park without deleting
 
-Status: implemented — retrospective: derived `blocked` and the target park route shipped with the shared-bot work; this record was filed after the fact.
+Status: implemented — retrospective: derived `blocked` and the target park route shipped with the shared-bot work; this record was filed after the fact. Derived `blocked` stands; park was retired by the repository-keyed target model (2027-01-01).
 Spec: docs/specs/feature/bot-scope-and-claiming.md § Derived Blocked state
 
 ## Problem
@@ -14,6 +14,8 @@ Separately, one workspace can hold two live targets whose `account_login` is the
 ## Decision
 
 **Blocked is derived on every read.** `blockedReasonFor` (`src/dashboard/index.ts`) returns `bot_not_shared` exactly when the bot is `owned` and the target's workspace is not the bot's workspace. `BlockedReason` has that one member. There is no column and no projection: a re-share clears the state on the next read. Both detail payload faces carry `blocked` and, when true, `blocked_reason`; the page names the reason, hides the install/claim action and the bot-settings link, and still renders trigger, depth, gate and pause so the target remains readable.
+
+**Retired (2027-01-01):** the park mechanism below was removed by the repository-keyed target model; derived `blocked` above stands.
 
 **Park retires the claim, not the row.** `park` (`src/dashboard/targets-store.ts`) writes one batch — the `target.park` audit row, `review_enabled = 0`, and `account_login = NULL` — after the pre-read names a refusal. The park predicate `PARKABLE_TARGET` is repeated by both statements: a live target in the addressed workspace whose account another live target in that workspace also carries. Refusals write nothing:
 
@@ -35,6 +37,9 @@ Separately, one workspace can hold two live targets whose `account_login` is the
 ## Consequences
 
 - `blocked` is computed per request — the cost is the bot row the read already joins, and the correctness is that no state can drift.
+
+**Historical (park retired 2027-01-01):**
+
 - `audit_events.target_id` is nullable so a park audit row can name its target; the audit insert runs first in the batch because it reads the `account_login` the update clears.
 - A parked target keeps its policy, its reviews and its installation binding: re-claiming the login (or the operator unbinding it) is a separate act, and nothing about the park prevents it.
 - Parking a target does not touch the bot or its other targets, so a workspace can park one duplicate and keep the other live — which is the only outcome the refusal vocabulary permits.
