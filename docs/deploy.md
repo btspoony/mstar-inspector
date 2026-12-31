@@ -18,7 +18,7 @@ Merging to `main` triggers the **Deploy** workflow
 ([`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml)):
 
 - **Triggers** — `push` to `main` (skipped for `docs/**`, `.mstar/**`, `*.md`,
-  `LICENSE` — doc-only pushes need no redeploy) and manual `workflow_dispatch`
+  `LICENSE`, `.env.example` — doc-only pushes need no redeploy) and manual `workflow_dispatch`
   (emergency channel, not subject to the path filter). Deploys are serialized
   (`concurrency` group, no cancel-in-progress).
 - **Sequence** — `test` job (frozen installs and typecheck) →
@@ -112,7 +112,7 @@ account (`<CLOUDFLARE_ACCOUNT_ID>`):
 | | Staging | Production |
 |---|---|---|
 | Worker | `mstar-inspector` | `mstar-inspector-production` |
-| URL | `https://<staging-hostname>` (Workers Custom Domain) | `https://inspector.mstar.page` (Workers Custom Domain) |
+| URL | `https://<staging-hostname>` (API/dashboard-attached Workers Custom Domain) | `https://inspector.mstar.page` via the **12 Workers Routes** declared in `env.production.routes` (not a Custom Domain) |
 | Deploy trigger | every push to `main` — [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) | the Release workflow **dispatches** [`.github/workflows/deploy-prod.yml`](../.github/workflows/deploy-prod.yml) on a **non-prerelease** tag; a human-published non-prerelease Release triggers it directly, and `workflow_dispatch` on a **tag** ref serves bring-up / rollback — approval follows the test shards (§ Production approval gate and the tag gate) |
 | GitHub environment | `staging` | `production` |
 | Config block | top level of `wrangler.jsonc` | `env.production` (`wrangler deploy --env production`) |
@@ -120,6 +120,19 @@ account (`<CLOUDFLARE_ACCOUNT_ID>`):
 | KV (`IDEMPOTENCY_KV`) | `<staging-kv-id>` | `<prod-kv-id>` |
 | Queues | `review-queue` / `review-dlq`; signal `review-signal-queue` | `review-queue-prod` / `review-dlq-prod`; signal `review-signal-queue-production` |
 | Container application | `mstar-inspector-sandbox-v2` | `mstar-inspector-production-sandboxv1-sandbox` |
+
+Production is served by **12 Workers Routes**, not a Custom Domain: the
+marketing Worker owns `__PROD_ROUTE_HOST__/*` (including bare `/`, which
+therefore serves the marketing page in production while staging/self-hosted `/`
+serves the SPA root Hero), so a Custom Domain would claim that whole hostname
+and the second Worker could not exist. The `env.production.routes` patterns are
+`dashboard*`, `_internal_admin*`, `webhook/*`, `api/billing/*`, `api/ops/*`,
+`mcp*`, `.well-known/oauth-protected-resource*`,
+`.well-known/oauth-authorization-server`, `healthz`, `app-assets/*`,
+`index.html` and `setup/*` on `__PROD_ROUTE_HOST__` in the `__PROD_ZONE_NAME__`
+zone; Cloudflare resolves the longest match, so each one wins over the
+marketing route. The zone must be active and a proxied DNS record for
+`__PROD_ROUTE_HOST__` must exist — `zone_name` routes never create one.
 
 The tracked [`wrangler.jsonc`](../wrangler.jsonc) is a public **template**: the
 staging/production KV and D1 ids and the production route host/zone are
@@ -244,16 +257,18 @@ production path itself, both ahead of its first mutating command:
   post-deploy healthz smoke confirms the same identity on the live Worker
   afterwards.
 - **Step-scoped secrets and SHA-pinned actions.** No `production` secret sits
-  on the job: the job-level `env` carries only the two public variables
-  (`CLOUDFLARE_ACCOUNT_ID`, `OAUTH_CLIENT_ID`). Each secret is declared on
-  exactly the steps that consume it — `CLOUDFLARE_API_TOKEN` on the
-  wrangler-authenticating steps (account verification, D1 migrations, the
-  deploy, both `wrangler secret bulk` steps, the post-secret version
-  re-capture), `OAUTH_CLIENT_SECRET` / `DASHBOARD_SESSION_SECRET` /
-  `DASHBOARD_ENCRYPTION_KEY` on the required-secret preflight and the
-  required-secrets write, `DASHBOARD_ENCRYPTION_KEY` alone on the
-  encryption-key gate that proves it usable, and `ALERT_WEBHOOK_URL` on its
-  single bind-or-null-delete step — never on the job. No step that runs
+  on the job: the job-level `env` carries only the three public variables
+  (`CLOUDFLARE_ACCOUNT_ID`, `OAUTH_CLIENT_ID`, `PLATFORM_OPERATORS`). Each
+  secret is declared on exactly the steps that consume it —
+  `CLOUDFLARE_API_TOKEN` on the wrangler-authenticating steps (account
+  verification, D1 migrations, the deploy, both `wrangler secret bulk` steps,
+  the post-secret version re-capture), `OAUTH_CLIENT_SECRET` /
+  `DASHBOARD_SESSION_SECRET` / `DASHBOARD_ENCRYPTION_KEY` /
+  `R2_PRESIGN_ACCESS_KEY_ID` / `R2_PRESIGN_SECRET_ACCESS_KEY` on the
+  required-secret preflight and the required-secrets write,
+  `DASHBOARD_ENCRYPTION_KEY` alone on the encryption-key gate that proves it
+  usable, and `ALERT_WEBHOOK_URL` on its single bind-or-null-delete step —
+  never on the job. No step that runs
   third-party
   action code (`actions/checkout`, `oven-sh/setup-bun`,
   `actions/upload-artifact`) therefore has a secret in its environment, and
@@ -433,10 +448,14 @@ plan, and both rejected for now in favour of the applied approval gate.
    one only a per-environment provider credential can close.
 
 3. **Variables and secrets** — the repository **variables**
-   `CLOUDFLARE_ACCOUNT_ID` (`<CLOUDFLARE_ACCOUNT_ID>`) and
-   `OAUTH_CLIENT_ID` are shared by both environments (an environment-level
-   value overrides the repository one); the **secrets** are per-environment,
-   so every one of them must also exist under `production`:
+   `CLOUDFLARE_ACCOUNT_ID` (`<CLOUDFLARE_ACCOUNT_ID>`), `OAUTH_CLIENT_ID` and
+   `PLATFORM_OPERATORS` are shared by both environments (an environment-level
+   value overrides the repository one); the deployment additionally reads the
+   six wrangler-template variables (`STAGING_KV_ID`, `STAGING_D1_ID`,
+   `PROD_KV_ID`, `PROD_D1_ID`, `PROD_ROUTE_HOST`, `PROD_ZONE_NAME`, § Wrangler
+   config template and rendering) and the `production`-only `PROD_ENV_MARKER`.
+   The **secrets** are per-environment, so every one of the five required
+   Worker secrets must also exist under `production`:
 
    | Name | Kind | Value |
    |---|---|---|
@@ -444,6 +463,8 @@ plan, and both rejected for now in favour of the applied approval gate.
    | `OAUTH_CLIENT_SECRET` | secret | **copy** the secret of whichever OAuth App production's `OAUTH_CLIENT_ID` names — the shared App by default, or production's own App (step 4) — it is a provider credential, not a generated value |
    | `DASHBOARD_SESSION_SECRET` | secret | **new** random (`openssl rand -base64 32`) |
    | `DASHBOARD_ENCRYPTION_KEY` | secret | **new** random (`openssl rand -base64 32`) — production D1 starts empty (step 1) |
+   | `R2_PRESIGN_ACCESS_KEY_ID` | secret | R2 API token access key id scoped to **Object Read Only** on the review-input bucket (not the account API token); required in both environments; missing fails presigned URL signing closed (§ R2 review-input bucket) |
+   | `R2_PRESIGN_SECRET_ACCESS_KEY` | secret | matching R2 API token secret key; required in both environments |
    | `ALERT_WEBHOOK_URL` | secret | optional; generic alert webhook for the ops sweep; unset = log-only alerting (§ Ops config) |
    | `BILLING_HANDOFF_URL` / `BILLING_GATEWAY_SECRET` (operator-managed) | secret | managed per environment in the deployment's secret store; never in GitHub Secrets and never written or `null-delete`d by the deploy workflows. `BILLING_HANDOFF_URL` is the absolute https browser handoff endpoint; `BILLING_GATEWAY_SECRET` signs handoff payloads and verifies inbound catalog and event webhooks. The inbound catalog/event webhooks require only `BILLING_GATEWAY_SECRET` plus DB; subscription command/handoff routes and the tenant catalog read (`GET /dashboard/:workspaceRef/api/billing/catalog`) require both `BILLING_HANDOFF_URL` and `BILLING_GATEWAY_SECRET`. Missing configuration fails closed with `503 billing_gateway_unconfigured` |
 
@@ -469,13 +490,15 @@ plan, and both rejected for now in favour of the applied approval gate.
    still not observable from inside the run: a same-named repository-level
    secret is indistinguishable from the environment one by any assertion the
    workflow can make. Confirm at bring-up — and on any later secret rotation —
-   that the three secrets above (`OAUTH_CLIENT_SECRET`,
-   `DASHBOARD_SESSION_SECRET`, `DASHBOARD_ENCRYPTION_KEY`) are defined under
-   **Settings → Environments → `production` → Secrets**, not merely at the
-   repository level; and if a repository-level (or organization-level)
-   fallback ever fired, **rotate both keys** — the session secret invalidates
-   the cookies it signed, the encryption key needs the stored App credentials
-   re-encrypted — because the two environments would have shared them.
+   that the five required secrets above (`OAUTH_CLIENT_SECRET`,
+   `DASHBOARD_SESSION_SECRET`, `DASHBOARD_ENCRYPTION_KEY`,
+   `R2_PRESIGN_ACCESS_KEY_ID`, `R2_PRESIGN_SECRET_ACCESS_KEY`) are defined
+   under **Settings → Environments → `production` → Secrets**, not merely at
+   the repository level; and if a repository-level (or organization-level)
+   fallback ever fired, **rotate the affected credentials** — the session
+   secret invalidates the cookies it signed, the encryption key needs the
+   stored App credentials re-encrypted, and the R2 presign pair must be
+   re-minted — because the two environments would have shared them.
 
 4. **Production OAuth callback — required before the first production
    login.** The dashboard derives its callback from the request origin
@@ -522,12 +545,17 @@ plan, and both rejected for now in favour of the applied approval gate.
    **Once approved, the run mutates in this order: assert the required
    `production` secrets (pure preflight, no mutation) → resolve the deploy tag
    and validate it against the checked-out version surfaces (pre-mutation,
-   § Production environment) → apply the prod D1
-   migrations → `wrangler deploy --env production --var DEPLOYMENT_MODE:saas` →
-   write the `production` secrets → **`wrangler deploy --env production --var
-   DEPLOYMENT_MODE:saas`** (the version that actually serves: a `secret bulk`
-   republishes the config value, so the LAST version-creating command must be
-   this one) → re-read the live Worker version → smoke.** Deploying *before* the
+   § Production environment) → apply the prod D1 migrations → replay the
+   idempotent App-attribution repair → zero-orphan and encryption-key gates →
+   create the private review-input bucket → **Deploy Worker (prod)**
+   (`wrangler deploy --env production --config ./wrangler.deploy.jsonc
+   --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:…"
+   --var "REVIEW_INPUT_ACCOUNT_ID:…" --var "BILLING_LIVEMODE:true"`) → write the
+   `production` secrets (`wrangler secret bulk`, then the optional
+   `ALERT_WEBHOOK_URL` bind/null-delete) → **Deploy serving version (prod)** —
+   the LAST version-creating command, so the serving version carries the
+   deployment shape (a `secret bulk` republishes the config value) → re-read the
+   live Worker version → smoke.** Deploying *before* the
    secrets is deliberate: the
    earlier order wrote them first, and on a first bring-up that made wrangler
    materialise a **bound-less draft Worker** (`mstar-inspector-production`
@@ -562,10 +590,11 @@ plan, and both rejected for now in favour of the applied approval gate.
    `{"ok":true,"version":"v<tag>"}`.
 
    **If the first run reds at that smoke, the deploy itself still
-   succeeded.** This first run also creates the `inspector.mstar.page`
-   Workers Custom Domain, and certificate/DNS provisioning can outlast the
-   smoke's ~3.5-minute budget (5 attempts × `curl --max-time 30` + 10s
-   sleeps), so healthz can still be unreachable when the loop gives up.
+   succeeded.** This first run also publishes the 12 `inspector.mstar.page`
+   Workers Routes declared in `env.production.routes`, and DNS/route
+   propagation can outlast the smoke's ~3.5-minute budget (5 attempts ×
+   `curl --max-time 30` + 10s sleeps), so healthz can still be unreachable
+   when the loop gives up.
    Recovery is to re-dispatch the same tag
    (`gh workflow run deploy-prod.yml --ref <tag>`): the migrations are a
    no-op against the already-migrated database and the secrets are re-injected
@@ -573,33 +602,42 @@ plan, and both rejected for now in favour of the applied approval gate.
 
 ### `env.production.vars` is the plain-var roster for production
 
-`wrangler.jsonc` `env.production.vars` holds the only production plain var
-declared in config, `DEPLOYMENT_MODE` (§ Deployment mode — `saas`,
-re-supplied on every deploy by both workflows, so the `--var` there wins);
-changing it means editing `env.production.vars` **and** the
-`--var "DEPLOYMENT_MODE:…"` in both workflows, then redeploying.
-`PLATFORM_OPERATORS` is the other plain
-var, but it is neither declared here nor durable on the Worker: it is bound
-from the GitHub repository variable on every deploy (§ Platform operators), so
-a hand-set value is replaced by that command. No dashboard-set plain var
-survives either: wrangler accepts `keep_vars` only at the top level
-and **rejects it inside an environment block**
-(`Unexpected fields found in env.production field: "keep_vars"`), so an
-automated `wrangler deploy --env production` wipes dashboard-set plain vars.
-This repo declares no top-level `keep_vars` either, so a dashboard-set plain
-var is not durable on staging.
+`wrangler.jsonc` declares four plain vars per environment — `DEPLOYMENT_MODE`
+(`self-hosted` top level, `saas` in `env.production`, § Deployment mode),
+`BILLING_LIVEMODE` (`false` top level, `true` in `env.production`),
+`REVIEW_INPUT_ACCOUNT_ID` (empty in the template; both workflows pass the
+account id with `--var`) and `REVIEW_INPUT_BUCKET_NAME`
+(`mstar-inspector-review-input` top level,
+`mstar-inspector-production-review-input` in `env.production`). Both deploy
+workflows re-supply `DEPLOYMENT_MODE:saas`, `BILLING_LIVEMODE` (`false`
+staging, `true` production), `REVIEW_INPUT_ACCOUNT_ID` and `PLATFORM_OPERATORS`
+with `--var` on every deploy-capable step, so the `--var` values win; changing
+one means editing `wrangler.jsonc` **and** the `--var` in both workflows, then
+redeploying. `PLATFORM_OPERATORS` (the fifth Worker var) is not declared in
+`wrangler.jsonc`: it is bound from the GitHub repository variable on every
+deploy (§ Platform operators), so a hand-set value is replaced by that
+command. No dashboard-set plain var survives either: wrangler accepts
+`keep_vars` only at the top level and **rejects it inside an environment
+block** (`Unexpected fields found in env.production field: "keep_vars"`), so
+an automated `wrangler deploy --env production` wipes dashboard-set plain
+vars. This repo declares no top-level `keep_vars` either, so a dashboard-set
+plain var is not durable on staging. The Deploy-time layer section of
+`docs/runtime-configuration.md` is the full inventory.
 
 **No review control is a plain var, and nothing here changes review
 behaviour.** Every review setting is a D1 row read per decision point, so the
-var wipe costs nothing. Trigger mode, depth, the Check gate, draft review,
-and the business pause live on `review_targets` (a target with
-`follow_workspace_defaults = 1` reads the workspace defaults, including
-`workspaces.default_review_level` and `workspaces.check_min_score`). A null
-effective level falls through to `review.level.default`. The runtime image is
-`review_bots.sandbox_image_id`. `github_apps.review_enabled` remains an
-operational pause the webhook and the consumer still honor; the dashboard
-pause writes the target (or `workspaces.default_review_enabled` when the
-target follows the workspace). `0067` dropped the owner allowlist. The
+var wipe costs nothing. Trigger mode, depth, the Check gate, draft review, and
+the business pause live on `review_targets`; a target inherits each workspace
+default independently through its 6-bit `review_config_override_mask` (a set
+bit answers from the target row, a clear bit from the workspace defaults —
+`workspaces.default_review_trigger_mode`, `workspaces.default_review_level`,
+`workspaces.check_min_score` / `workspaces.default_check_pass_verdicts`,
+`workspaces.default_review_drafts`, `workspaces.default_review_enabled`). A
+null effective level falls through to `review.level.default`. The runtime
+image is `review_bots.sandbox_image_id`. `github_apps.review_enabled` remains
+an operational pause the webhook and the consumer still honor; the dashboard
+pause writes the target, or `workspaces.default_review_enabled` when mask bit
+32 (`review_enabled`) is clear. `0067` dropped the owner allowlist. The
 `review_global` server flag and the platform scheduling keys (system cap,
 workspace default, multi-push strategy and rapid-push debounce) are D1 rows.
 `docs/runtime-configuration.md` is the inventory. There is no
@@ -727,7 +765,7 @@ config: it is a **Worker var bound from the GitHub repository variable**
 `vars.PLATFORM_OPERATORS` (Settings → Secrets and variables → Actions →
 **Variables**), which is the single source of truth. Both the Deploy and the
 Prod release workflow already pass it unconditionally as
-`wrangler deploy --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}"` on every
+`wrangler deploy --config ./wrangler.deploy.jsonc --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}"` on every
 deploy-capable step, so the value configured in GitHub is what the Worker
 carries after any deploy — a plain var hand-set on the Worker (dashboard or a
 one-off `wrangler deploy --var`) is overwritten by that command on every deploy
@@ -964,30 +1002,34 @@ the workspace. Three invariants carry that guarantee:
 2. **The zero-orphan gate.** Both deploy workflows assert zero unmapped Apps
    before any deploy-capable step, and again against the version serving traffic
    (§ Gate ordering) — a gap can neither reach nor survive a deploy.
-3. **One App route family.** `/dashboard/<workspace-slug>/apps…` is the only
-   App route family. The pre-workspace root paths are unknown paths now, so they
-   answer 404.
+3. **One workspace route family.** Every dashboard page under
+   `/dashboard/<workspaceRef>/…` is scoped to that workspace; `/dashboard` and
+   `/dashboard/apps` are root redirects, and `/dashboard/apps/<appId>` still
+   serves the legacy App detail page.
 
 | Path | Answers |
 |---|---|
-| `/dashboard/<slug>/repos` | that workspace's repositories (the dashboard default) |
-| `/dashboard/<slug>/repos/<targetId>` | one repository's review settings, insights and pull requests |
-| `/dashboard/<slug>/apps` | that workspace's Apps |
-| `/dashboard/<slug>/apps/<app>/settings` | that App's settings |
-| `/dashboard/<slug>/members` | that workspace's members |
-| `/dashboard/<slug>/settings` | that workspace's settings (owner-only) |
-| `/dashboard/<slug>/api/apps` | that workspace's Apps API |
-| `/dashboard/<slug>/api/apps/<app>/…` | that App's API |
-| `/dashboard/apps…`, `/dashboard/api/apps…` | 404 (`/dashboard/apps` itself is a dashboard root and redirects) |
+| `/dashboard/<ref>/repos` | that workspace's repositories (the dashboard default) |
+| `/dashboard/<ref>/repos/<targetId>` | one repository's review settings, insights and pull requests |
+| `/dashboard/<ref>/prs`, `/insights` | the workspace's pull requests and insights pages |
+| `/dashboard/<ref>/apps` | that workspace's Apps |
+| `/dashboard/<ref>/apps/<appId>?tab=settings` | that App's GitHub identity settings (credentials, webhook, visibility, client secret) |
+| `/dashboard/<ref>/apps/<appId>?tab=installations`, `?tab=delivery` | that App's installations and deliveries |
+| `/dashboard/<ref>/bots`, `/dashboard/<ref>/bots/<botId>` | the workspace's Bot directory and one Bot's configuration (model chain, per-role overrides, provider keys, review settings) |
+| `/dashboard/<ref>/members` | that workspace's members |
+| `/dashboard/<ref>/settings` | that workspace's settings (owner-only) |
+| `/dashboard/<ref>/api/…` | that workspace's API (`/api/apps`, `/api/review-bots/<botId>/…`, `/api/targets/…`) |
+| `/dashboard/apps/<appId>/settings`, `/dashboard/<ref>/apps/<appId>/settings`, `/dashboard/<ref>/apps/<appId>/bot` | 302 redirect to `/dashboard/…/apps/<appId>?tab=settings` |
+| `/dashboard`, `/dashboard/apps` | 302 redirect to `/dashboard/<workspaceRef>/repos` |
 
 The workspace route family is the **second** segment that scopes a path to a
-workspace: `repos`, `apps`, `members`, `settings`, `api` (one array,
+workspace: `repos`, `apps`, `members`, `settings`, `api`, `review-bots`,
+`bots`, `onboarding`, `prs`, `insights` (one array,
 `WORKSPACE_FAMILY_SEGMENTS` in
 [`src/spa/routes.ts`](../src/spa/routes.ts), which both the SPA matcher and the
-Worker gate read). `apps`, `members` and `api` carry Worker routes below that
-prefix; `repos` and `settings` are served by the shell alone (the repository
-overview and the workspace settings page), so the Worker's route-family gate
-admits exactly the other three.
+Worker gate read). The Worker's route-family gate admits every segment except
+`repos` and `settings`, which are served by the shell alone (the repository
+and workspace settings pages).
 
 The reserved first segments (`apps`, `api`, `oauth`, `members`, `login`,
 `logout`, `manifest`, `locale`, `healthz`) never name a workspace. That is a
@@ -1034,10 +1076,11 @@ removed with it, so rollback is a `git revert` of the commit that deleted it
 face served the pre-workspace route family, which already answered 404 under
 the workspace routes.
 
-The removal is recorded in `.changes/unreleased/deployment-mode.md`, which is
-the only place the retired name appears literally. The deploy-guard tests under
-`tests/scripts/` assemble it from fragments to assert no workflow brings it
-back, and are the reason a search may still surface those files.
+The removal is recorded in the released changelog fragment
+(`.changes/archive/1.0.0-rc.1/deployment-mode.md`), which is the only place the
+retired name appears literally. The deploy-guard tests under `tests/scripts/`
+assert that no deploy workflow brings the retired tenant-mode variable back,
+and are the reason a search may still surface those files.
 
 ## Deployment mode (`DEPLOYMENT_MODE`)
 
@@ -1053,17 +1096,26 @@ empty-instance story.
 Once `users` is not empty, neither shape shows the guidance. **There is no
 default.** Unset, empty and every other value fail loud: `deploymentModeOf` in
 [`src/worker/env.ts`](../src/worker/env.ts) throws
-`DEPLOYMENT_MODE must be "self-hosted" or "saas", received <value>`, and both
-read faces answer `500` with that text — never a guidance page, never a
+`DEPLOYMENT_MODE must be "self-hosted" or "saas", received <value>`, and the
+request faces answer `500` with that text — never a guidance page, never a
 fallback.
 
-**Two read faces, both named.**
-[`src/worker/spa-dispatch.ts`](../src/worker/spa-dispatch.ts) (the boot payload
-for the login/landing face) and the OAuth callback in
-[`src/dashboard/index.ts`](../src/dashboard/index.ts) (the post-login landing
-decision, where the empty-`users` check composes with the shape). The webhook
-face and the queue consumer never read it — a bad value must not 404 webhooks
-or kill reviews.
+**The read faces.**
+[`src/worker/index.ts`](../src/worker/index.ts) reads it on every request and
+scheduled invocation: the top-level router mounts the admin console and
+billing app only when the mode is `saas`; the webhook enqueue passes the mode
+(`saas` / `self-hosted`) into bot selection (`selectReviewBot`); the scheduled
+handler gates the SaaS-only lanes (catalog crossing and deferred billing
+reconciliation) and passes the mode into `runSweep`.
+[`src/worker/spa-dispatch.ts`](../src/worker/spa-dispatch.ts) reads it for the
+boot payload, the first-instance cookie and the login/landing face, and
+[`src/dashboard/index.ts`](../src/dashboard/index.ts) reads it for the
+post-login landing decision, workspace plan resolution and the billing routes
+(`src/dashboard/billing-routes.ts`, `billing-topup-routes.ts` answer 404
+unless `saas`). [`src/admin/index.ts`](../src/admin/index.ts) reads it for the
+`dashboard.public_origin` default (`PUBLIC_ORIGIN_SAAS_DEFAULT` on `saas`,
+`null` otherwise). The queue consumer does not read it — a bad value must not
+kill reviews.
 
 **It rides `--var`, and the shape is deploy wiring, not a rehearsal.** Both
 workflows pass `--var DEPLOYMENT_MODE:saas`; the parity lock in
@@ -1073,8 +1125,9 @@ back to the config value. The **top-level `vars`** declares
 `DEPLOYMENT_MODE: "self-hosted"` instead — that block is what `wrangler dev` and
 a manual **self-hosted** deploy resolve, so a local instance starts self-hosted
 without any `--var`. A manual deploy to this repo's staging must pass the flag
-too (`wrangler deploy --var "DEPLOYMENT_MODE:saas"`): without it the run takes
-the top-level `self-hosted` and serves the wrong shape. The two values disagree
+too (`wrangler deploy --config wrangler.local.jsonc --var
+"DEPLOYMENT_MODE:saas"`): without it the run takes the top-level `self-hosted`
+and serves the wrong shape. The two values disagree
 on purpose; the parity lock pins each to its block.
 
 **The container image is rebuilt, not byte-identical.** Both images are built
@@ -1103,8 +1156,8 @@ Each deploy run performs, in order:
    here, before `0056` renames the tables it names. `0030` is
    the one-time, cutover-scoped membership backfill and runs here exactly once.
 2. **Replay** [`scripts/workspace-backfill.sql`](../scripts/workspace-backfill.sql)
-   — `0027`'s statement in the post-rename names (`review_bots`,
-   `bot_workspaces(bot_id)`): `INSERT … SELECT … WHERE NOT EXISTS`, so a re-run
+   — the attribution repair in the current table names (`app_workspaces(app_id)`
+   and `review_bots`): `INSERT … SELECT … WHERE NOT EXISTS`, so a re-run
    repairs a partially applied deploy and inserts nothing that exists. It writes
    **no** `workspace_members` row: replaying a per-person write is what made a
    routine deploy re-add every login (removed members included) to `default`.
@@ -1161,17 +1214,18 @@ coordinates come from the rendered `wrangler.local.jsonc` (`STAGING_KV_ID` /
   `scheduling_policy: "durable_object"`, container app `mstar-inspector-sandbox-v2`). The old
   `mstar-inspector-sandbox` app is orphaned by the cutover — delete it after the switch.
   - **Fresh workers (new account, DR rebuild, recreated smoke worker)**: the retained `v1` tag still
-    declares `new_sqlite_classes: ["Sandbox"]`, and wrangler 4.147.0 replays every unapplied migration
-    on a first deploy. The worker entry therefore keeps exporting a MINIMAL compatibility `Sandbox`
-    class — empty, serves no requests, no container, no binding traffic (`SandboxV1` is the only live
-    implementation) — so the legacy migration stays replayable and a fresh deploy succeeds.
-  - **The compatibility `Sandbox` export is a PERSISTENT requirement, not a temporary shim.** The retained
-    `v1` tag (`new_sqlite_classes: ["Sandbox"]`) must stay declared forever (migration history is never
-    edited), and any worker created from scratch replays *every* unapplied step — so this module must always
-    export `Sandbox` for that replay to validate, whether or not a later `v3` tag unmounts the class from
-    NEW namespaces. Ordered sequence: 1) ops deletes the orphaned `mstar-inspector-sandbox` container
-    application; 2) a later `v3` tag with `deleted_classes: ["Sandbox"]` stops new namespaces from carrying
-    it; 3) **the `Sandbox` class export stays** — it is what keeps `v1` replayable for any future fresh
+    declares `new_sqlite_classes: ["Sandbox"]`, and the pinned wrangler CLI replays every unapplied
+    migration on a first deploy. The worker entry therefore keeps exporting a MINIMAL compatibility
+    `Sandbox` class — empty, serves no requests, no container, no binding traffic (`SandboxV1` is the
+    only live sandbox implementation) — so the legacy migration stays replayable and a fresh deploy
+    succeeds.
+  - **The compatibility `Sandbox` export is a PERSISTENT requirement, not a temporary shim.** The
+    retained `v1` tag (`new_sqlite_classes: ["Sandbox"]`) must stay declared forever (migration history
+    is never edited), and any worker created from scratch replays *every* unapplied step — so this
+    module must always export `Sandbox` for that replay to validate. The current migration list is
+    `v1` (`Sandbox`), `v2` (`SandboxV1`), `v3` (`PrReviewCoordinator`) and `v4` (`KeyCooldownV1`); no tag
+    deletes a class. Ops still deletes the orphaned `mstar-inspector-sandbox` container application,
+    and **the `Sandbox` class export stays** — it is what keeps `v1` replayable for any future fresh
     worker, and removing it re-arms the upload rejection this section exists to prevent. Removing the
     export would first require rewriting the retained `v1` history into a single consolidated migration
     chain and re-verifying BOTH an existing worker and a fresh one — explicitly out of scope for this
@@ -1183,16 +1237,16 @@ coordinates come from the rendered `wrangler.local.jsonc` (`STAGING_KV_ID` /
 > (`mstar-inspector-db`); a production apply uses
 > `mstar-inspector-prod-db --remote --env production`.
 
-The apply is **preceded by a pre-apply snapshot** — the restore point
-every `0024`/`0025` rollback refers to (§ Rollback). `0024` rebuilds
-`app_provider_keys` and `app_custom_providers` (create → copy → drop → rename)
-and the store promotes each carried-over row to the `key_id` pool key on its
-first touch, so pre-`0024` code cannot read the live schema afterwards; the
-snapshot is also the only recovery if the four-statement rebuild is
-interrupted mid-file. **Keep it** — it is the rollback's restore point, and a
-bookmark expires 30 days after it was taken. It is also `0025`'s restore point:
-`0025` rebuilds `app_provider_models`, and the snapshot is the same file for
-both (it is taken before the apply, so it holds the pre-`0024` schema).
+The apply is **preceded by a pre-apply snapshot** — the restore point every
+rollback across a table-rebuilding migration refers to (§ Rollback). `0024`
+rebuilt the pre-split provider tables (create → copy → drop → rename) and the
+store promotes each carried-over row to the `key_id` pool key on its first
+touch, so pre-`0024` code cannot read that schema afterwards; `0025` rebuilt
+the per-key model-evidence table with a deliberately empty copy; `0115` rebuilt
+the configuration tables onto `review_bots`. The snapshot is also the only
+recovery if a four-statement rebuild is interrupted mid-file. **Keep it** — it
+is the rollback's restore point, and a bookmark expires 30 days after it was
+taken.
 
 **Confirm the storage backend FIRST.** Time Travel only exists on the current
 (GA) backend: on a legacy `alpha` database the Time Travel commands fail
@@ -1203,7 +1257,7 @@ bookmark path below cannot be followed at all — use the export fallback.
 # 1a. Which backend? The Time Travel guard IS the discriminator: the pinned
 #     CLI reads the database's storage version server-side and refuses an alpha
 #     DB. (`wrangler d1 info … --json | jq -r .version` cannot answer this —
-#     wrangler 4.147.0 deletes the `version` key before printing, so it is
+#     the pinned wrangler CLI deletes the `version` key before printing, so it is
 #     always null.)
 #       prints a bookmark line                                  → GA   → step 1b
 #       fails: "Time travel is not available for alpha D1..."   → alpha → step 1b′
@@ -1231,47 +1285,20 @@ wrangler d1 migrations apply mstar-inspector-db --config wrangler.local.jsonc   
 Local dev has no Time Travel backend and no remote counterpart to export — the
 snapshot covers the remote (`--remote`) database only; recreate local dev from
 the migrations. On the automated path the workflow applies the migrations, so
-take the snapshot **before pushing the merge** that carries `0024`/`0025`
-(§ Automated deploy).
+take the snapshot **before pushing the merge** that carries a table-rebuilding
+migration (§ Automated deploy).
 
-| Migration | Contents |
-|---|---|
-| `0001_reviews` | reviews + findings base tables (Central Review Store) |
-| `0002_mstar_review_v1` | mstar.review/v1 envelope columns (era lock: `envelope IS NOT NULL` ⇔ v1 row) |
-| `0003_dashboard_users` | dashboard membership |
-| `0004_github_apps` | multi-App registry (secretbox-encrypted App credentials) |
-| `0005_reviews_app_id` | `reviews.app_id` attribution (NULL = historical rows from the retired global App — archaeology: the legacy env-App face was deleted) |
-| `0006_app_provider_config` | per-App BYOK provider keys + model chain |
-| `0007_reviews_app_id_index` | index on `reviews.app_id` |
-| `0008_github_apps_ops` | per-App ops columns (`review_enabled` pause switch) |
-| `0009_app_model_roles` | per-App per-role model overrides |
-| `0010_review_failures` | all-stage failure table — the cron sweep's signal |
-| `0011_webhook_deliveries` | per-App webhook delivery log |
-| `0012_custom_providers_and_key_updated_at` | per-App custom provider declarations + provider-key `updated_at` |
-| `0013_findings_review_id_index` | index on `findings.review_id` — insights/previous-round lookups |
-| `0014_idx_reviews_reviewed_at` | index on `reviews.reviewed_at` — insights window scans |
-| `0015_provider_verification` | per-App key `verified_at`/`verified_status` + `app_provider_models` cache |
-| `0016_users_login_nocase_unique` | NOCASE unique index on `users.github_login` — case-insensitive membership uniqueness (QC W-1) |
-| `0017_app_model_chains` | default + named model chains (`app_model_chains` + `app_model_chain_seats`), backfilled from `app_model_config`/`app_model_roles` |
-| `0018_app_sandbox_images` | `github_apps.sandbox_image_id` NOT NULL DEFAULT 'omp' — backfills live AND soft-deleted rows, so no manager visit is needed after deploy. `0116` copies the value onto `review_bots.sandbox_image_id` and drops the App column; the live write is the bot row |
-| `0019_github_apps_metadata` | five metadata-only ADD COLUMNs caching the App's public GitHub profile (`github_name`/`github_description`/`github_html_url`/`github_avatar_url`/`github_metadata_synced_at`) for the settings info card — all nullable, safe over a live DB |
-| `0020_finding_lifecycle` | the finding-lifecycle and private pre-publication journal tables (`review_publications`, `review_findings`, `review_finding_rounds`, `review_threads`) — publication proof, closure and thread-resolution state (spec §7.1) |
-| `0021_review_checks` | the per-attempt Check registry (`review_checks`) behind the advisory Check Runs, with `UNIQUE(attempt_key, generation)` and the partial unique index keeping at most one nonterminal generation per attempt key (spec §7.1/§7.9) |
-| `0022_app_trigger_mode` | `github_apps.review_trigger_mode` TEXT NOT NULL DEFAULT 'every_push' CHECK (review_trigger_mode IN ('open','every_push','manual')) — the per-App review trigger mode (spec `review-trigger-policy.md` §2); metadata-only ADD COLUMN, existing rows (live and soft-deleted) materialize to the `every_push` default, no manager visit needed. `0057` moves the column onto `review_targets`; a following target reads `workspaces.default_review_trigger_mode` (`0067`) |
-| `0023_removed_logins` | `removed_logins` — removal tombstones: the key is `github_login` with the same NOCASE comparison as `users.github_login` (0016 parity), `removed_at` is required, `removed_by` is the acting operator's login (NULL when no actor was in scope). Written in the SAME transaction as the `users` row delete by the deployment-operator removal path, so `signInDashboardUser` denies a removed login on every later sign-in — the removal outranks the open sign-in — while `createUser` clears the record on a deliberate re-admission. A workspace membership removal never writes it |
-| `0024_provider_multi_key` | `app_provider_keys` moves to the per-key pool primary key `(app_id, provider, key_id)`, and the new `app_custom_provider_keys` table takes over the custom-provider key material `app_custom_providers` no longer holds. SQLite cannot change a primary key in place, so both tables are rebuilt (create → copy → drop → rename); existing rows are carried across verbatim under the empty-string `key_id` sentinel and the store promotes each row on its first touch. Forward-only: a rollback means reverting the deploy AND restoring the pre-apply snapshot taken before the apply (§ Rollback). Must apply after `0004`/`0006`/`0012`/`0015` |
-| `0025_provider_model_evidence` | `app_provider_models` moves to the per-key primary key `(app_id, provider, key_id)` — one EVIDENCE row per key instead of one aggregate row per provider, and the store recomputes the models the settings faces offer as the intersection over the current pool's keys on every read. Rebuilt (create → copy → drop → rename) with a deliberately EMPTY copy: the pre-`0025` rows are un-attributable aggregates, and this is a rebuildable derived cache, so an affected provider shows the probe-only face until EVERY current key of that provider has been re-verified: the offered set is recomputed on read as the intersection over the current pool's per-key reports, so re-verifying only ONE key of a multi-key pool still leaves it empty — each key needs its own report, and those reports must share at least one model, because that shared model is what becomes offerable. Key material, envelopes and chains are untouched. Forward-only: a rollback means reverting the deploy AND restoring the same pre-apply snapshot `0024` needs (§ Rollback). Must apply after `0004` and `0015` |
-
-Migrations are **forward-only** (0002 precedent): never hand-edit an applied
-migration; add the next file. Apply order matters for the newest pair: `0023`
-must exist before the code that reads `removed_logins` runs (the Deploy
-workflow applies migrations before deploying) — a code rollback to a version
-predating `0023` stays safe, because that version ignores the new table,
-while rolling the SCHEMA back is not supported. `0024` (the per-key provider
-pool) and `0025` (the per-key model evidence, which must apply AFTER `0024`)
-apply last of all, and their rollback needs the pre-apply snapshot
-(§ Rollback).
-Note: migration 0006's `app_model_config` comment ("NULL / absent row = unset → falls back to the global OMP_REVIEW_MODEL") is superseded by AL-24-5 — chain-less Apps fail closed, no global chain since v0.9.
+[`migrations/`](../migrations/) is the authoritative forward-only chain (0001
+through the current head — 190 files at this release); each file's header
+states its purpose and its ordering constraints. Migrations are **forward-only**
+(0002 precedent): never hand-edit an applied migration; add the next file. The
+Deploy workflow applies migrations before deploying, so a code rollback to a
+version predating a new table stays safe (that version ignores the table),
+while rolling the SCHEMA back is not supported. A rollback that reverts code
+past a table-rebuilding migration (`0024`, `0025`, `0115`) needs the pre-apply
+snapshot as well (§ Rollback). Migration `0006`'s old comment about a global
+`OMP_REVIEW_MODEL` fallback is superseded by AL-24-5 — chain-less Apps fail
+closed, no global chain since v0.9.
 
 #### Upgrade step after `0038_webhook_path_drop` (every deployed App, REQUIRED)
 
@@ -1288,10 +1315,11 @@ with **no compatibility path** — GitHub keeps delivering to it and gets a
    write lock on `github_apps` during the apply and no data loss — every row
    survives. Nothing is backfilled: the two URL segments already exist in the
    database.
-2. For each live App, open its settings card
-   (`/dashboard/{workspace_id}/apps/{github_app_id}/settings`). The card shows
-   **both segments** — the GitHub App id, the **Local App ID**, and the exact
-   **Webhook URL** — copy that URL.
+2. For each live App, open its App settings tab
+   (`/dashboard/<workspaceRef>/apps/<appId>?tab=settings`, where `<appId>` is the
+   numeric GitHub App ID). The tab shows the **GitHub App ID** and the exact
+   **Webhook URL**; the URL's path is `/webhook/<workspace_id>/<app_id>` — copy
+   that URL.
 3. In the GitHub App settings → **Webhook**, replace **Webhook URL** with the
    copied `https://<worker-host>/webhook/<workspace_id>/<app_id>` and save.
    Until this is done the App receives no events (its GitHub deliveries 404).
@@ -1308,8 +1336,10 @@ backfill** — the GitHub-side slug is only knowable from GitHub. So right
 after the deploy, every App that predates this change answers to **no
 mention at all** until its metadata is synced once:
 
-1. Open each App's settings page once, or press **Refresh from GitHub** on that
-   card (`POST /api/apps/{githubAppId}/refresh-metadata`). Either one syncs the
+1. Open each App's settings tab once
+   (`/dashboard/<workspaceRef>/apps/<appId>?tab=settings`), or press **Refresh
+   from GitHub** on that card (`POST /api/apps/{githubAppId}/refresh-metadata`).
+   Either one syncs the
    App: a row whose `github_slug` is still NULL counts as unsynced even inside
    the read path's 24h metadata TTL, so opening the page does fetch. A failed
    sync is retried by the read path at most once per TTL window
@@ -1339,13 +1369,30 @@ local `wrangler dev` only; never put secrets in git (full per-key notes in
 drop the prefix, while the **Worker-side** names (the keys `wrangler secret
 bulk` writes, and what `src/worker/env.ts` reads) stay unchanged:
 
-| GitHub name (create in staging env) | Worker secret name (bulk key — unchanged) | Kind | Required | Purpose |
+| GitHub name (create per environment) | Worker secret name (bulk key — unchanged) | Kind | Required | Purpose |
 |---|---|---|---|---|
+| `CLOUDFLARE_API_TOKEN` | — (CI only, never injected) | secret | CI | wrangler authentication for the deploy workflows |
 | `OAUTH_CLIENT_ID` | `GITHUB_OAUTH_CLIENT_ID` | **variable** (not sensitive) | dashboard | user OAuth login (distinct from the review App) |
 | `OAUTH_CLIENT_SECRET` | `GITHUB_OAUTH_CLIENT_SECRET` | secret | dashboard | user OAuth login App secret |
 | `DASHBOARD_SESSION_SECRET` | `DASHBOARD_SESSION_SECRET` | secret | dashboard | session-cookie HMAC key |
 | `DASHBOARD_ENCRYPTION_KEY` | `DASHBOARD_ENCRYPTION_KEY` | secret | multi-App | AES-256-GCM master key for the D1-stored App credentials and the Ops control-plane key pool |
-| `ALERT_WEBHOOK_URL` | `ALERT_WEBHOOK_URL` | secret | no — **NEW** | ops sweep alert webhook; unset = log-only alerting (§ Ops config) |
+| `R2_PRESIGN_ACCESS_KEY_ID` | `R2_PRESIGN_ACCESS_KEY_ID` | secret | review-input | R2 API token access key id, Object Read Only on the review-input bucket |
+| `R2_PRESIGN_SECRET_ACCESS_KEY` | `R2_PRESIGN_SECRET_ACCESS_KEY` | secret | review-input | matching R2 API token secret key |
+| `ALERT_WEBHOOK_URL` | `ALERT_WEBHOOK_URL` | secret | no | ops sweep alert webhook; unset = log-only alerting (§ Ops config) |
+
+That is **five required Worker secrets** (`GITHUB_OAUTH_CLIENT_SECRET` from
+`OAUTH_CLIENT_SECRET`, `DASHBOARD_SESSION_SECRET`, `DASHBOARD_ENCRYPTION_KEY`,
+`R2_PRESIGN_ACCESS_KEY_ID`, `R2_PRESIGN_SECRET_ACCESS_KEY`) plus the public
+`GITHUB_OAUTH_CLIENT_ID` variable written in the same bulk payload, one
+CI-only secret (`CLOUDFLARE_API_TOKEN`), and one optional secret
+(`ALERT_WEBHOOK_URL`). The two `BILLING_*` secrets are operator-managed
+(§ Billing gateway secrets) and never appear in GitHub. The **nine GitHub
+Actions variables** are `CLOUDFLARE_ACCOUNT_ID`, `OAUTH_CLIENT_ID`,
+`PLATFORM_OPERATORS`, `STAGING_KV_ID`, `STAGING_D1_ID`, `PROD_KV_ID`,
+`PROD_D1_ID`, `PROD_ROUTE_HOST` and `PROD_ZONE_NAME`, plus the
+`production`-only environment variable `PROD_ENV_MARKER`; the six template
+variables are documented in `.env.example` and § Wrangler config template and
+rendering.
 
 The Deploy workflow maps `vars.OAUTH_CLIENT_ID` →
 `env.OAUTH_CLIENT_ID` → `GITHUB_OAUTH_CLIENT_ID` in the bulk payload (same
@@ -1355,20 +1402,22 @@ the Worker under the unchanged `GITHUB_` names.
 **Environment scoping** — the Deploy workflow's `deploy` job targets the
 **`staging` environment** (`environment: staging` on the job), so secrets
 resolved for it are the **staging environment** secrets (environment-level
-secrets override repository-level ones). `OAUTH_CLIENT_ID` is a **variable**
-(environment-level variables override repository-level ones). Configure them under
-Settings → Environments → `staging` → **Secrets** (and
-Settings → Environments → `staging` → **Variables** — `CLOUDFLARE_ACCOUNT_ID`
-is a good environment variable candidate, though it is also read from a repo
-variable / secret per the CI-credentials note below). Repository-level
-secrets keep working as the fallback for any name not set at the environment
-level.
+secrets override repository-level ones). `OAUTH_CLIENT_ID` and
+`PLATFORM_OPERATORS` are **variables** (environment-level variables override
+repository-level ones). Configure the five required Worker secrets under
+Settings → Environments → `staging` → **Secrets**, and the variables under
+Settings → Environments → `staging` → **Variables** (`STAGING_KV_ID`,
+`STAGING_D1_ID`; `CLOUDFLARE_ACCOUNT_ID`, `OAUTH_CLIENT_ID` and
+`PLATFORM_OPERATORS` may be repository- or environment-level).
+Repository-level secrets keep working as the fallback for any name not set at
+the environment level.
 
 `DEPLOYMENT_MODE` is a **Worker var, not a GitHub Actions variable**: both
-workflows pass it as `wrangler deploy --var DEPLOYMENT_MODE:saas` on every
-deploy-capable step, and `env.production.vars` carries the same value for a
-manual deploy (§ Deployment mode). There is nothing to configure in the
-repository settings, and no dispatch input decides it.
+workflows pass it as `wrangler deploy --config ./wrangler.deploy.jsonc --var
+DEPLOYMENT_MODE:saas` on every deploy-capable step, and `env.production.vars`
+carries the same value for a manual deploy (§ Deployment mode). There is
+nothing to configure in the repository settings, and no dispatch input
+decides it.
 
 ### Billing gateway secrets (operator-managed)
 
@@ -1396,10 +1445,11 @@ outbound billing HTTP call: the browser submits the signed handoff form to
 `BILLING_HANDOFF_URL` and the deployment-private gateway delivers signed
 `POST /api/billing/catalog` and `POST /api/billing/events` webhooks to Inspector.
 
-The four required secrets are asserted non-empty in the workflow **before the
-first mutating command** (a pure preflight beside the environment-marker
-assertion — a missing value reds the run before production is migrated or
-deployed). The assertion must stay ahead of the mutations because
+The five required secrets (plus the public `OAUTH_CLIENT_ID` variable) are
+asserted non-empty in the workflow **before the first mutating command** (a
+pure preflight beside the environment-marker assertion — a missing value reds
+the run before production is migrated or deployed). The assertion must stay
+ahead of the mutations because
 `wrangler secret bulk` treats a JSON `null` as a
 secret **deletion**, so empty values must never reach it. `ALERT_WEBHOOK_URL`
 is optional: when the GitHub Secret is set the workflow writes it to the
@@ -1413,9 +1463,9 @@ version, so the `Current Version ID` line `wrangler deploy` prints names a
 **predecessor** of the version actually serving traffic, and a `version_id.txt`
 taken from that log alone would misreport the live version in the
 `deploy-evidence` artifact and the Release notes. After the **last** mutating
-step (the mode-binding `wrangler deploy` that follows the optional
-`ALERT_WEBHOOK_URL` write / delete) the workflow therefore
-re-reads the live deployment with
+step (the `Deploy serving version (prod)` step on production — the only
+`wrangler deploy` on staging — that follows the optional `ALERT_WEBHOOK_URL`
+write / delete) the workflow therefore re-reads the live deployment with
 `bunx wrangler deployments list --env production --json --config ./wrangler.deploy.jsonc`, selects the **newest**
 deployment by `created_on` — the CLI lists deployments **ascending**, so index 0
 of the returned page is the *oldest*, not the live one — and overwrites
@@ -1445,7 +1495,9 @@ Token** scoped to the deploy account (`<CLOUDFLARE_ACCOUNT_ID>`)
 with at least: **D1 → Edit** (migrations apply), **Workers Scripts → Edit**
 (`wrangler deploy` + `secret bulk`), **Workers Containers → Edit**
 (`wrangler deploy` builds and pushes the sandbox image; the digest smoke
-itself only reads `deploy.log`). A token that passes `wrangler whoami`
+itself only reads `deploy.log`), and **Workers R2 Storage → Edit**
+(`wrangler r2 bucket create` in the pre-deploy bucket step). A token that
+passes `wrangler whoami`
 but lacks D1 access fails the migration step with
 `The given account is not valid or is not authorized to access this service
 [code: 7403]` — the account id is correct; the token's permissions are not.
@@ -1468,24 +1520,29 @@ deployment approval governs the workflow run, never the credential
 (§ Production approval gate and the tag gate).
 
 Provider API keys and the review model chain are **not** Worker env — they
-live per App in D1 (`app_provider_keys` per-key pools since `0024`, custom
-credentials in `app_custom_provider_keys`; the chains in `app_model_chains` /
-`app_model_chain_seats` since `0017`), configured on each App's dashboard
-Settings page and injected into the
-review container from the App's config only (AL-24-5: the
-`OMP_MODEL_KEY` / `OMP_REVIEW_MODEL` / `bun run keys` Worker-secret surface
-was retired with the global fallback — an App missing its chain or a chain
-provider's key fails its reviews closed).
+live per Bot in D1 (`bot_provider_keys` per-key pools, custom credentials in
+`bot_custom_providers` / `bot_custom_provider_keys`; the chains in
+`bot_model_chains` / `bot_model_chain_seats`), configured on each Bot's
+dashboard page (`/dashboard/<workspaceRef>/bots/<botId>`) and injected into
+the review container from the Bot's config only (AL-24-5: the `OMP_MODEL_KEY`
+/ `OMP_REVIEW_MODEL` / `bun run keys` Worker-secret surface was retired with
+the global fallback — a Bot missing its chain or a chain provider's key fails
+its reviews closed).
 
-Plain vars — `wrangler.jsonc` `vars` / `env.production.vars`; redeploy to change:
+Plain vars — `wrangler.jsonc` `vars` / `env.production.vars`; redeploy to change
+(`docs/runtime-configuration.md` is the full inventory):
 
 | Name | Default | Purpose |
 |---|---|---|
 | `DEPLOYMENT_MODE` | `self-hosted` at top level, `saas` in `env.production` | deployment shape (`self-hosted` \| `saas`); no default — unset/invalid fails loud. Both deploy workflows pass `saas` through `--var`, which also overrides the top-level value on a manual staging deploy |
+| `BILLING_LIVEMODE` | `false` at top level, `true` in `env.production` | SaaS billing live-mode switch; only the exact string `true` enables live payment settlement. Both workflows pass `--var` (`false` staging, `true` production) |
+| `REVIEW_INPUT_ACCOUNT_ID` | empty in the template | Cloudflare account id for the R2 S3 endpoint and the scoped egress pass-through rule; both workflows pass `--var` from `CLOUDFLARE_ACCOUNT_ID` |
+| `REVIEW_INPUT_BUCKET_NAME` | `mstar-inspector-review-input` at top level, `mstar-inspector-production-review-input` in `env.production` | Bucket name for the R2 S3 endpoint and the prefix-scoped pass-through rule |
+| `PLATFORM_OPERATORS` (not declared in `wrangler.jsonc`) | unset = no operators | console allowlist; bound on every deploy from the GitHub repository variable `vars.PLATFORM_OPERATORS` via `--var` (§ Platform operators) |
 
 Review control is never a plain var. The business pause is the target's
-effective `review_enabled` (the target row, or `workspaces.default_review_enabled`
-when the target follows the workspace). `github_apps.review_enabled` is still
+effective `review_enabled` (the target row when mask bit 32 is set, or
+`workspaces.default_review_enabled` when it is clear). `github_apps.review_enabled` is still
 read and still pauses that App when it is `0`; `0057` reset it to `1` and no
 dashboard route writes it. The `review_global` server flag gates the enqueue
 face for every App (absent row = enabled). All of these are D1 rows, so none
@@ -1506,12 +1563,12 @@ ON CONFLICT (key) DO UPDATE SET
 
 `github_apps.review_enabled = 1` means the App itself is not operationally
 paused. A delivery still enqueues only when `review_global` is on and the
-target's effective pause is on: `review_targets.review_enabled` when
-`follow_workspace_defaults = 0`, and `workspaces.default_review_enabled` when
-it is `1`. Any of those switches off still answers 2xx with zero enqueue, and
+target's effective pause is on: `review_targets.review_enabled` when mask bit
+32 (`review_enabled`) is set, and `workspaces.default_review_enabled` when it
+is clear. Any of those switches off still answers 2xx with zero enqueue, and
 none of them deletes work already queued. The dashboard Pause control writes
-the target, or the workspace default when the target follows it. No dashboard
-route writes `github_apps.review_enabled`.
+the target, or `workspaces.default_review_enabled` when mask bit 32 is clear.
+No dashboard route writes `github_apps.review_enabled`.
 
 **Before deploying, list the App pause beside each live target's effective pause.**
 `review_global` only stops new enqueues:
@@ -1519,19 +1576,19 @@ route writes `github_apps.review_enabled`.
 ```bash
 # staging (default environment)
 wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc --command \
-  "SELECT a.id, a.github_app_id, a.status, a.review_enabled AS app_review_enabled, t.repo_owner, t.repo_name, t.follow_workspace_defaults, t.review_enabled AS target_review_enabled, w.default_review_enabled FROM github_apps a LEFT JOIN review_targets t ON t.app_id = a.id AND t.deleted_at IS NULL LEFT JOIN workspaces w ON w.id = t.workspace_id AND w.deleted_at IS NULL WHERE a.deleted_at IS NULL;"
+  "SELECT a.id, a.github_app_id, a.status, a.review_enabled AS app_review_enabled, t.repo_owner, t.repo_name, t.review_config_override_mask, t.review_enabled AS target_review_enabled, w.default_review_enabled FROM github_apps a LEFT JOIN review_targets t ON t.app_id = a.id AND t.deleted_at IS NULL LEFT JOIN workspaces w ON w.id = t.workspace_id AND w.deleted_at IS NULL WHERE a.deleted_at IS NULL;"
 
 # production
 wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc --command \
-  "SELECT a.id, a.github_app_id, a.status, a.review_enabled AS app_review_enabled, t.repo_owner, t.repo_name, t.follow_workspace_defaults, t.review_enabled AS target_review_enabled, w.default_review_enabled FROM github_apps a LEFT JOIN review_targets t ON t.app_id = a.id AND t.deleted_at IS NULL LEFT JOIN workspaces w ON w.id = t.workspace_id AND w.deleted_at IS NULL WHERE a.deleted_at IS NULL;"
+  "SELECT a.id, a.github_app_id, a.status, a.review_enabled AS app_review_enabled, t.repo_owner, t.repo_name, t.review_config_override_mask, t.review_enabled AS target_review_enabled, w.default_review_enabled FROM github_apps a LEFT JOIN review_targets t ON t.app_id = a.id AND t.deleted_at IS NULL LEFT JOIN workspaces w ON w.id = t.workspace_id AND w.deleted_at IS NULL WHERE a.deleted_at IS NULL;"
 ```
 
 `app_review_enabled = 1` does not by itself mean that App will review. A target
 reviews on the next webhook when the App row is `1`, `review_global` is on,
-and the effective pause is on (`default_review_enabled` when
-`follow_workspace_defaults = 1`, otherwise `target_review_enabled`). Pause
-that repository on its **Review settings** tab, or the workspace default on
-**All repositories**, before deploying when that repository must stay quiet.
+and the effective pause is on (`workspaces.default_review_enabled` when mask
+bit 32 is clear, otherwise `target_review_enabled`). Pause that repository on
+its **Review settings** tab, or the workspace default on **All repositories**,
+before deploying when that repository must stay quiet.
 A paused delivery still answers 2xx with zero enqueue, and its
 `webhook_deliveries` row records `paused` rather than `ok`.
 
@@ -1557,10 +1614,12 @@ effective review gate** — the applied review's verdict is one of the effective
 passing verdicts and its tally score is at least the effective floor. That gate
 is the target's effective `check_min_score` and `check_pass_verdicts`
 ([Check gate, and the retired owner allowlist](#check-gate-and-the-retired-owner-allowlist)).
-A target that follows the workspace uses `workspaces.check_min_score` (NULL
-reads as 80) and the workspace passing verdicts (default `ship it`). A target
-that does not follow uses its own columns: the floor default is 80 and the
-verdict default is `["ship it"]`. Set it on the repository's **Review settings**
+A target whose mask bit 4 (`check_min_score`) is clear uses
+`workspaces.check_min_score` (NULL reads as 80); a target whose bit is set uses
+its own column (floor default 80). The passing verdicts follow mask bit 8
+(`check_pass_verdicts`) the same way: a clear bit uses the workspace passing
+verdicts (`workspaces.default_check_pass_verdicts`, default `["ship it"]`), a
+set bit the target's own column. Set it on the repository's **Review settings**
 tab, or on **All repositories** for the workspace default. A change applies to
 the next Check with no deploy. A
 confirmed degraded publication, an unconfirmed publication, an execution
@@ -1604,8 +1663,11 @@ grant (`contents: read`, `metadata: read`, `pull_requests: read` — the last
 one because the diff step runs `gh pr diff` with exactly that token); the
 Worker asserts the returned capabilities (`assertSandboxGrant`) and fails
 closed on anything broader or unscoped. The manifest subscribes `pull_request`,
-`issue_comment` and `check_run` (an App holding `checks: write` is also
-auto-subscribed to `check_run`): `installation` is not a subscribable GitHub App event
+`issue_comment`, `check_run` and `pull_request_review_comment` (an App holding
+`checks: write` is also auto-subscribed to `check_run`; a
+`pull_request_review_comment` reply carrying an inline feedback instruction
+feeds finding feedback and never enqueues a review by itself): `installation`
+is not a subscribable GitHub App event
 (GitHub's "Subscribe to events" list offers only "Installation target"), it is
 delivered to every App automatically. So a new App receives
 `installation.created` without any subscription, and the install-bookkeeping
@@ -1617,9 +1679,10 @@ path records two kinds of login on `app_installations.account_login`:
   holds (a NULL login on such an event still preserves the stored value).
 - **Inferred** — the login a review delivery (`pull_request` / `issue_comment`)
   carries: `installation.account.login` when the payload has it, else
-  `repository.owner.login`. An inference only **fills an empty** login; it never
-  replaces one, so historical NULL rows still fill in from ordinary review
-  traffic without an inference ever overwriting an authoritative value.
+  `repository.owner.login` (a `pull_request_review_comment` inline-feedback
+  delivery never records a login). An inference only **fills an empty** login;
+  it never replaces one, so historical NULL rows still fill in from ordinary
+  review traffic without an inference ever overwriting an authoritative value.
 
 Both writes happen before the pause and global-flag gates, so they still land
 while the App is paused or the global review flag is off (those gates close only
@@ -1627,9 +1690,10 @@ the review enqueue, not the bookkeeping). The `installation` branch reaches the
 write on every whitelisted install action and returns without enqueuing; a
 `job` delivery reaches it after the `ignore` return, so **ignored deliveries do
 not reach the write** — a non-whitelisted action, a `manual`-mode App's
-`pull_request`, a delivery for a PR opened by a bot account (either face), or a
-comment that mentions no bot never records a login. A row accordingly stays
-`未知` until the first job delivery or install event for that App.
+`pull_request`, a PR the workspace bot-PR policy ignores (§ Review triggers
+(per target)), or a comment that mentions no bot never records a login. A row
+accordingly stays `unknown` until the first job delivery or install event for
+that App.
 
 > **Evidence caliber:** the permission set, the purpose-scoped mint/assert and
 > the recovery lanes are covered by the implementation's scoped behavioral
@@ -1641,8 +1705,8 @@ comment that mentions no bot never records a login. A row accordingly stays
 
 ### Local tooling
 
-- Bun ≥ 1.3.14 (`package.json` engines) + `bun install`.
-- wrangler 4.125.0 (pinned devDependency — `bunx wrangler` resolves it; a
+- Bun ≥ 1.4.0 (`package.json` engines; both deploy workflows pin 1.4.5) + `bun install`.
+- wrangler 4.176.2 (pinned devDependency — `bunx wrangler` resolves it; a
   bare `wrangler` works when the global install matches).
 - Authenticated to the target Cloudflare account (`wrangler login`, or
   `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` in CI).
@@ -1665,21 +1729,25 @@ comment that mentions no bot never records a login. A row accordingly stays
 
 ## Domains and previews (2026-08-31 record)
 
-Production URL: `https://<staging-hostname>` — a Workers **Custom
-Domain** (Cloudflare API/dashboard-attached, NOT declared in
-`wrangler.jsonc`; `wrangler deploy` leaves such attachments untouched). The
-Worker also serves its default
+Staging URL: `https://<staging-hostname>` — a Workers **Custom Domain**
+(Cloudflare API/dashboard-attached, NOT declared in `wrangler.jsonc`;
+`wrangler deploy` leaves such attachments untouched). The staging Worker also
+serves its default
 `https://mstar-inspector.<account-subdomain>.workers.dev` (account subdomain
-`<account-subdomain>`).
+`<account-subdomain>`). Production is different: `https://inspector.mstar.page`
+is served by the **12 Workers Routes** declared in `env.production.routes`, not
+by a Custom Domain (the marketing Worker owns the bare host root — see
+§ Production environment).
 
 A second custom domain `https://<staging-alias-hostname>` was briefly attached to
-the SAME production script (a production alias, not a staging environment).
+the same production script (a production alias, not a staging environment).
 Decision 2026-08-31: REMOVED. Rationale: a genuine staging pair needs a
-separate Worker (`env.staging`-style, own name) with its own KV/queues/D1/
-container resources — sharing this Worker's bindings or pointing another
-domain at the same environments would consume production queue messages and
-write production D1. Until that iteration lands, pre-release verification
-runs through the flows below instead of a staging domain.
+separate Worker with its own name and its own KV/queues/D1/container resources
+— sharing this Worker's bindings or pointing another domain at the same
+environments would consume production queue messages and write production D1.
+That separate staging Worker now exists (`mstar-inspector`, deployed on every
+`main` push — § Production environment), so pre-release verification no longer
+has to share the production script.
 
 ### Pre-production verification (this Worker's real options)
 
@@ -1728,8 +1796,10 @@ only via `wrangler deploy`).
 ## Deploy steps (manual reference)
 
 > The automated path (§ Automated deploy) runs the same sequence in CI —
-> typecheck/test → required-input gate → secrets → D1 migrations →
-> `wrangler deploy` → smoke → digest record. The steps below are the manual
+> image rebuild gate → install → build SPA → render wrangler config → account
+> verification → D1 migrations → orphan-App and encryption-key gates →
+> review-input R2 bucket → secrets → `wrangler deploy` → smoke →
+> review-routing gate → digest record. The steps below are the manual
 > equivalent, kept as reference for local runs and for recovering from a
 > failed automated deploy.
 >
@@ -1741,9 +1811,9 @@ only via `wrangler deploy`).
 > separate environment with its
 > own Worker, database and workflow (§ Production environment).
 
-Order lock (plan Clarify #5): code merge → `wrangler deploy` (the container
-image auto-rebuilds when the Dockerfile/build context changed) → post-deploy
-smoke → record the digest.
+Deploy order: code merge → `wrangler deploy --config wrangler.local.jsonc`
+(the container image auto-rebuilds when the Dockerfile/build context changed)
+→ post-deploy smoke → record the digest.
 
 1. `bun install`
 2. `bun run typecheck && bun test` — both must exit 0.
@@ -1899,15 +1969,20 @@ after `USER mstar`: uid 10001, user `mstar`, writable `/workspace` and
 > Worker's own resources — § Production red-run equivalents at the end of this
 > section.
 >
-> **URL permanence:** `/dashboard/apps` — and `/dashboard/apps/` —
-> are permanently retired → 301 `/dashboard`; do not re-introduce the path
-> (browsers cache the 301).
+> **URL permanence:** `/dashboard` and `/dashboard/apps` are not pages — both
+> answer one 302 redirect to the addressed workspace's repository overview
+> (`/dashboard/<workspaceRef>/repos`). `/dashboard/apps/<appId>` still serves
+> the legacy App detail page; the workspace-scoped App page is
+> `/dashboard/<workspaceRef>/apps/<appId>?tab=settings|installations|delivery`.
+> Do not re-introduce the bare root paths.
 
-1. **Cron trigger registered** — the `wrangler deploy` output lists the cron
-   trigger `*/15 * * * *` (also visible in the dashboard under Workers →
-   mstar-inspector → Settings → Triggers). The sweep is quiet below
-   threshold: no log line is expected on a healthy system
-   (`src/worker/sweep.ts` emits only the breach event / warns).
+1. **Cron triggers registered** — the `wrangler deploy` output lists both cron
+   triggers, `*/15 * * * *` and `* * * * *` (also visible in the dashboard under
+   Workers → mstar-inspector → Settings → Triggers). `*/15` drives the failure
+   sweep and reconcilers; `* * * * *` is the Check recovery lane's own cadence
+   (§ Cron failure sweep, § Check recovery). The sweep is quiet below threshold:
+   no log line is expected on a healthy system (`src/worker/sweep.ts` emits only
+   the breach event / warns).
 2. **D1 migration check (real D1)** — verifies migration 0010 applied and the
    sweep's signal table is queryable:
    ```bash
@@ -1917,19 +1992,17 @@ after `USER mstar`: uid 10001, user `mstar`, writable `/workspace` and
      "SELECT COUNT(*) AS n FROM review_failures"
    ```
    `review_failures` must be present and the count queryable.
-3. **End-to-end review (v0.6 `modelOverrides` pin)** — with the App's
-   `review_enabled` on and the global `review_global` flag enabled (the
-   per-App pause and the global switch each close the enqueue face — a paused
-   App or a flag-off server ignores every webhook), open or update a test PR
-   on an installed repo and
-   confirm the review comment lands (the App's trigger mode must cover the
-   event — the default `every_push` auto-triggers on open/update; from any
-   mode, a PR comment @mentioning the App's bot forces a run, unless the PR
-   was opened by a bot account —
-   § Review triggers (per App)). To pin per-role overrides end-to-end,
-   first configure a seat chain on the dashboard (a named chain in
-   `app_model_chains` plus the seat's reference row in
-   `app_model_chain_seats`, 0017) for the test App: the consumer
+3. **End-to-end review (v0.6 `modelOverrides` pin)** — with the target's
+   effective pause on and the global `review_global` flag enabled (the target
+   pause and the global switch each close the enqueue face — a paused target
+   or a flag-off server ignores every webhook), open or update a test PR on an
+   installed repo and confirm the review comment lands (the App's trigger mode
+   must cover the event — the default `every_push` auto-triggers on
+   open/update; from any mode, a PR comment @mentioning the App's bot forces a
+   run, subject to the workspace bot-PR policy — § Review triggers (per
+   target)). To pin per-role overrides end-to-end, first configure a seat
+   chain on the dashboard (a named chain in `bot_model_chains` plus the seat's
+   reference row in `bot_model_chain_seats`) for the test Bot: the consumer
    materializes it into the runner input JSON
    (`src/pipeline/consumer.ts` `resolveModelOverrides`) and the in-image
    runner resolves it (`packages/runner/src/runner.ts`). Runner code is baked into the
@@ -1943,8 +2016,9 @@ after `USER mstar`: uid 10001, user `mstar`, writable `/workspace` and
    wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc --command \
      "SELECT id, model, skill_version FROM reviews ORDER BY reviewed_at DESC LIMIT 1"
    ```
-   `model` is the effective chain head selector, or NULL meaning the in-image
-   default ran (§ Image pins and digest record).
+   `model` is the effective chain head selector (NULL survives only on
+   pre-cutover historical rows — AL-24-4; chain-less Apps fail closed with no
+   in-image default — AL-24-5).
 5. **Review routing gate** — `review.route.workflow` is deployment-owned: the
    workflow's `Open the review routing gate` step writes `on` after a
    successful deploy, and the operator console reports the gate read-only (no
@@ -2247,13 +2321,9 @@ on the account plan and permissions; do not invent a custom SQL schema.
 > This section activates the multi-App platform on a deployed Worker — the
 > `DASHBOARD_ENCRYPTION_KEY`, the dashboard registration flow, the per-App
 > webhook repoint, and the R1/R2 verification pins. Run AFTER § Deploy steps
-> and § Post-deploy smoke (the base Worker and D1 migrations **through
-> `0025`** must be live); the live execution is QA-coordinated. Historical
-> note: the go-live originally required `0001–0011`; the chain now extends
-> to `0025` (`0019` profile columns, `0020`
-> finding lifecycle, `0021` Check registry, `0022` per-App trigger mode,
-> `0023` removal tombstones, `0024` the per-key provider pool, `0025` the
-> per-key model evidence).
+> and § Post-deploy smoke (the full forward-only migration chain in
+> [`migrations/`](../migrations/) must be live); the live execution is
+> QA-coordinated.
 
 ### 1. Set DASHBOARD_ENCRYPTION_KEY
 
@@ -2318,32 +2388,22 @@ either key for the other duty (rotation stays decoupled).
 Prerequisites: dashboard OAuth (`OAUTH_CLIENT_ID` /
 `OAUTH_CLIENT_SECRET`), `DASHBOARD_SESSION_SECRET`, a GitHub login (any login —
 sign-in is open, and the login that creates the workspace owns it),
-`DASHBOARD_ENCRYPTION_KEY` set, and D1 migrations applied **through
-`0028`** — the full forward-only chain above, not a historical prefix.
-`0020` supplies the finding-lifecycle/publication journal, `0021` the
-Check registry, `0022` the per-App trigger-mode column the webhook
-face reads on every delivery, `0023` the removal tombstones sign-in reads
-before admitting a login, and `0024` the per-key provider
-pool (`app_provider_keys` + `app_custom_provider_keys`) every App's provider
-keys are stored in, with `0025` the per-key verified-model evidence the
-settings dropdowns read. A missing `0022` does NOT stop reviews:
-the webhook face degrades to `every_push` semantics (the row's mode
-reads as `undefined`, which the classifier treats as every_push). What
-fails closed instead is the dashboard: the Settings page
-(`parseSettings` rejects the payload without the mode field) and the
-trigger-mode POST (its D1 UPDATE errors on the missing column). A missing
-`0023` also fails the dashboard closed, not open: the sign-in tombstone read
-and the operator-removal batch both error out (500) instead of quietly
-dropping the removal record. A missing `0024` fails the provider faces
-closed instead: the per-key pool tables it creates are the only shape the
-store writes to. A missing `0025` likewise fails the provider faces closed:
-the per-key model-evidence table it creates is the only shape `saveVerifiedKey`
-and the settings model faces write and read.
+`DASHBOARD_ENCRYPTION_KEY` set, and D1 migrations applied through the **full
+forward-only chain in [`migrations/`](../migrations/)** — not a historical
+prefix. The chain carries the finding-lifecycle/publication journal, the Check
+registry, target trigger-mode and 6-bit review-config override columns, removal
+tombstones, the per-key provider and model-evidence tables, the workspace and
+Bot split, workspace bot-PR policy, review rules, rerun badge settings and MCP
+OAuth. A missing migration fails the affected surface closed (the dashboard
+settings faces error, the provider faces fail closed, and sign-in tombstone
+reads fail closed); inspect the applied head with
+`wrangler d1 migrations list mstar-inspector-db --remote --config wrangler.local.jsonc`
+(staging) when in doubt.
 
 1. **Sign in and create a workspace** — open `/dashboard/login` and complete
    the GitHub OAuth flow. Any GitHub login is admitted
    (`signInDashboardUser`, `src/dashboard/users.ts`): an existing
-   `dashboard_users` row wins (allow, no promotion); a login whose removal is
+   `users` row wins (allow, no promotion); a login whose removal is
    on record is denied; anything else gets a `member` row. Sign-in joins
    nobody to a workspace — a login with no membership lands on the shell's
    **Create a workspace** form, and the creator becomes that workspace's
@@ -2376,7 +2436,7 @@ and the settings model faces write and read.
    the manifest's webhook URL) — `github_apps.client_id` in plaintext, the
    secret as `github_apps.client_secret_enc` — and ONE `github_apps` row is
    written. Missing key → 500 fail-closed, hold kept
-   (fix the env, then resubmit). The new App's **应用设置** tab shows
+   (fix the env, then resubmit). The new App's **App settings** tab shows
    **Client secret configured** at once — per-repository claims need no
    manual step on a manifest-created App (§ 2d is for existing Apps only).
 4. **Confirm the row + delivery health** — the success page shows the slug
@@ -2391,9 +2451,12 @@ and the settings model faces write and read.
    confirm form was not submitted, or the missing/malformed
    `DASHBOARD_ENCRYPTION_KEY` 500 held) — re-check step 3.
    The Apps list now shows the new App with `delivery never` (no
-   `webhook_deliveries` rows yet — the healthy pre-traffic state). The
-   settings page (`/dashboard/apps/<appId>/settings`) is where the model
-   chain, per-role overrides, and provider keys are configured.
+   `webhook_deliveries` rows yet — the healthy pre-traffic state). The Bot
+   page (`/dashboard/<workspaceRef>/bots/<botId>`) is where the model chain,
+   per-role overrides and provider keys are configured; the App page
+   (`/dashboard/<workspaceRef>/apps/<appId>?tab=settings`) owns only the
+   GitHub identity settings (name, client id/client secret, webhook,
+   visibility).
 
 ### 2b. When a permission is missing from an existing App
 
@@ -2432,11 +2495,14 @@ URL GitHub redirects to after installation. The manifest sets it for a new App;
 an App registered through an older dashboard or by hand has none, and the Worker
 cannot write it: GitHub's REST API exposes `GET /app` and no `PATCH /app`.
 
-1. Open the App (`/dashboard/{workspace_id}/apps/{github_app_id}?from=installed`)
-   as a workspace manager and copy **GitHub setup URL**. It reads
-   `{origin}/setup/{app_id}` — the App only, because one GitHub App has one
-   setup URL and every consumer installing a shared App arrives at it; the
-   segment is the App's row id, never a GitHub slug or the numeric App id.
+1. Open the App settings tab
+   (`/dashboard/<workspaceRef>/apps/<appId>?tab=settings`) as a workspace
+   manager and read the **Webhook URL**. Its path is
+   `/webhook/<workspace_id>/<app_id>`; the third segment is the App's internal
+   row id, and the setup URL is `{origin}/setup/<app_id>` — the App only,
+   because one GitHub App has one setup URL and every consumer installing a
+   shared App arrives at it; the segment is never a GitHub slug or the numeric
+   App ID.
 2. In the GitHub App settings (`https://github.com/settings/apps/<app-name>`),
    under **Post installation**, set **Setup URL** to that value and save. Leave
    **Redirect on update** off — only a fresh install redirects.
@@ -2450,7 +2516,7 @@ cannot write it: GitHub's REST API exposes `GET /app` and no `PATCH /app`.
 What an App without the setting keeps, and what it does not:
 
 - A **shared** App **without** a stored client secret keeps the manual path:
-  the 已安装 face (and the settings install block) lists the unbound
+  the **Installed** tab (and the settings install block) lists the unbound
   installations with the claim action, backed by
   `POST /api/apps/:appId/bind-installation` — the installation-wide org-admin
   claim. That route is shared-only.
@@ -2480,8 +2546,9 @@ GitHub returns a client secret only when it is generated, so the App's
    `https://<worker-host>/dashboard/oauth/app-callback` and save.
 2. On the same page, under **Client secrets**, generate a new client secret and
    copy it — GitHub shows it only once.
-3. In mstar, open the App's **应用设置** tab as the App creator who is a
-   workspace manager of the workspace that **owns** the App. The **Client
+3. In mstar, open the App's **App settings** tab
+   (`/dashboard/<workspaceRef>/apps/<appId>?tab=settings`) as the App creator
+   who is a workspace manager of the workspace that **owns** the App. The **Client
    secret** input is rendered only for that viewer; paste the secret and save.
    The first save also reads the App's Client ID from GitHub (`GET /app`) — it
    is never typed and never overwritten afterwards — and the page then shows
@@ -2526,12 +2593,12 @@ created with a different URL or the Worker host changed:
    dashboard success page / the App settings card prints — both segments are
    internal ids, never a GitHub slug) and save.
 
-**R2 checklist** (the "断线看得见" verification face — run after any repoint
+**R2 checklist** (the delivery-health verification face — run after any repoint
 or when deliveries look dead):
 
 | Check | Where | Healthy state |
 |---|---|---|
-| Review switch | Repository target settings (`review_targets.review_enabled`, or `workspaces.default_review_enabled` when the target follows the workspace) | On (`1`) for a target that should review. A paused target (`0`) ignores every verified delivery with 2xx and records `paused`/`ignored` rather than `ok`. `github_apps.review_enabled = 0` still pauses that App as well. The `review_global` server flag closes the enqueue face for every App (absent row = enabled, records `paused` too) |
+| Review switch | Repository target settings (`review_targets.review_enabled` when mask bit 32 is set, otherwise `workspaces.default_review_enabled`) | On (`1`) for a target that should review. A paused target (`0`) ignores every verified delivery with 2xx and records `paused`/`ignored` rather than `ok`. `github_apps.review_enabled = 0` still pauses that App as well. The `review_global` server flag closes the enqueue face for every App (absent row = enabled, records `paused` too) |
 | Webhook URL | GitHub App settings → Webhook | `https://<worker-host>/webhook/<workspace_id>/<app_id>` — the per-App route (both segments must match the App's settings card) |
 | Webhook secret | GitHub App settings → Webhook | A secret is set (masked). The manifest flow's GitHub-generated secret is stored encrypted in the dashboard; changing it on GitHub without updating the dashboard breaks signature verification → `rejected` (401) deliveries |
 | Active | GitHub App settings → Webhook | The **Active** checkbox is on and the App is not suspended; the dashboard row's status is `active` (a disabled row 404s the per-App route) |
@@ -2551,7 +2618,7 @@ App records rows, so zero rows is never a pause.
 
 ### 4. R1 pin: reviews.model vs configured chain head
 
-The R1 pin proves the per-App model configuration reaches the review and is
+The R1 pin proves the per-Bot model configuration reaches the review and is
 recorded. `reviews.model` records the **effective BASE chain head** — the
 first selector of the App's stored model chain. AL-24-5:
 there is no deployment-level chain to fall back to — an App with no chain
@@ -2562,23 +2629,22 @@ survives only on pre-cutover historical rows — AL-24-4; see
 `chainHeadSelector`). The same gate checks every per-role override selector
 chain: an override referencing a provider with no configured key fails
 closed the same way (Bugbot 7aaf18f4).
-Per-role overrides (the seat references in `app_model_chain_seats`, 0017; the
+Per-role overrides (the seat references in `bot_model_chain_seats`; the
 pre-`0017` `app_model_roles` rows were backfilled into named chains and are
 read-retired) are deliberately NOT column-reflected — pin those with the
 completed review + `wrangler tail --env production --config wrangler.local.jsonc` runner evidence, not the
 column.
 
-1. **Configure the chain** — on the App's settings page, set **Model chain**
+1. **Configure the chain** — on the Bot page, set **Model chain**
    to a distinctive chain, e.g. `openai/gpt-5, anthropic/claude-sonnet-4-5:thinking`
    and save. The head (the first selector) is what the column must show. Every
-   provider named here needs a key in the App's own config.
+   provider named here needs a key in the Bot's own config.
 2. **Real PR** — with both review controls open (that App's `review_enabled`
    and the `review_global` flag, § Secrets and vars inventory), open or update
    a PR on an installed
    repo of that App (default `every_push` mode auto-triggers; from any
-   mode, a PR comment @mentioning the App's bot works too — but a bot-authored
-   PR never triggers —
-   § Review triggers (per App)).
+   mode, a PR comment @mentioning the App's bot works too — subject to the
+   workspace bot-PR policy — § Review triggers (per target)).
 3. **Assert the column** — the review lands and the row records the chain
    head:
    ```bash
@@ -2612,12 +2678,13 @@ across a container-affecting release use the explicit version id (or the
 re-dispatch door).
 
 - **D1 is forward-only** — never reverse an applied migration on rollback
-  (the chain head is `0025`). The code-only precedent (0002 — new code
-  tolerates the prior schema) covers additive migrations; `0024` and `0025`
-  rebuilt tables, so pre-`0024` code does not run against the live schema and
-  their rollback needs the pre-apply snapshot as well (§ D1 migrations,
-  ### Rollback (production)). The `0023` removal tombstones stay safe on a code
-  rollback: a version predating `removed_logins` simply ignores the table.
+  ([`migrations/`](../migrations/) is the authoritative chain head). The
+  code-only precedent (0002 — new code tolerates the prior schema) covers
+  additive migrations; `0024`, `0025` and `0115` rebuilt tables, so code that
+  predates them does not run against the live schema and that rollback needs
+  the pre-apply snapshot as well (§ D1 migrations, ### Rollback (production)).
+  The `0023` removal tombstones stay safe on a code rollback: a version
+  predating `removed_logins` simply ignores the table.
 - **Secrets untouched** — rollback does not remove
   `DASHBOARD_ENCRYPTION_KEY`; rotate it explicitly when the rollback is
   security-motivated. A registered App's encrypted credentials stay valid
@@ -2626,7 +2693,7 @@ re-dispatch door).
 ### 6. Sign-in is open; a removal record is the only deny
 
 There is **no deployment allowlist** and no deploy-time variable to configure.
-Any GitHub login that completes the OAuth callback gets a `dashboard_users` row
+Any GitHub login that completes the OAuth callback gets a `users` row
 with `role = 'member'` (`signInDashboardUser`, `src/dashboard/users.ts`), and
 sign-in **joins nobody to a workspace**: a login with no membership lands on
 the shell's **Create a workspace** form, which mints
@@ -2635,14 +2702,21 @@ in one transaction. From then on authority is workspace-scoped: an `owner` or
 `admin` invites people from the workspace Members page, and the last `owner`
 can be neither removed nor demoted.
 
-The one refusal is a **recorded removal**. A deployment-operator removal
-deletes the `users` row and writes a tombstone into `removed_logins` (migration
-`0023`) in the same transaction; sign-in consults that record and denies with
-the 403 removal page and **zero** Set-Cookie. Only a deliberate re-admission
-(`createUser`, which clears the record) lets the login back in — the record
-survives every later deploy. The admission `INSERT` carries the same check at
-the write boundary (`WHERE NOT EXISTS (removal record)`), so a sign-in already
-in flight when the removal lands is denied instead of resurrecting the login.
+The one refusal is a **recorded removal**. A deployment-operator removal on the
+admin console's **Users** page (`DELETE /_internal_admin/api/users/:login`,
+`removeUserRoute` in `src/admin/index.ts`) runs one `db.batch()` that deletes
+the `users` row, writes a tombstone into `removed_logins` (migration `0023`,
+`removed_by` = the acting operator), appends one `platform_audit_events` row
+(`action = 'user.removed'`), and removes the user's workspace memberships and
+legacy `installation_repo_claims` rows. It refuses removing oneself (`400
+self_removal_forbidden`), refuses an unknown login (`404 user_not_found`), and
+refuses a sole live-workspace owner (`409 user_removal_refused`) with zero
+writes. Sign-in consults the tombstone and denies with the 403 removal page
+and **zero** Set-Cookie. Only a deliberate re-admission (`createUser`, which
+clears the record) lets the login back in — the record survives every later
+deploy. The admission `INSERT` carries the same check at the write boundary
+(`WHERE NOT EXISTS (removal record)`), so a sign-in already in flight when the
+removal lands is denied instead of resurrecting the login.
 
 **Leaving a workspace is not that.** Removing someone from a workspace deletes
 only their `workspace_members` row: the `users` row, the invites they created
@@ -2652,12 +2726,15 @@ relationship, not the identity itself.
 
 Operationally that means:
 
-- **No Actions variable, no `--var` beyond the shape, no pre-deploy gate, no
-  post-deploy assertion.** `env.production.vars` carries only `DEPLOYMENT_MODE`
-  (§ `env.production.vars` is the plain-var roster). A bare `wrangler deploy`
-  is the supported manual path for a self-hosted copy (README Path A step 5);
-  this repo's staging manual path passes `wrangler deploy --var
-  "DEPLOYMENT_MODE:saas"` (README Path B step 1).
+- **No sign-in-specific Actions variable, `--var` or admission gate.** The
+  deploy pipeline's variables and gates serve deployment shape, data
+  attribution, encryption-key usability and image inputs — never sign-in
+  admission (`env.production.vars` carries the four deployment plain vars; §
+  `env.production.vars` is the plain-var roster). A self-hosted copy deploys
+  with the rendered `wrangler.local.jsonc` (`wrangler deploy --config
+  wrangler.local.jsonc`); this repo's staging manual path passes `wrangler
+  deploy --config wrangler.local.jsonc --var "DEPLOYMENT_MODE:saas"` (§
+  Deployment mode).
 - **Production D1 starts empty and that is fine**: the first person to sign in
   creates the first workspace. There is no self-promotion to admin and no
   first-login fallback arming to protect against.
@@ -2665,9 +2742,11 @@ Operationally that means:
   `keep_vars`, and `env.production` cannot declare one anyway (rejected inside
   an environment block), so a plaintext var hand-set on either Worker — from
   the dashboard or a one-off `wrangler deploy --var` — is gone after the next
-  deploy. That costs nothing: the only plain vars the Worker reads are
-  `DEPLOYMENT_MODE` and `PLATFORM_OPERATORS`, and both workflows supply them
-  on every deploy (§ `env.production.vars` is the plain-var roster). Review
+  deploy. That costs nothing: the only plain vars the Worker reads are the four
+  declared in `wrangler.jsonc` (`DEPLOYMENT_MODE`, `BILLING_LIVEMODE`,
+  `REVIEW_INPUT_ACCOUNT_ID`, `REVIEW_INPUT_BUCKET_NAME`) plus
+  `PLATFORM_OPERATORS`, and both workflows supply all five on every deploy
+  (§ `env.production.vars` is the plain-var roster). Review
   control is D1 rows — the target's effective depth (with the operator default
   `review.level.default`), the target's effective pause and trigger mode, the
   target's effective Check gate, `review_bots.sandbox_image_id`, the
@@ -2698,11 +2777,12 @@ Operationally that means:
   The 0002 code-only precedent (new code tolerates the prior schema; roll back
   code only) holds for additive migrations. Because migrations apply before
   deploy in the automated path, a failed run may have already applied them —
-  and `0024` rebuilt `app_provider_keys` and `app_custom_providers` (plus
-  `0025` rebuilt `app_provider_models`), so the current code needs the
-  `key_id` columns that the pre-`0024` schema lacks. Reverting to pre-`0024`
-  code therefore requires restoring the pre-apply snapshot **as well as**
-  reverting the code; the schema is never reversed by hand.
+  and `0024`/`0025` rebuilt the pre-split provider tables (now
+  `bot_provider_keys`, `bot_custom_providers`, `bot_custom_provider_keys` and
+  `bot_provider_models`), so the current code needs the `key_id` columns that
+  the pre-`0024` schema lacks. Reverting to pre-`0024` code therefore requires
+  restoring the pre-apply snapshot **as well as** reverting the code; the
+  schema is never reversed by hand.
   ```bash
   # Revert the code first (Worker rollback above), then restore the database
   # to the pre-apply snapshot recorded in § D1 migrations. Destructive and
@@ -2714,7 +2794,7 @@ Operationally that means:
   ```
   The bookmark is valid for 30 days after the apply and is the only restore
   point for these migrations — without it, a pre-`0024` rollback is a
-  credential-loss event for every App (the promoted rows are unreadable to the
+  credential-loss event for every Bot (the promoted rows are unreadable to the
   old code: three-segment AAD + real `key_id`).
 - **Legacy `alpha` backend — or an UNKNOWN backend (fail closed).** A
   confirmed `alpha` database has no Time Travel, so the pre-apply snapshot is
@@ -2724,8 +2804,8 @@ Operationally that means:
   use the export file as the interim restore point — it is valid on both
   backends. Restore by importing it into a NEW database, repointing the D1
   binding at it and redeploying the pre-`0024` code — an alpha database
-  cannot be restored in place, and the two rebuilt credential tables are
-  what make this migration the one place where the distinction matters.
+  cannot be restored in place, and the rebuilt credential tables are what
+  make this migration the one place where the distinction matters.
   ```bash
   wrangler d1 create mstar-inspector-db-restored
   wrangler d1 execute mstar-inspector-db-restored --remote --config wrangler.local.jsonc --file=pre-0025-snapshot.sql
@@ -2781,13 +2861,14 @@ env output are unchanged.
 
 Reasons the lockdown stays flag-gated (AL-4):
 
-- The host inventory has no SSOT in this repo: the 18 built-in provider API
-  hosts resolve in omp's runtime registry (outside the repo — the omp SDK
-  registry, NOT the Worker-side `PROVIDERS` allowlist, which is a separate
-  19-entry list, `ark` included); the ark capability host is
-  declared in-repo in the omp registry entry
-  (`src/contracts/sandbox-images.ts`, synthesized at review time).
-- Per-App BYOK keeps the provider set open — the host set is a product
+- The host inventory has no SSOT in this repo: the built-in provider allowlist
+  is a single product id (`PROVIDER_IDS_BUILTIN` = `opencode`, whose runner
+  runtime id is `opencode-zen`), while the provider hosts a review actually
+  reaches resolve in omp's runtime registry (outside this repo, from the
+  generated provider catalog plus per-Bot custom declarations). There is no
+  fixed built-in host count and no 19-entry `PROVIDERS` list; `ark` is neither
+  a builtin nor declared in `src/contracts/sandbox-images.ts`.
+- Per-Bot BYOK keeps the provider set open — the host set is a product
   surface, not a constant.
 - A missing host fails CLOSED (review failure → retry → DLQ) — a worse
   failure mode than the documented status quo.
@@ -2808,14 +2889,18 @@ verification. Until then the flag-off boundary below is the contract.
   - `github.com` / `api.github.com` — git clone/fetch of the PR head (token
     via scoped extraheader exec env) and gh CLI. With the flag on these are
     the two pass-through intercept hosts.
-  - Provider API hosts by active provider config — the 18 built-in provider
-    hosts resolve in omp's runtime registry (omp SDK 18.13.3, outside this
-    repo — NOT the Worker-side `PROVIDERS` allowlist, which is a separate
-    19-entry list, `ark` included); the ark capability host
-    `ark.cn-beijing.volces.com` is declared in the omp registry entry
-    (`src/contracts/sandbox-images.ts`) and synthesized into every per-review
-    models.yml (no baked in-image file). With the flag on these hosts are
-    reached through the `llm-proxy.internal` intercept instead.
+  - Provider API hosts by active provider config — the builtin allowlist is
+    `PROVIDER_IDS_BUILTIN` (`opencode`, runner id `opencode-zen`); retired
+    builtin ids such as `openai`, `anthropic`, `gemini`, `groq` and
+    `openrouter` keep resolving through `LEGACY_BUILTIN_RUNTIME_IDS` (ids with
+    no runtime target, such as `ark` and `cursor`, are absent). Other providers
+    are per-Bot custom declarations; the generated provider catalog
+    (`src/contracts/provider-catalog.generated.ts`, from the pinned omp
+    `19.9.0` snapshot plus the models.dev snapshot) supplies metadata/prefill
+    only. The runtime resolves each provider's host outside this repo and
+    synthesizes it into every per-review `models.yml` (no baked in-image
+    file). With the flag on these hosts are reached through the
+    `llm-proxy.internal` intercept instead.
 - **Runner tool whitelist:** the in-image review session restricts agent
   tools to read-only `read` / `grep` / `glob`
   (`packages/runner/src/runtime-omp.ts` `REVIEW_TOOL_NAMES`) — no write/exec tool
@@ -3030,13 +3115,18 @@ Upgrade step (the image no longer declares the `ark-plan` provider): an App
 whose model chain still reads `ark-plan/…` fails with "the ark-plan provider
 was removed — point the chain at a provider the runtime serves". Rewrite the
 default chain and every per-role selector through the settings face so each
-prefix names a provider the runtime can resolve: a built-in catalog provider
-(openai, anthropic, deepseek, …) with that provider's key configured on the App,
-or a custom provider declaration. The retired prefix has no runtime provider
-block, and its old `ark` id alone does not resolve either — `ark` is a built-in
-BYOK id but has no row in the runtime's own catalog. Verified-model evidence
-written under the alias still reads back under `ark`, so that App's settings
-list does not empty. No SQL is required.
+prefix names a provider the runtime can resolve: a builtin or legacy-builtin
+provider the runtime serves (e.g. `opencode`, or a retired builtin id such as
+`openai`/`anthropic` that still resolves through
+`LEGACY_BUILTIN_RUNTIME_IDS`) with that provider's key configured on the Bot,
+or a custom provider declaration (the template catalog in
+`src/contracts/provider-catalog.generated.ts` is metadata/prefill only and
+materializes as a custom provider at save time). The retired prefix has no
+runtime provider block, and its old `ark` id alone does not resolve either —
+`ark` was retired from the builtin allowlist and has no runtime target in
+`LEGACY_BUILTIN_RUNTIME_IDS`. Verified-model evidence written under the alias
+still reads back under `ark`, so that Bot's settings list does not empty. No
+SQL is required.
 
 Deployed image record (DOCS-01 baseline):
 
@@ -3070,29 +3160,37 @@ behave.
 ### Review triggers (per target)
 
 Each repository target chooses when its reviews auto-start. The effective
-`review_trigger_mode` is `review_targets.review_trigger_mode`, or
-`workspaces.default_review_trigger_mode` when `follow_workspace_defaults = 1`
-(`0057` moved the column off the bot; `0067` added the workspace default).
-Set it on the repository's review settings (`POST /<workspaceRef>/api/targets/:targetId`)
-or on the workspace defaults (`POST /<workspaceRef>/api/targets/defaults`).
-The auto face only considers `opened`, `synchronize`, `reopened`, and
-`ready_for_review`:
+`review_trigger_mode` is `review_targets.review_trigger_mode` when bit 1
+(`trigger_mode`) of its 6-bit `review_config_override_mask` is set, and
+`workspaces.default_review_trigger_mode` when that bit is clear (`0057` moved
+the column off the bot; `0067` added the workspace default; `0159`/`0160`
+introduced the mask). Set it on the repository's review settings
+(`POST /<workspaceRef>/api/targets/:targetId`) or on the workspace defaults
+(`POST /<workspaceRef>/api/targets/defaults`). The auto face only considers
+`opened`, `synchronize`, `reopened`, and `ready_for_review`:
 
 - `every_push` (default) — all four of those actions (a bot-authored PR is
-  skipped, see below).
+  governed by the workspace bot-PR policy below).
 - `open` — `opened` and `ready_for_review`. Pushes (`synchronize`) and
   `reopened` do not auto-trigger.
 - `manual` — never auto-reviews.
 
-A PR opened by a bot account is **never** reviewed, on either face
-(auto trigger and bot mention): the rule is the login suffix, so
-`dependabot[bot]`, `github-actions[bot]` and another App's own
-`<slug>[bot]` all qualify (case-insensitive match). Only that suffix is
-matched — a login without it, whatever the account type, still triggers.
+Bot-authored PRs are classified against the workspace's bot-PR policy
+(migration `0178`, read live alongside target settings):
 
-A delivery whose payload carries no PR author login is also skipped (fail
-closed: the author cannot be proven human). Both skips are visible as one
-info-level log line with `reason: bot_author` or `reason: missing_author`;
+- `ignore` (default when the columns are NULL or unreadable) — every
+  `[bot]`-authored PR is skipped.
+- `allow_list` — only external `[bot]` logins on the workspace allowlist (up to
+  50 entries) are admitted.
+- `all` — all external bot PRs are admitted.
+
+In every mode this App's own bot login (`<appSlug>[bot]`) is always excluded
+(anti-self-loop; `reason: self_app_bot_author`), and an unsynced App slug fails
+closed under `allow_list` or `all` (`reason: self_app_slug_unsynced`). Bot
+senders are always ignored on comments. The policy applies to both PR
+auto-triggers and human-authored bot-mention comment triggers on bot-opened
+PRs. A delivery whose payload carries no PR author login is also skipped (fail
+closed; `reason: missing_author`), and an ignore logs `reason: bot_author`;
 grep those labels when a review does not start.
 
 In every mode, a PR comment that @mentions the App's bot — `@<slug>` or
@@ -3118,10 +3216,11 @@ Contract:
 ### Review depth (per target, with an operator default)
 
 Each repository target chooses how thoroughly its reviews run. The effective
-level is `review_targets.review_level`, or `workspaces.default_review_level`
-when the target follows the workspace. Both columns are null to follow the
-operator default. `0047` added the vocabulary on the old App row; `0057` moved
-the column onto the target.
+level is `review_targets.review_level` when bit 2 (`review_level`) of the 6-bit
+`review_config_override_mask` is set, and `workspaces.default_review_level`
+when that bit is clear. Both columns can be null to follow the operator
+default. `0047` added the vocabulary on the old App row; `0057` moved the
+column onto the target; `0159`/`0160` added the override mask.
 
 | Stored | Tenant label | What the consumer runs |
 |---|---|---|
@@ -3135,10 +3234,11 @@ admission: a null effective level falls back to the `review_runtime_settings`
 row `review.level.default`, whose own absent-row value is `default`. The
 resolved tier rides the `guard-held` outcome, so the retry path never re-reads
 it. A stored value off the `REVIEW_LEVELS` vocabulary is treated as absent,
-never a throw — a review must still run. The enqueue-time bot picker reads
-`review_targets.review_level` itself, so a target that follows a non-null
-workspace level still selects its bot from the operator default while that
-target column is null.
+never a throw — a review must still run. The enqueue-time bot picker calls
+`readEffectiveTargetSettings` too, so it resolves the target's effective level
+(its own `review_level` when mask bit 2 is set, otherwise
+`workspaces.default_review_level`) and falls through to
+`review.level.default` only when that effective level is null.
 
 The operator default sits on the `/_internal_admin` runtime page, on the same
 call as the caps: `PATCH /_internal_admin/api/runtime` with
@@ -3163,15 +3263,18 @@ deployment can run two targets at two depths.
 ### Check gate, and the retired owner allowlist
 
 The Check floor and the passing verdicts are the target's effective
-`check_min_score` and `check_pass_verdicts`. The workspace floor is
-`workspaces.check_min_score` (migration `0049`; NULL reads as 80). A following
-target uses that floor. A target that does not follow uses its own column,
-whose DDL default is still the historical 80 from the move in `0057`.
+`check_min_score` and `check_pass_verdicts`. A target inherits the workspace
+floor `workspaces.check_min_score` (migration `0049`; NULL reads as 80) when
+mask bit 4 (`check_min_score`) is clear, and uses its own column (DDL default
+still the historical 80 from the move in `0057`) when the bit is set. The
+verdicts follow bit 8 (`check_pass_verdicts`) the same way: a clear bit reads
+`workspaces.default_check_pass_verdicts` (default `["ship it"]`).
 
 `0057` moved `allowlist_enabled` and the owner list onto the target.
 `0067_repo_target_identity.sql` dropped `allowlist_enabled` and
 `target_owner_allowlist` and did not copy the rows. There is no owner
-allowlist to enable, and a delivery is not refused for an owner login.
+allowlist to enable, and a delivery is not refused for an owner login (the
+workspace bot-PR policy above is the only author-based admission rule).
 
 `github_apps.github_visibility` remains a UI hint. The metadata refresh probes
 `GET https://api.github.com/apps/{slug}` with no credentials: `200` stores
@@ -3344,12 +3447,15 @@ behave.
 
 ### Cron failure sweep (architect verdict AL-6)
 
-- `wrangler.jsonc → triggers.crons: ["*/15 * * * *"]` — every 15 min the
-  `scheduled` handler (src/worker/index.ts) runs the sweep
-  (src/worker/sweep.ts), then the lifecycle reconciler
-  ([§ Lifecycle recovery](#lifecycle-recovery-7111)), then the
-  Check recovery reconciler ([§ Check recovery](#check-recovery-7112)),
-  each stage in its own try/catch so none can break another. The sweep reads
+- `wrangler.jsonc → triggers.crons: ["*/15 * * * *", "* * * * *"]` (top level
+  and `env.production`) — the `*/15` invocation of the `scheduled` handler
+  (src/worker/index.ts) runs the sweep (src/worker/sweep.ts), then the
+  lifecycle reconciler ([§ Lifecycle recovery](#lifecycle-recovery-7111)),
+  then the route reconciler; the `* * * * *` invocation routes by expression to
+  the Check recovery reconciler alone ([§ Check recovery](#check-recovery-7112),
+  so a released Check attempt is picked up within a minute instead of at the
+  next quarter hour). Each stage runs in its own try/catch so none can break
+  another. The sweep reads
   `review_failures` ONCE over the configured trailing window, grouped by stage
   (`SELECT stage, COUNT(*) … GROUP BY stage ORDER BY stage`; the per-attempt
   rows written by migration 0010 make this table the sufficient failure
@@ -3396,11 +3502,13 @@ behave.
   from the dashboard. The stage lists are written once.
 - Configure **Recovery reconcilers** at `/_internal_admin/runtime`. The
   operator-only `PATCH /_internal_admin/api/runtime` accepts
-  `{ "reconcile": { ... } }` with every integer field below. Saves and the
-  `platform.reconcile.set` audit entry are atomic. Each reconciler reads one
+  `{ "reconcile": { ... } }` with all **16** integer fields below. Saves and
+  the `platform.reconcile.set` audit entry are atomic. Each reconciler reads one
   settings snapshot at the start of its run. Keys use
-  `platform.reconcile.lifecycle.*` or `platform.reconcile.check.*`, with the
-  camel-case API field suffix converted to snake case.
+  `platform.reconcile.lifecycle.*`, `platform.reconcile.check.*` or
+  `platform.reconcile.artifacts.*`, with the camel-case API field suffix
+  converted to snake case; `docs/runtime-configuration.md` is the key
+  inventory.
 
   | API field | Absent-row default | Accepted range |
   |---|---:|---:|
@@ -3411,12 +3519,15 @@ behave.
   | `lifecyclePublicationLaneMaxRequests` | 40 | 5–100 |
   | `lifecycleSelectLimit` | 10 | 1–100 |
   | `lifecycleMaxAttempts` | 5 | 1–10 |
+  | `lifecycleTriggerMaxAttempts` | 2 | 1–10 |
+  | `lifecycleTriggerCooldownMs` | 300,000 | 60,000–3,600,000 |
   | `checkMaxRequests` | 100 | 6–100 |
   | `checkRunBudgetMs` | 60,000 | 3,000–60,000 |
   | `checkPerRequestMs` | 5,000 | 500–15,000 |
   | `checkRowMaxRequests` | 6 | 6–100 |
   | `checkSelectLimit` | 25 | 1–100 |
   | `checkMaxAttempts` | 5 | 1–10 |
+  | `artifactsOrphanRetentionMs` | 86,400,000 (24 h) | 3,600,000–2,592,000,000 |
 
   Request minima include cold credential resolution and a single-page remote
   operation: Check adoption/create/fetch/update, publication plan/send, or
@@ -3441,9 +3552,10 @@ behave.
   increasing the attempt setting also makes pending due work eligible again.
 
 - Configure **Scheduled failure sweep** at `/_internal_admin/runtime`. A save
-  updates the eight `platform.sweep.*` rows in `review_runtime_settings` and
+  updates the eleven `platform.sweep.*` rows in `review_runtime_settings` and
   applies on the next sweep. The operator-only `PATCH /_internal_admin/api/runtime`
-  accepts `{ "sweep": { ... } }` with all eight integer fields below.
+  accepts `{ "sweep": { ... } }` with all **11** integer fields below;
+  `docs/runtime-configuration.md` is the key inventory.
 
   | API field | Absent-row default | Accepted range |
   |---|---:|---:|
@@ -3455,6 +3567,9 @@ behave.
   | `inviteLapseCap` | 500 invite expirations per sweep | 1–500 |
   | `pullRequestRetentionDays` | 90; only `closed` / `merged` PR ledger rows are deleted, open PRs never | 1–365 |
   | `pullRequestRetentionCap` | 500 PR ledger deletions per sweep | 1–500 |
+  | `inflightPruneCap` | 100 expired `review_inflight` leases purged per sweep | 1–500 |
+  | `attemptLogRetentionDays` | 30; age after which terminal `review_attempt_events` rows become eligible for deletion | 1–365 |
+  | `gateSecretsRetentionCap` | 500 rows per sweep whose sealed `review_launches.gate_secrets_enc` the sweep may clear | 1–500 |
 
   The alert retains the wire field `failures_24h` for compatibility; use
   `thresholds.window_hours` to interpret its actual counting interval.
@@ -3606,7 +3721,20 @@ private D1 publication journal and **never re-runs a paid review**:
   ownership/HEAD/conversation fences as the inline attempt — a finding's
   *addressed* disposition is never itself a resolve; only a proven-owned thread
   with a confirmed remote `isResolved` counts, and anything weaker stays
-  visible as unresolved.
+  visible as unresolved;
+- **platform-fault auto-refund**: a charged SaaS attempt that ends on one of
+  the eight closed platform-fault no-deliverable failure codes
+  (`AUTO_REFUND_FAILURE_CODES` in `src/contracts/failure-codes.ts`) without a
+  durable or still-sendable publication automatically refunds its consumed
+  Credits exactly once through `refundPlatformFaultExecution`
+  (`src/store/billing-refund.ts`), appending one deterministic non-expiring
+  `comp` lot `refund:<executionToken>` and its `grant` entry. Live settlement,
+  preemption settlement, route reconciliation and the recovery passes all call
+  the same idempotent action; preempted, degraded-published, cleanup-limited
+  and already-published attempts are excluded. Contract:
+  [`docs/specs/architecture/billing-and-credits.md`](./specs/architecture/billing-and-credits.md)
+  § Charging posture for started reviews and § Credit lots, FEFO and expiry,
+  and [the auto-refund ADR](../.agents/adr/implemented/architecture/2026-12-31-auto-refund-platform-fault-closed-set.md).
 
 Retries are bounded with backoff; at the cap the row stays visible as a terminal
 local-error/unknown and is never deleted (the structured warning carries
@@ -3634,9 +3762,9 @@ Budgets and the exact selection predicates: `docs/specs/feature/review-lifecycle
 
 ### Check recovery (§7.11.2)
 
-A third independent stage on the same trigger — `reconcileReviewChecks`
+The `* * * * *` trigger runs one independent stage — `reconcileReviewChecks`
 (`src/worker/check-reconcile.ts`), in its own try/catch and throw-proof by
-contract — finishes Check work the inline consumer hook could not complete.
+contract — and finishes Check work the inline consumer hook could not complete.
 It never re-runs a paid review:
 
 - **Adopt before create.** A run that may already exist is found by exact

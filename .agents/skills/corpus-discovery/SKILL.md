@@ -1,6 +1,6 @@
 ---
 name: corpus-discovery
-description: "Use before editing non-trivial modules or answering how/why this project works: recall existing pitfalls, knowledge, specs, ADRs or CONCEPTS.md via plain file and Git reads. Read-only; no Morning Star CLI or store required."
+description: "Use before editing non-trivial modules or answering how/why this project works: recall existing pitfalls, knowledge, specs, ADRs, decisions or an optional CONCEPTS.md via plain file and Git reads. Read-only; no Morning Star CLI or store required."
 ---
 
 # corpus-discovery
@@ -25,12 +25,12 @@ Without a declaration, take the first existing non-empty directory in each chain
 | ADR | `.agents/adr/` then `docs/adr/` |
 | decisions | `.agents/decisions/`, `docs/decisions/` |
 
-`CONCEPTS.md` sits at the repository root. When present, read `.agents/skills/project-decision/SKILL.md` for tie-breakers and guardrails, then core files under `{DECISIONS_DIR}`. None of this needs a harness root.
+`CONCEPTS.md` is optional: a repository that keeps one has it at the repository root. When present, read `.agents/skills/project-decision/SKILL.md` for tie-breakers and guardrails, then core files under `{DECISIONS_DIR}`. None of this needs a harness root.
 
 ## 2. Recall narrowly before editing (max 2 lookups)
 
 - Before editing a non-trivial module, run at most 2 targeted `rg` / file-read lookups against `knowledge_dir` and `specs_dir` for matching pitfalls, constraints, or prior failures.
-- For Q&A: "how does X work?" -> specs; "why X over Y?" -> ADR; "known pitfall or pattern?" -> knowledge; "<term>?" -> `CONCEPTS.md`.
+- For Q&A: "how does X work?" -> specs; "why X over Y?" -> ADR; "known pitfall or pattern?" -> knowledge; "<term>?" -> `CONCEPTS.md` when present at the repository root.
 - Search names first: `rg -l --glob '*.md' '<topic>' <root>`, then read only the matching file (`rg -n '^#+ ' <file>` for long docs).
 - If checkout history is needed: `git log --oneline -- <root>` or `git grep <pattern> -- <root>`.
 - Do not enumerate every directory or read an entire corpus.

@@ -28,6 +28,21 @@ renaming or deleting a symbol, table, column, migration, i18n key or spec
 section heading that an ADR cites obliges the same change to update every ADR
 that cites it. Find them with `rg <old-name> .agents/adr`.
 
+## Decision OS (v2)
+
+Project rules, tradeoff principles, subsystem goals, autonomy tiers and
+boundary precedents live in the **decision corpus** at `.agents/decisions/`
+(`principles.md`, `goals.md`, `autonomy.md`, `precedents/`). The
+`.agents/skills/project-decision/SKILL.md` skill is the read-only static
+retrieval router over that corpus: read all three core files and every active
+precedent whose `principles` or `subsystems` intersect the decision before
+weighing competing options or proposing a tradeoff, gate, contract or boundary
+change. Cite the files and rule ids relied on; a tradeoff the corpus leaves
+open, or one that falls under an `L0` mandatory-stop boundary in
+`autonomy.md`, is flagged for the owner instead of guessed. The
+`corpus-discovery` skill resolves the same `{DECISIONS_DIR}` during pre-edit
+recall (`.mstarc` `decisions_dir` when declared, else `.agents/decisions/`).
+
 ## No dependency pins in tests
 
 A test MUST NOT assert a concrete external version, commit SHA, image digest, or
@@ -95,15 +110,15 @@ This is a documented guard, not a CI gate: a CI checkout has no parent tree abov
 
 ## Configuration surfaces (hard rule)
 
-Non-secret values that an operator, a workspace owner, or an App owner may reasonably want to change MUST live in a configuration surface. They MUST NOT be a source constant, a `wrangler.jsonc` var, or a `.dev.vars` entry.
+Non-secret values that an operator, a workspace owner, or a Bot owner may reasonably want to change MUST live in a configuration surface. They MUST NOT be a source constant, a `wrangler.jsonc` var, or a `.dev.vars` entry.
 
 | Level | Surface | Use for |
 |---|---|---|
 | Global / platform | operator admin → `review_runtime_settings` system rows (`src/admin/index.ts`, `/api/runtime`) | budgets and limits justified by platform behaviour — queue wall clock, isolate lifetime, provider/GitHub latency, platform retention defaults |
 | Workspace | workspace settings (`workspaces` columns and the workspace settings routes) | review behaviour a tenant tunes for its own repositories |
-| Per App | App settings (`app_*` tables and the App routes) | model chains, provider keys, per-App policy |
+| Per Bot | Bot settings (`bot_*` tables — `review_bots`, `bot_provider_keys`, `bot_model_chains`, `bot_custom_providers`, `bot_custom_provider_keys`, `bot_model_chain_seats` — and the Bot routes) | model chains, provider keys, per-Bot policy (App GitHub identity stays on `github_apps`) |
 
-Pick the narrowest level that owns the decision. A value that only the platform's own runtime constraints justify belongs to the global level; a value a tenant would want different belongs to that tenant's workspace; a value specific to one App belongs to that App.
+Pick the narrowest level that owns the decision. A value that only the platform's own runtime constraints justify belongs to the global level; a value a tenant would want different belongs to that tenant's workspace; a value specific to one Bot belongs to that Bot.
 
 A source constant is allowed ONLY for an invariant nobody may configure: protocol limits (GitHub body size, signature freshness), platform hard caps, enum values, wire-format sizes. "It is only a default" is not an exemption — a default is the absent-row fallback of a configuration surface, read from that surface at runtime.
 
@@ -119,14 +134,32 @@ stops authentication on the next request. A new secret therefore ships as an
 encrypted table plus its admin route and page in the same change, not as a
 `wrangler` secret.
 
-The one exception is the root key. `DASHBOARD_ENCRYPTION_KEY` stays a deploy-time
-Worker secret because it encrypts every D1-stored credential and cannot live
-inside the table it protects. The signed Ops control plane record
-(`.agents/adr/implemented/architecture/2026-12-21-signed-ops-control-plane.md`)
-states why the Ops signing credential moved out of a binding into that envelope
-and why the root key itself does not move.
+The narrow exception is deploy-time boot configuration: values the Worker must
+have before it can answer a request or read the D1 row they unlock, which
+cannot live inside the surface they bootstrap.
 
-`wrangler.jsonc` `vars` and `.dev.vars` carry deployment-shape facts only (`DEPLOYMENT_MODE`), never a tuning knob. A new tunable ships with its surface in the same change: the store key, the read path with its documented absent-row default, the admin or settings write route, and the UI control.
+- **Deploy-time Worker secrets** (set as GitHub environment secrets and written
+  by `wrangler secret bulk`; the full list is in `.env.example` and the Secrets
+  section of `docs/runtime-configuration.md`): the root key
+  `DASHBOARD_ENCRYPTION_KEY` (it encrypts every D1-stored credential and
+  cannot live inside the table it protects), the sign-in credentials
+  `GITHUB_OAUTH_CLIENT_SECRET` / `DASHBOARD_SESSION_SECRET`, the R2 presign
+  pair `R2_PRESIGN_ACCESS_KEY_ID` / `R2_PRESIGN_SECRET_ACCESS_KEY`, the
+  optional `ALERT_WEBHOOK_URL`, and the operator-managed SaaS billing pair
+  `BILLING_HANDOFF_URL` / `BILLING_GATEWAY_SECRET` (owned by the deployment's
+  secret store and never written by a deploy workflow). The signed Ops control
+  plane record
+  (`.agents/adr/implemented/architecture/2026-12-21-signed-ops-control-plane.md`)
+  states why the Ops signing credential moved out of a binding into that
+  envelope and why the root key itself does not move.
+- **Deployment-shape plain vars** — `wrangler.jsonc` `vars` carries exactly
+  four live values (`DEPLOYMENT_MODE`, `BILLING_LIVEMODE`,
+  `REVIEW_INPUT_ACCOUNT_ID`, `REVIEW_INPUT_BUCKET_NAME`), and
+  `PLATFORM_OPERATORS` is bound from a GitHub repository variable on every
+  deploy. `.dev.vars` mirrors those facts for local `wrangler dev` only. None
+  of them is a tuning knob. A new tunable ships with its surface in the same
+  change: the store key, the read path with its documented absent-row default,
+  the admin or settings write route, and the UI control.
 
 ## No local process IDs in tracked content
 
