@@ -2,6 +2,7 @@
 
 Status: implemented — shipped with the D1 session helper and allowlisted route wiring (2026-12-05)
 Spec: docs/specs/architecture/insights-window-bucketing.md § Scope, docs/specs/architecture/operator-admin-surface.md § 3.1 Server flags, docs/specs/architecture/operator-admin-surface.md § 3.3 Read lists
+Supersedes: ../feature/2026-09-18-per-app-insights-only.md — the per-App-only insights scope only; the global-face removal stands
 
 ## Problem
 

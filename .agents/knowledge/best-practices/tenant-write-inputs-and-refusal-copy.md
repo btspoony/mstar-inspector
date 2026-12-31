@@ -68,8 +68,8 @@ Two faces of one mistake, both found in the same workspace-floor read.
 ## Evidence map
 
 - `src/dashboard/apps-store.ts` — required `workspaceId`, live-row refusal, no fallback reader.
-- `src/dashboard/workspace-limits.ts` — pure predicate over an injected limits object; the header records the non-atomic-reservation limit and its upgrade trigger.
-- `src/dashboard/workspace-store.ts` — `countLiveWorkspacesCreatedBy` (`COUNT(*)` over `created_by = ? AND deleted_at IS NULL`), not a membership join.
+- `src/dashboard/entitlement.ts` — `checkEntitlement` (`kind: "free-workspace-slot"`) owns the workspace-creation verdict and refusal copy; the SPA boot and create/accept routes map its verdict.
+- `src/dashboard/workspace-store.ts` — `countFreeMembershipsForLogin` counts live `free`-plan memberships for the login (soft-deleted workspaces excluded; active subscriptions of other plans do not consume the slot).
 - Tests that pin these: the apps-store create tests, the workspace-limit boundary tests, the two-actor creation test, and the invite/last-owner route tests.
 - `src/dashboard/runtime-config-store.ts` — the floor audit's `before` CASE mirrors `isCheckMinScoreValue`; the reader's `degraded` flag is the runtime authority, the ledger's `NULL` is the history contract.
 - `src/dashboard/index.ts` — `ManifestCommitOutcome.workspace_gate_unreadable` and its two route arms; `floorRepairLink` keeps copy and href together.

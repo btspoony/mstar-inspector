@@ -24,7 +24,7 @@ The de-bounce is a **read of what was already delivered**, not a state to mainta
 
 - Before posting, the sweep reads `MAX(created_at)` of the lane's audit action
   (`alert.failure_paging` / `alert.maintenance_deferred`) in `platform_audit_events`.
-- A stamp that is strictly in the past and inside `SWEEP_WINDOW_HOURS` suppresses this post.
+- A stamp that is strictly in the past and inside the operator's `platform.sweep.window_hours` alert window suppresses this post.
   A stamp ahead of the reader is ignored (it cannot be evidence of a delivery), and an
   unreadable read never suppresses.
 - After a 2xx the sweep appends one audit row with the lane's action. A failed append is logged

@@ -8,8 +8,9 @@ The SaaS-only `/_internal_admin` authorization boundary, flags, plan assignment,
 ### 1. Identity and authorization
 
 - Identity source: `PLATFORM_OPERATORS` (`src/worker/env.ts`), comma
-  separated GitHub logins, case-insensitive, parsed by `parseLoginList`. Unset or
-  empty means nobody is an operator.
+  separated GitHub logins, case-insensitive, parsed by `parseLoginList`
+  (`src/dashboard/users.ts`) and evaluated through `isPlatformOperator`
+  (`src/dashboard/index.ts`). Unset or empty means nobody is an operator.
 - Authorization is checked **per request inside every handler**, via the existing
   `isPlatformOperator` (`src/dashboard/index.ts`). It is not inherited from
   an upstream middleware, a workspace role, or a support grant.
@@ -66,6 +67,13 @@ Initial keys and their exact consumer:
 | `workspace_creation_open` | `POST /dashboard/api/workspaces` and the dashboard "new workspace" menu item | 409 with a named refusal; the menu item is disabled with the reason |
 | `billing_checkout_open` | the tenant subscription checkout and Top-Up checkout commands (`billingCheckoutRoute`, `billingTopupCheckoutRoute`) | 403 `billing_checkout_closed`; no command row is written. The catalog read still answers and reports the effective value as `checkoutOpen` |
 
+Flag routes (operator session required; non-operator 404):
+
+| Route | Contract |
+|---|---|
+| `GET /_internal_admin/api/flags` | `200 { flags }` from `listFlags` (`key`, `enabled`, `updatedAt`, `updatedBy`); read-only and unaudited. Rendered by the `flags` console page (`FlagsPage.tsx`). |
+| `PATCH /_internal_admin/api/flags` | Body `{ key, enabled }`; an unknown key (`isServerFlagKey`) or non-boolean `enabled` is `400 { error: "body must be { key: <server flag key>, enabled: <boolean> }" }` writing nothing. Accepts and writes the flag and one `platform_audit_events` row (`action = 'flag.set'`, target `flag`, before/after booleans) in one batch; answers `200 { key, enabled }`. |
+
 Read pattern: one prepared `SELECT enabled FROM server_flags WHERE key = ?` per decision
 site, no caching layer, no KV. Absent row = enabled (fail-open to current
 behaviour) so a missing row never breaks the platform.
@@ -87,7 +95,12 @@ forbidden.
 `PATCH /_internal_admin/api/workspaces/:id/plan` with `{ planId }`.
 
 - Validates `planId` against the `plans` catalogue (unknown id → 400).
-- Upserts `workspace_subscriptions` (`status='active'`, `updated_at` now).
+- Writes one audited `operator.plan_override` canonical event (`workspace.plan.set`)
+  through `applyOperatorPlanOverride` instead of updating `workspace_subscriptions`
+  directly; the override clears the paid period, pinned catalog and prior
+  subscription allowance, so a paid plan then refuses commercial review
+  authorization until a canonical `subscription.started` or `subscription.renewed`
+  event pins a period (§3.8).
 - Downgrading below the current live member count is allowed: it blocks **new**
   invites, never removes members.
 - Writes one platform audit row.
@@ -135,12 +148,16 @@ resolved in SQL, not N+1; the bot read is a single name-ordered join.
   pattern too complex: SQLITE_ERROR`, which turns the whole runtime read into a
   500. A new drop format extends those predicates in the same change.
 - `GET /_internal_admin/api/runtime/bot-multipliers` answers the per-Bot
-  multiplier distribution. The read lives in `apps-store`, the only
-  `review_bots` reader outside the maintenance allowlist, because the view needs
-  a Bot's name and owning workspace and a maintenance read may project neither;
-  the route holds the operator gate and the response and nothing else. It is
-  read-only — no write, no audit action, no configuration key — and unaudited,
-  like every list read.
+  multiplier distribution (`BotMultipliersReport`: `{ groups: [{ multiplier,
+  count, bots: [{ botId, name, workspaceId }] }] }`, groups ordered by ascending
+  multiplier, `count` always the length of `bots`, empty when no live Bot
+  exists). The route (`readBotMultipliers`, `readBotMultiplierDistribution` in
+  `src/admin/bot-multipliers.ts`) holds the operator gate and returns the report;
+  the SQL grouping lives in `createReviewBotsStore(db).readMultiplierDistribution()`
+  (`src/dashboard/apps-store.ts`), the only `review_bots` reader outside the
+  maintenance allowlist, because the view needs a Bot's name and owning workspace
+  and a maintenance read may project neither. It is read-only — no write, no
+  audit action, no configuration key — and unaudited, like every list read.
 
 - `GET /_internal_admin/api/runtime/duration-report?capMs=` answers the review-duration
   distribution over a 30-day window: a sample size, nearest-rank percentiles (each an
@@ -199,7 +216,7 @@ and not a boolean flag.
 | From → to | Conditions | Writes |
 |-----------|------------|--------|
 | `owned → owned`, `shared → shared` | bot live | none: `200` with the current row, no audit row |
-| `owned → shared` | bot live, official workspace set, and the bot's `bot_workspaces.workspace_id` is that id | `scope='shared'`, `shared_at` = now |
+| `owned → shared` | bot live, official workspace set, and the bot's `app_workspaces.workspace_id` is that id | `scope='shared'`, `shared_at` = now |
 | `shared → owned` | bot live, `confirm: true` | `scope='owned'`, `shared_at = NULL` |
 
 - Refusals, with their exact bodies: invalid scope is
@@ -258,6 +275,22 @@ client-side (`src/spa/admin/main.tsx`):
 Both writes append their `platform_audit_events` row through the store —
 `runtime.official_workspace.set` (`runtime-config-store.ts`) and
 `runtime.bot_scope.set` (`apps-store.ts`) — never from the SPA.
+
+**Standalone Review Bot scope (`PATCH /_internal_admin/api/review-bots/:botId/scope`).**
+`GET /_internal_admin/api/bots` includes standalone `review_bots` rows (bots with no
+matching `github_apps` row) and preserves both App and Review Bot scope fields
+(`botScope`, `botSharedAt`), so the console can manage either kind. The Review Bot
+scope route (`assignReviewBotScope`, `assignScopeSwitch("bot")`) takes the same
+`{ scope: "owned" | "shared", confirm? }` body and applies `setReviewBotScope`
+against the bot's owning workspace: `owned → shared` requires the bot's owning
+workspace to be the designated official workspace; `shared → owned` requires
+`confirm: true`; an archived bot answers `409 { error: "bot is archived — restore it
+before changing its scope" }`, sharing outside the official workspace
+`409 { error: "bot is outside the official workspace" }`, and the exact
+`400`/`404` bodies match `PATCH /api/bots/:botId/scope` above. Success is
+`200 { botId, scope, sharedAt }` with one `runtime.bot_scope.set` audit row in the
+same batch. The Bots page (`BotsPage.tsx`) edits both App and Review Bot scope from
+this response shape, preserving `botScope`/`botSharedAt` instead of dropping them.
 
 Table reuse, deliberate: `review_runtime_settings` is the **platform's parameter
 store**, whose keys group by domain prefix — `review.*` for review behaviour,
@@ -449,9 +482,13 @@ threshold change applies to subsequent reads and never rewrites a stored lot,
 ledger row or billing response in flight.
 
 `POST /_internal_admin/api/workspaces/:id/credit-grants` accepts
-`{ amountMicros, expiresAt?, reason }`. The amount is a positive safe integer of
-micro-Credits, `expiresAt` when present is a future RFC3339 instant, and the
-reason must be non-empty. The handler applies one audited
+`{ amountMicros, expiresAt?, reason, intentKey? }`. The amount is a positive safe
+integer of micro-Credits, `expiresAt` when present is a future RFC3339 instant, and
+the reason must be non-empty. `intentKey` is optional; when present it must match
+`^[A-Za-z0-9._:-]{8,128}$` (otherwise `400 invalid credit grant: intentKey must be
+8-128 letters, digits, dot, colon, underscore or hyphen`) and is passed to
+`applyOperatorCreditGrant` so a retried request with the same intent replays the
+same grant instead of appending another. The handler applies one audited
 `credit.comp_granted` event: a `comp` lot, its grant entry, the projection
 refresh and a `platform_audit_events` row
 (`workspace.credit.grant`) in one batch, and answers
@@ -631,6 +668,40 @@ removed; `/api/targets/defaults`, `/repos/all?tab=settings` and
 `/api/settings/review-usage` remain. Decision record:
 [platform scheduling runtime](../../../.agents/adr/implemented/architecture/2026-12-17-platform-scheduling-runtime.md).
 
+### 3.9a Runtime key roster and lifted platform constants
+
+The complete operator-tunable key roster — every `review_runtime_settings` key,
+its default, range, GET/PATCH shape and audit action — is owned by
+`docs/runtime-configuration.md`; this page documents the Admin API and console
+over that roster and does not restate the full key list.
+
+`GET /_internal_admin/api/runtime` returns the full snapshot, including the
+`reconcile` group (16 `RECONCILE_FIELDS`), the `sweep` group (11 sub-fields:
+`failureThreshold`, `windowHours`, `webhookTimeoutMs`, `retentionDays`,
+`retentionCap`, `inviteLapseCap`, `pullRequestRetentionDays`,
+`pullRequestRetentionCap`, `inflightPruneCap`, `attemptLogRetentionDays`,
+`gateSecretsRetentionCap`), `reviewLevel`, `ciStatusTimeout`, `llmProxyEnabled`,
+`llmProxyPolicy`, `publicOrigin`, `admissionDrops24h`, `githubRateLimited24h`,
+`queue`, `reviewsRunning` and `maintenance`. `RuntimePage.tsx` renders every group;
+the reconcile/sweep fields are generated from `RECONCILE_FIELDS` / `SWEEP_FIELDS`,
+and the page adds the `reviewLevel` card (H2), the bot-multiplier distribution
+from `GET /api/runtime/bot-multipliers`, and the maintenance-deferred replay /
+lifecycle retry operator recovery controls.
+
+Three platform constants that previously violated the configuration-surface rule
+are lifted to `review_runtime_settings` (Track B M4):
+
+| Key | Default | Range | GET group | PATCH body |
+|---|---|---|---|---|
+| `platform.sweep.attempt_log_retention_days` | 30 | 1..365 | `runtime.sweep.values.attemptLogRetentionDays` | `{ sweep: { ..., attemptLogRetentionDays } }` |
+| `platform.sweep.gate_secrets_retention_cap` | 500 | 1..500 | `runtime.sweep.values.gateSecretsRetentionCap` | `{ sweep: { ..., gateSecretsRetentionCap } }` |
+| `review.ci_status.timeout_ms` | 2500 | 500..15000 | `runtime.ciStatusTimeout` = `{ value, min, max, degraded }` | `{ ciStatusTimeout: { value } }` |
+
+Sweep now carries 11 sub-fields, and `review.ci_status.timeout_ms` is its own
+runtime group (`ciStatusTimeout`) with `min`/`max`/`degraded`, read by the CI
+status fetch instead of a hardcoded default. The exact key names follow Track B's
+merged implementation on rebase.
+
 ### 3.10 Signed Ops commercial control plane
 
 `opsCommercialApp` (`src/worker/ops-commercial.ts`) is the SaaS-only signed
@@ -804,7 +875,12 @@ and Credits § Top-Up packs and catalog versions); these routes own its
 identity, Credit amount, quantity limit, display order and active flag, and
 never accept a price. The pack store is `src/store/billing-topup-packs.ts`;
 `src/admin/topup-packs.ts` holds the three commands both surfaces share, so a
-pack is created, updated or upserted without a deploy.
+pack is created, updated or upserted without a deploy. The three Admin CRUD routes
+(`GET`/`POST /_internal_admin/api/topup-packs`, `PATCH /_internal_admin/api/topup-packs/:id`)
+are deliberately **API / Signed-Ops-only** per owner decision OD-003: no Admin SPA
+screen consumes them (`API_ONLY_ADMIN_ROUTES` in `scripts/check-runtime-surfaces.ts`),
+and operators manage packs through the Admin API or the signed Ops route
+`POST /api/ops/commercial/topup-packs` (§3.10).
 
 | Route | Contract |
 |-------|----------|
@@ -895,6 +971,79 @@ eligibility in [entitlement and deployment modes](entitlement-and-deployment-mod
 § 5; an owner whose `users.github_created_at` is `NULL` fails closed as
 `account_age_unverified` until the next OAuth sign-in, with no backfill. The
 catalog append is in [billing and Credits](billing-and-credits.md).
+
+### 3.14 Admin route index and console pages
+
+`ADMIN_ROUTES` in `src/admin/index.ts` holds 34 `/api/*` routes under the
+`/_internal_admin` prefix, plus the `/` document route and one GET document route
+per `ADMIN_PAGES` id (`src/spa/admin/pages.ts`). Every route runs `operatorLogin`
+(404 for a missing session or non-operator) and every mutation opens
+`adminMutationDb`.
+
+| # | Route | Owner section |
+|---|---|---|
+| 1 | `GET /_internal_admin/api/flags` | §3.1 |
+| 2 | `PATCH /_internal_admin/api/flags` | §3.1 |
+| 3 | `GET /_internal_admin/api/runtime` | §3.3, §3.8, §3.9, §3.9a, §3.13 |
+| 4 | `GET /_internal_admin/api/runtime/duration-report` | §3.3 |
+| 5 | `GET /_internal_admin/api/runtime/bot-multipliers` | §3.3, §3.9a |
+| 6 | `PATCH /_internal_admin/api/runtime` | §3.8, §3.9, §3.9a, §3.13 |
+| 7 | `GET /_internal_admin/api/workspaces` | §3.3 |
+| 8 | `GET /_internal_admin/api/users` | §3.3, §3.14.1 |
+| 9 | `DELETE /_internal_admin/api/users/:login` | §3.3, §3.14.1 |
+| 10 | `GET /_internal_admin/api/usage` | §3.14.1 |
+| 11 | `GET /_internal_admin/api/quota-versions` | §3.7 |
+| 12 | `POST /_internal_admin/api/quota-versions/preview` | §3.7 |
+| 13 | `POST /_internal_admin/api/quota-versions` | §3.7 |
+| 14 | `GET /_internal_admin/api/topup-packs` | §3.12 (API / Signed-Ops-only, OD-003) |
+| 15 | `POST /_internal_admin/api/topup-packs` | §3.12 (API / Signed-Ops-only, OD-003) |
+| 16 | `PATCH /_internal_admin/api/topup-packs/:id` | §3.12 (API / Signed-Ops-only, OD-003) |
+| 17 | `GET /_internal_admin/api/workspaces/:id/billing` | §3.8 |
+| 18 | `PATCH /_internal_admin/api/workspaces/:id/plan` | §3.2, §3.8 |
+| 19 | `POST /_internal_admin/api/workspaces/:id/credit-grants` | §3.8 |
+| 20 | `PATCH /_internal_admin/api/workspaces/:id/slug` | §3.14.1 |
+| 21 | `PATCH /_internal_admin/api/official-workspace` | §3.5 |
+| 22 | `PATCH /_internal_admin/api/bots/:botId/scope` | §3.5 |
+| 23 | `PATCH /_internal_admin/api/review-bots/:botId/scope` | §3.5 |
+| 24 | `GET /_internal_admin/api/bots` | §3.5 |
+| 25 | `GET /_internal_admin/api/support-grants` | §3.4 |
+| 26 | `POST /_internal_admin/api/support-grants` | §3.4 |
+| 27 | `DELETE /_internal_admin/api/support-grants/:id` | §3.4 |
+| 28 | `GET /_internal_admin/api/ops-keys` | §3.11 |
+| 29 | `POST /_internal_admin/api/ops-keys` | §3.11 |
+| 30 | `DELETE /_internal_admin/api/ops-keys/:id` | §3.11 |
+| 31 | `GET /_internal_admin/api/data-upgrades` | §3.14.1 |
+| 32 | `POST /_internal_admin/api/data-upgrades/:id/:action` | §3.14.1 |
+| 33 | `POST /_internal_admin/api/maintenance-deferred/:failureId/replay` | §3.14.1 |
+| 34 | `POST /_internal_admin/api/lifecycle/retry` | §3.14.1 |
+
+The ten console pages (`ADMIN_PAGES` + `SCREENS` in `src/spa/admin/main.tsx`) are
+served by `GET /_internal_admin/<id>` and the SPA routes the same ids client-side;
+each is lazy-loaded and covered by an Admin SPA client in `src/spa/admin/api.ts`:
+
+| Page id | Console path | Component | Purpose |
+|---|---|---|---|
+| `flags` | `/_internal_admin/flags` | `src/spa/admin/FlagsPage.tsx` | `GET`/`PATCH /api/flags` |
+| `runtime` | `/_internal_admin/runtime` | `src/spa/admin/RuntimePage.tsx` | runtime settings snapshot and PATCH groups (incl. `reviewLevel`, `ciStatusTimeout`, `attemptCap`, `sweep`, `reconcile`, LLM proxy, Free shared-bot) plus operator recovery and bot-multiplier panels |
+| `workspaces` | `/_internal_admin/workspaces` | `src/spa/admin/WorkspacesPage.tsx` | workspace list, plan/slug/billing, official workspace, Credit grant |
+| `bots` | `/_internal_admin/bots` | `src/spa/admin/BotsPage.tsx` | bot list and App / Review Bot scope editing |
+| `usage` | `/_internal_admin/usage` | `src/spa/admin/UsagePage.tsx` | monthly workspace review usage page |
+| `quota-versions` | `/_internal_admin/quota-versions` | `src/spa/admin/QuotaVersionsPage.tsx` | quota version preview and publish |
+| `users` | `/_internal_admin/users` | `src/spa/admin/UsersPage.tsx` | user search plus the confirmed remove-user action |
+| `support-grants` | `/_internal_admin/support-grants` | `src/spa/admin/SupportGrantsPage.tsx` | support grant list, create and revoke |
+| `ops-keys` | `/_internal_admin/ops-keys` | `src/spa/admin/OpsKeysPage.tsx` | signed Ops credential mint/list/revoke |
+| `data-upgrades` | `/_internal_admin/data-upgrades` | `src/spa/admin/DataUpgradePage.tsx` | maintenance window, upgrade items and maintenance-deferred replay |
+
+#### 3.14.1 Operator read, workspace slug and recovery routes
+
+| Route | Contract |
+|---|---|
+| `GET /_internal_admin/api/usage` | `parseAdminListQuery` (`limit`/`offset`/`q`; malformed → `400 { error }`), reads the UTC-month usage page (`reviewUsageMonth`, `readReviewUsagePage`) and answers `200 { month, workspaces, pagination }`; rendered by `UsagePage.tsx` (`/_internal_admin/usage`). |
+| `PATCH /_internal_admin/api/workspaces/:id/slug` | Body `{ slug }` matching `WORKSPACE_SLUG_PATTERN` (2–39 lowercase letters, digits or hyphens, starting with a letter or digit; otherwise `400`). A reserved slug or one taken by another workspace / that equals another workspace's id answers `409`, an unknown workspace `404 { error: "workspace not found" }`; success `200 { workspaceId, slug }`. |
+| `GET /_internal_admin/api/data-upgrades` | Optional `recheck=all` or a comma-separated id list selects which items recompute their live preflight; answers `{ upgrades: await listDataUpgrades(db, recheck) }`. Read-only; rendered by `DataUpgradePage.tsx` (`/_internal_admin/data-upgrades`). |
+| `POST /_internal_admin/api/data-upgrades/:id/:action` | `action` is `preflight`, `step`, `verify` or `reset`; an unknown item is `404`, an unknown action falls through to the router 404, and a refused transition answers `409 { error, state }`. `preflight` returns `{ id, preflight }`; `step` returns `{ state, batch }`; `verify` returns `{ state, checks }`; `reset` returns `{ state }`. State machine and item contracts live in [operator data upgrade](../feature/operator-data-upgrade.md). |
+| `POST /_internal_admin/api/maintenance-deferred/:failureId/replay` | `requestMaintenanceReplay(db, REVIEW_QUEUE, { failureId, actor, now })` rebuilds a fresh job from the live target for one `stage = 'maintenance_deferred'` failure row. Answers `202 { failureId, state }` for a new request, `200 { failureId, state }` for a repeat (`requested`/`sent` already stamped), the store refusal status (`404`/`409`/`503 { error }`, refusing `unknown_failure`, `not_maintenance_deferred`, `maintenance_active`, `maintenance_unreadable`, `reviews_not_running`, `target_unavailable`, `queue_unavailable`) on refusal, or `500 { error: "replay_request_failed" }` on an unexpected throw. One batch writes the audit row (`maintenance.deferred.replay`) and stamps `maintenance_replay_requested_at` under a `requested IS NULL` guard, so only the winner sends. |
+| `POST /_internal_admin/api/lifecycle/retry` | `parseLifecycleRetry` requires `scope: { appId, installationId, owner, repo, prNumber }` with a non-empty `reason` and exactly one of `publicationId` / `associationId` (`400 { error: "invalid_retry_request" }` otherwise). The publication retry calls `retryLifecycleWork` with the operator actor/reason (audited in the same statement batch) and answers `200 { retried: true }` or `409 { error: "retry_refused" }`. An association retry is rejected cleanly with `400` before the store until it has an audited lifecycle path of its own (Track B removed the parsed-then-unconditionally-409 dead branch). |
 
 ### 4. Platform audit
 
@@ -1031,7 +1180,7 @@ string — the mode is a separate conjunct.
 - `src/admin/index.ts`: admin sub-app, local routes, per-handler authorization.
 - `src/admin/flags.ts`: `isFlagEnabled` point reads and absent-row defaults.
 - `src/worker/index.ts`: sibling sub-app mounts and `review_global` enqueue gate.
-- `src/worker/env.ts`: `parseLoginList`, `PLATFORM_OPERATORS`, deployment mode.
+- `src/worker/env.ts`: `PLATFORM_OPERATORS` declaration and deployment mode; `parseLoginList` lives in `src/dashboard/users.ts`.
 - `src/dashboard/index.ts`: session, signup/workspace gates, boot visibility.
 - `migrations/0029_operator_support.sql`: grants and workspace audit.
 - `migrations/0033_platform_admin.sql`: flags and platform audit.
@@ -1039,8 +1188,10 @@ string — the mode is a separate conjunct.
 - `src/dashboard/runtime-config-store.ts`: the platform parameter store —
   `platform.official_workspace_id`, the scheduling keys
   (`review.concurrency.system`, `review.concurrency.workspace_default`,
-  `review.multi_push.strategy`, `review.multi_push.rapid_push_debounce_ms`), their
-  parsers/readers/writers and the key-domain registry.
+  `review.multi_push.strategy`, `review.multi_push.rapid_push_debounce_ms`), the
+  lifted `platform.sweep.attempt_log_retention_days` /
+  `platform.sweep.gate_secrets_retention_cap` sweep fields, `review.ci_status.timeout_ms`,
+  and their parsers/readers/writers.
 - `src/dashboard/apps-store.ts`: the bot-scope transition and its audit row.
 - `src/admin/quota-versions.ts`: quota version snapshot, impact preview, publication validation and atomic audit write; `createQuotaVersion` with its atomic immediate materialization, and the shared `runQuotaPreview` / `runQuotaPublish` commands both operator surfaces call.
 - `src/worker/ops-commercial.ts`: `opsCommercialApp` — the signed state, preview, publish and Top-Up pack upsert routes, their canonical string, bounded-body reader, admission order and verification against every active credential (`signatureMatchesAny`, §3.10).
@@ -1067,8 +1218,12 @@ string — the mode is a separate conjunct.
 - `migrations/0063_quota_profiles.sql`: append-only profiles, per-plan ceilings and unique version/effective date constraints.
 - `src/spa/pages/provider-models-dialog.tsx`: the per-model size fields, the
   catalog pre-fill and the unknown-size sentence (§3.6).
-- `src/spa/pages/SettingsPage.tsx` (`verifyRefusalMessage`): the add-key
-  refusal's status-first resolution, rendered by the bot page's verify submit.
+- `src/spa/pages/settings-helpers.ts` (`verifyRefusalMessage`): the add-key
+  refusal's status-first resolution, rendered by `BotSettingsPage.tsx`'s verify submit.
+- `src/admin/bot-multipliers.ts`: the `GET /api/runtime/bot-multipliers` per-bot multiplier distribution read.
+- `src/admin/maintenance-replay.ts`: `requestMaintenanceReplay`, the maintenance-deferred replay outbox and its refusals.
+- `src/admin/data-upgrades.ts` and `src/admin/data-upgrades/*.ts`: the operator data-upgrade registry, state machine and items behind the `data-upgrades` routes and page.
+- `src/spa/admin/pages.ts` / `src/spa/admin/main.tsx`: `ADMIN_PAGES` and the `SCREENS` map for all ten pages; `src/spa/admin/{FlagsPage,UsagePage,UsersPage,SupportGrantsPage,DataUpgradePage,BotsPage,WorkspacesPage,OpsKeysPage,QuotaVersionsPage,RuntimePage}.tsx`.
 
 - `src/dashboard/runtime-config-store.ts`: `FREE_SHARED_BOT_ALLOWED_KEY`,
   `parseFreeSharedBotAllowed`, `getFreeSharedBotAllowed`,

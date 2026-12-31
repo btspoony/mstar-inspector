@@ -6,27 +6,27 @@ category: developer-experience
 severity: low
 tags:
   - fonts
-  - geist
+  - outfit
   - vite
   - unicode-range
   - font-display
   - budget-pin
-last_updated: 2026-09-10
+last_updated: 2027-01-01
 ---
 
 # Dashboard 自托管品牌字体管线（设计语言 v2 落地契约）
 
 ## Context
 
-设计语言 v2 引入 Geist Sans。约束：零新 npm 依赖、Workers Assets 伺服、双语（zh 回退系统栈）、体积预算 ≤150KB。
+当前品牌字体是 **Outfit**（variable，weight 100–900，SIL OFL 1.1）。约束：零新 npm 依赖、Workers Assets 伺服、双语（zh 回退系统栈）、体积预算 ≤150KB。
 
 ## Guidance
 
 - **资产管线**：vite `publicDir: false` → 字体必须走**模块图**：woff2 落 `src/spa/assets/fonts/`，`src/spa/styles/fonts.css` 写 `@font-face`，`url()` 由 vite 处理成 hashed `dist/spa/app-assets/*.woff2`（wrangler `directory: dist/spa` 伺服）。**不要**试图用 `public/`。
-- **字重经济**：只 vendored 声明过的字重（400/500/600）；700 被显式排除（+46KB 会破预算且无消费者）。
+- **字重经济**：只 vendored 一个 latin variable face `outfit-latin-variable.woff2`（32,292 字节，覆盖 100–900 全字重）；JetBrains Mono 只作为 `--font-mono` 的系统栈首选，不打包 mono 二进制。
 - **zh 排除**：`@font-face` 的 `unicode-range` 只覆盖 latin/latin-ext 区段（U+0000-024F 等）——纯中文页面**一个字体字节都不下载**；测试按解码后的 range 区间逐码点探针（U+3000/U+4E00/U+FF0C 必须不在覆盖内）。
-- **`font-display: swap`** 三个 face 全量；SSR 面（views.ts）只带 font-family 栈不带 @font-face（无 chrome 的 auth 面，系统栈回退是 documented 意图）。
-- **防伪/溯源 pin**：测试断言 woff2 magic bytes + 总量 ≤150,000 字节；fonts.css 头注记录 vendored 文件 sha256（与上游 geist@1.7.2 逐字节一致的证据链：QC 重算 ↔ 头注 ↔ 上游比对三方一致）。
+- **`font-display: swap`** 单 face 生效；SPA 与 SSR 面（`views.ts`）共同使用 Outfit，SSR `<style>` 以 `/app-assets/outfit-latin-variable.woff2` 的 `@font-face` 开头且同样排除 CJK。
+- **防伪/溯源 pin**：测试断言 woff2 magic bytes + 总量 ≤150,000 字节；`fonts.css` 头注记录 `outfit-latin-variable.woff2` 的 sha256，与产品站 vendored 字体逐字节一致（重算命令 `shasum -a 256`）。
 - **license**：OFL.txt 与二进制同目录 vendored（自托管=再分发，license 是硬前置）。
 - **tabular-nums**：字体原生带 tnum 表；既有 `tabular-nums` 工具类直接生效，无需 per-page CSS——选型时把「原生 tnum」当硬指标。
 

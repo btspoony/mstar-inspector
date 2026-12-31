@@ -28,7 +28,7 @@ related_components:
 
 ## Context
 
-The BYOK dashboard hand-maintained a 19-entry provider map (`src/pipeline/providers.ts`). The 2026-09 provider-catalog rework replaced it with a generated catalog (PM decision, user-directed): ai-sdk-ecosystem metadata via a pinned **models.dev** snapshot, plus Cloudflare Workers AI as an entry — evaluated and rejected for ai-sdk runtime adoption, and `void` verified to have no provider catalog surface (T0 verdict 2026-09-04).
+The BYOK dashboard hand-maintained a 19-entry provider map (since retired). The 2026-09 provider-catalog rework replaced it with a generated catalog (PM decision, user-directed): ai-sdk-ecosystem metadata via a pinned **models.dev** snapshot, plus Cloudflare Workers AI as an entry — evaluated and rejected for ai-sdk runtime adoption, and `void` verified to have no provider catalog surface (T0 verdict 2026-09-04).
 
 ## Guidance
 

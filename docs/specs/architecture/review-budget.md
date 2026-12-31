@@ -133,20 +133,21 @@ those characters would match more than itself.
 
 | Tier | `tierMaxMs` | Guard TTL floor |
 |------|-------------|-------------------|
-| `quick` | 480 000 | 2 292 s |
-| `default` | 600 000 | 2 412 s |
-| `deep` | 646 000 | 2 458 s |
+| `quick` | 480 000 | 2 412 s |
+| `default` | 600 000 | 2 532 s |
+| `deep` | 646 000 | 2 578 s |
 
 ### Allocation inside the tier
 
 The diff size is known before the runner starts because the numstat is already read for the seat
 partition. That size allocates the budget within the tier:
 
-- One work unit per textual changed line, with a minimum of one unit per file.
-- The floor is priced per tier by the seats that tier dispatches, never by one model call. No
-  allocation reads it any more: the request is the tier ceiling at every size, and every ceiling
-  already clears its own floor, so the floor survives as the documented lower bound the ceiling
-  must fund — a constant nothing reads is not an invariant:
+- `requestRunnerBudget(level, size)` returns `requestedBudgetMs = RUNNER_MAX_BUDGET_MS[level]` at
+  EVERY size (the tier ceiling at every size) and carries the measured `workUnits` for the round's
+  log fields (`runner_work_units`); an unknown size (absent, malformed, truncated,
+  non-safe-integer counts) requests the same ceiling and never shrinks a review. There is no
+  per-size linear ramp: the floor below is only the documented lower bound the ceiling must fund.
+- The floor is priced per tier by the seats that tier dispatches, never by one model call:
   `floor(tier) = 60 000 + PR_REVIEW_TIER_BUDGETS[tier].maxSeats × 220 000`, clamped to
   `tierMaxMs`. The 60 000 ms tail mirrors the runner's `PUBLICATION_TAIL_MS`. The 220 000 ms seat
   figure is measured, not a guess: over 30 days of successful reviews (n = 1 361) the round
@@ -154,16 +155,9 @@ partition. That size allocates the budget within the tier:
   two-seat `default` floor at 360 000 ms — above the median round but below the p90, cutting
   into the slowest tenth of ordinary rounds. The observed failure was sharper still: one head
   was stopped at 362 s and then passed inside the same budget. The seat counts come from the
-  engine table — quick 1, default 2, deep 4.
-- `requestedMs = floor(tier) + floor((tierMax − floor(tier)) × min(units, 5 000) / 5 000)`.
-- The resulting smallest allocations are quick 280 000, default 500 000 and deep 646 000 ms. `deep`
-  dispatches four seats whose pre-clamp floor is 940 000 ms (four seat prices plus the 60 000 ms
-  tail), above its 646 000 ms ceiling, so its floor clamps to the ceiling and its curve has no ramp.
-- 5 000 work units is the saturation point: real PRs cluster at 100–1 000 changed lines, so the
-  curve lifts them off their floor. The old 20 000-unit boundary reached them as well, but added
-  only about 2.4–24 s across 100–1 000 units — too little to change what a round could finish.
-- Unknown size (absent, malformed, truncated, non-safe-integer counts) requests `tierMaxMs`; it never
-  shrinks a review.
+  engine table — quick 1, default 2, deep 4; `deep` dispatches four seats whose pre-clamp floor
+  is 940 000 ms (four seat prices plus the 60 000 ms tail), above its 646 000 ms ceiling, so its
+  floor clamps to the ceiling.
 - `parseNumstatSize` returns `{ changedLines, workUnits }` in one pass, or `null`. A non-empty stdout
   that does not end with a newline is treated as truncated, because the sandbox exec reports no
   truncation flag.
@@ -227,8 +221,10 @@ The runner reports, the Worker publishes:
   imports none of it, names the bounds in a comment, and the table test exercises both store
   endpoints. Widening the store's range past the shipped deep ceiling fails the proof, never drifts
   silently.
-- The guard TTL's FLOOR is `ceil((tierMax + 14 × 120 000 + 12 000 + 120 000) / 1000)`, derived from
-  the tier ceiling. The row taken for one attempt is
+- The guard TTL's FLOOR is `ceil((tierMax + 15 × 120 000 + 12 000 + 120 000) / 1000)` — the fifteen
+  timed sandbox steps of `GUARD_TIMED_SANDBOX_STEPS` at `EXEC_TIMEOUT_GIT_MS` (120 000 ms each),
+  plus `INLINE_RESOLVE_BUDGET_MS` and `GUARD_SLACK_MS` — derived from the tier ceiling; the floors
+  are quick 2 412 s / default 2 532 s / deep 2 578 s. The row taken for one attempt is
   `max(floor, ceil((deadline − now) / 1000) + 60)`, so an operator cap above the level ceiling can
   never let the row that serialises the PR expire before the attempt's own stop.
 - The allocation never reaches the admission windows: the guard TTL is widened to the attempt's
@@ -660,10 +656,11 @@ retention window updates this page, `docs/deploy.md` § R2 review-input bucket,
   follow-up, not part of this implementation.
 - A truncation exactly at a line boundary cannot be detected: the platform supplies no truncation
   flag.
-- The cap's own terminal Check category (`cap stop`) and its customer wording are owned by the
-  operator duration plan. Until that lands, an attempt that cannot start or finish inside the frozen
-  deadline reports the existing `budget-exhausted` outcome, whose Check summary names the budget
-  window rather than the cap.
+- The cap's terminal Check category is implemented: `limitedBy` `derived-cap` maps to `cap-stop`
+  and `tier-ceiling` to `budget-stop` (`STOP_CATEGORY` in `src/pipeline/checks.ts`), and
+  `terminalFailureSummary` renders the fixed `TERMINAL_FAILURE_TEXT["cap-stop"]` sentence for
+  `cap-stop` or the derived `budgetExhaustedSummary` for `budget-stop`, never formatted from an
+  error.
 - A delivery the guard refuses is retried on the cap-only ladder `CAP_RETRY_DELAYS_SECONDS`
   (15 s → 30 s → 60 s → 120 s → 240 s, every level), which is shorter than every level's guard TTL
   floor. A delivery carrying a newer generation does not wait on it: it takes the `review_inflight`

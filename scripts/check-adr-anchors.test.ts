@@ -412,4 +412,183 @@ describe("check-adr-anchors", () => {
       cleanup();
     }
   });
+
+  test("Supersedes / Superseded-by must be reciprocal on bare relative paths", () => {
+    const successor = [
+      "# ADR: successor",
+      "Status: implemented",
+      "Spec: docs/specs/feature/sample.md § Real heading",
+      "Supersedes: 2026-11-16-predecessor.md",
+    ].join("\n");
+    const predecessor = [
+      "# ADR: predecessor",
+      "Status: implemented",
+      "Spec: docs/specs/feature/sample.md § Real heading",
+      "Superseded-by: 2026-11-16-successor.md",
+    ].join("\n");
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      [`${ADR}2026-11-16-successor.md`]: successor,
+      [`${ADR}2026-11-16-predecessor.md`]: predecessor,
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(0);
+      expect(out).toBe("");
+    } finally {
+      cleanup();
+    }
+
+    const asymmetric = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      [`${ADR}2026-11-16-successor.md`]: successor,
+      [`${ADR}2026-11-16-predecessor.md`]: [
+        "# ADR: predecessor",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+      ].join("\n"),
+    });
+    try {
+      const { code, out } = run(asymmetric.root);
+      expect(code).toBe(1);
+      expect(out).toContain(
+        `${ADR}2026-11-16-successor.md:4  Supersedes: ${ADR}2026-11-16-predecessor.md (no reciprocal Superseded-by)`,
+      );
+    } finally {
+      asymmetric.cleanup();
+    }
+
+    const reverse = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      [`${ADR}2026-11-16-predecessor.md`]: predecessor,
+      [`${ADR}2026-11-16-successor.md`]: [
+        "# ADR: successor",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+      ].join("\n"),
+    });
+    try {
+      const { code, out } = run(reverse.root);
+      expect(code).toBe(1);
+      expect(out).toContain(
+        `${ADR}2026-11-16-predecessor.md:4  Superseded-by: ${ADR}2026-11-16-successor.md (no reciprocal Supersedes)`,
+      );
+    } finally {
+      reverse.cleanup();
+    }
+  });
+
+  test("non-relative or missing supersession targets fail", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      [`${ADR}2026-11-16-target.md`]: [
+        "# ADR: target",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+      ].join("\n"),
+      [`${ADR}2026-11-16-backticked.md`]: [
+        "# ADR: backticked",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "Supersedes: `.agents/adr/implemented/architecture/2026-11-16-target.md`",
+      ].join("\n"),
+      [`${ADR}2026-11-16-repo-root.md`]: [
+        "# ADR: repo root",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "Supersedes: .agents/adr/implemented/architecture/2026-11-16-target.md",
+      ].join("\n"),
+      [`${ADR}2026-11-16-missing-target.md`]: [
+        "# ADR: missing target",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "Supersedes: 2026-11-16-nope.md",
+      ].join("\n"),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-11-16-backticked.md:4  Supersedes:`);
+      expect(out).toContain("must be a bare relative ADR path");
+      expect(out).toContain(`${ADR}2026-11-16-repo-root.md:4  Supersedes:`);
+      expect(out).toContain(`${ADR}2026-11-16-missing-target.md:4  Supersedes: ${ADR}2026-11-16-nope.md (missing ADR)`);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("records filed from 2026-11-16 need Spec:, older records do not, and Date: is forbidden", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      [`${ADR}2026-01-01-old.md`]: ["# ADR: old", "Status: implemented"].join("\n"),
+      [`${ADR}2026-11-16-needed.md`]: ["# ADR: needed", "Status: implemented"].join("\n"),
+      [`${ADR}2026-11-16-dated.md`]: [
+        "# ADR: dated",
+        "Status: implemented",
+        "Date: 2026-11-16",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+      ].join("\n"),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-11-16-needed.md  missing Spec:`);
+      expect(out).toContain(`${ADR}2026-11-16-dated.md:3  Date:`);
+      expect(out).not.toContain("2026-01-01-old.md");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("active ADRs may not cite a dropped D1 table; superseded and archived records are exempt", () => {
+    const migrations = [
+      "CREATE TABLE keep_table (id TEXT PRIMARY KEY);",
+      "CREATE TABLE old_table (id TEXT PRIMARY KEY);",
+      "CREATE TABLE temp_table (id TEXT PRIMARY KEY);",
+      "DROP TABLE old_table;",
+      "ALTER TABLE temp_table RENAME TO renamed_live;",
+      "",
+    ].join("\n");
+    const { root, cleanup } = fixture({
+      "migrations/0001_init.sql": migrations,
+      [`${ADR}2026-01-01-active.md`]: [
+        "# ADR: active",
+        "Status: implemented",
+        "",
+        "The live row is `keep_table`; the retired row was `old_table`.",
+      ].join("\n"),
+      [`${ADR}2026-01-01-predecessor.md`]: [
+        "# ADR: predecessor",
+        "Status: implemented",
+        "Superseded-by: 2026-01-02-successor.md",
+        "",
+        "It once wrote `old_table`.",
+      ].join("\n"),
+      [`${ADR}2026-01-02-successor.md`]: [
+        "# ADR: successor",
+        "Status: implemented",
+        "Supersedes: 2026-01-01-predecessor.md",
+        "",
+        "It writes `renamed_live`.",
+      ].join("\n"),
+      [`.agents/adr/archived/architecture/2026-01-01-old.md`]: [
+        "# ADR: old",
+        "Status: implemented",
+        "Archived: 2026-01-01 — retired",
+        "",
+        "It wrote `old_table`.",
+      ].join("\n"),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-active.md:4  dropped table old_table`);
+      expect(out).not.toContain("dropped table keep_table");
+      expect(out).not.toContain("dropped table renamed_live");
+      expect(out).not.toContain("2026-01-01-predecessor.md");
+      expect(out).not.toContain("archived");
+    } finally {
+      cleanup();
+    }
+  });
 });

@@ -24,6 +24,16 @@
  *   every range must be positive (`0`, `0,1` and `0–1` fail; `1,2–3` passes) and
  *   within the file. A path that escapes the checkout (`..`, an absolute path)
  *   is refused rather than read.
+ * - `Supersedes:` / `Superseded-by:` header lines (`.agents/adr/README.md`
+ *   § Header) name a bare relative ADR path, exist, and are reciprocal: every
+ *   `Supersedes: B` on A needs `Superseded-by: A` on B and every
+ *   `Superseded-by: B` on A needs `Supersedes: A` on B.
+ * - records filed from 2026-11-16 on (filename date prefix) carry a `Spec:`
+ *   header line; `Date:` headers are forbidden because the filename date is the
+ *   only copy.
+ * - an active (non-archived, no `Superseded-by:`) ADR never cites a D1 table
+ *   that existed in `migrations/*.sql` and is absent from the final live table
+ *   set (sequential CREATE / DROP / RENAME TO over the sorted migrations).
  *
  * Symbol anchors are deliberately not parsed: prose has no delimiter grammar,
  * and `rg <old-name> .agents/adr` already answers that question — the rename
@@ -34,7 +44,7 @@
  * every anchor resolves; exits 1 printing one line per failure, sorted.
  */
 import { readdirSync, readFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const ADR_ROOT = join(".agents", "adr");
 
@@ -133,6 +143,9 @@ function fenceStep(state: { open: FenceState | null }, line: string): boolean {
 // The value is captured even when empty, so `Spec:` with nothing after it is a
 // failure rather than a line that never matched.
 const SPEC = /^Spec:(.*)$/;
+const DATE_HEADER = /^Date:(.*)$/;
+const SUPERSESSION = /^(Supersedes|Superseded-by):(.*)$/;
+const SPEC_REQUIRED_FROM = "2026-11-16";
 
 // A heading may itself carry a comma (`7.7 Publication journal, complete
 // payload …`), so only a comma followed by a spec path starts a new entry.
@@ -151,6 +164,13 @@ interface Failure {
 interface AdrFile {
   path: string;
   lines: string[];
+}
+
+interface SupersessionEdge {
+  from: string;
+  to: string;
+  kind: "Supersedes" | "Superseded-by";
+  line: number;
 }
 
 function reasonOf(error: unknown): string {
@@ -245,6 +265,167 @@ function checkSpec(root: string, adr: AdrFile, line: number, value: string): Fai
   return failures;
 }
 
+function parseSupersession(
+  root: string,
+  adr: AdrFile,
+  kind: "Supersedes" | "Superseded-by",
+  value: string,
+  line: number,
+  failures: Failure[],
+): SupersessionEdge | null {
+  const trimmed = value.trim();
+  if (trimmed === "" || trimmed.startsWith("<")) {
+    failures.push({ adr: adr.path, line, anchor: `${kind}:` });
+    return null;
+  }
+  const token = trimmed.split(/\s+/)[0]!;
+  const nonRelative =
+    token.includes("`") ||
+    token.startsWith("/") ||
+    token.startsWith(".agents/") ||
+    token.startsWith("docs/") ||
+    isAbsolute(token);
+  if (nonRelative) {
+    failures.push({ adr: adr.path, line, anchor: `${kind}: ${token} (must be a bare relative ADR path)` });
+    return null;
+  }
+  const target = resolveInTree(root, join(dirname(adr.path), token));
+  if (target === null) {
+    failures.push({ adr: adr.path, line, anchor: `${kind}: ${token} (must be a bare relative ADR path)` });
+    return null;
+  }
+  const rel = relative(root, target).split(sep).join("/");
+  const adrRoot = ADR_ROOT.split(sep).join("/");
+  if (!rel.startsWith(`${adrRoot}/`)) {
+    failures.push({ adr: adr.path, line, anchor: `${kind}: ${token} (must point under ${adrRoot}/)` });
+    return null;
+  }
+  if (readLines(target) === null) {
+    failures.push({ adr: adr.path, line, anchor: `${kind}: ${rel} (missing ADR)` });
+    return null;
+  }
+  return { from: adr.path, to: rel, kind, line };
+}
+
+/**
+ * Check the header block before the first `##` heading: no `Date:`, a required
+ * `Spec:` from the cutoff date on, and the supersession edges the reciprocity
+ * pass pairs up.
+ */
+function checkHeader(
+  root: string,
+  adr: AdrFile,
+  failures: Failure[],
+  edges: SupersessionEdge[],
+): { superseded: boolean } {
+  const readme = `${ADR_ROOT.split(sep).join("/")}/README.md`;
+  if (adr.path === readme) return { superseded: false };
+  let superseded = false;
+  let hasSpec = false;
+  const fence: { open: FenceState | null } = { open: null };
+  for (let index = 0; index < adr.lines.length; index += 1) {
+    const text = adr.lines[index]!;
+    const line = index + 1;
+    if (fenceStep(fence, text)) continue;
+    if (fence.open !== null) continue;
+    if (/^##\s/.test(text)) break;
+    if (DATE_HEADER.test(text)) failures.push({ adr: adr.path, line, anchor: "Date:" });
+    if (SPEC.test(text)) hasSpec = true;
+    const supersession = SUPERSESSION.exec(text);
+    if (supersession !== null) {
+      const kind = supersession[1] as "Supersedes" | "Superseded-by";
+      if (kind === "Superseded-by") superseded = true;
+      const edge = parseSupersession(root, adr, kind, supersession[2] ?? "", line, failures);
+      if (edge !== null) edges.push(edge);
+    }
+  }
+  const base = adr.path.split("/").pop() ?? adr.path;
+  const dated = /^(\d{4}-\d{2}-\d{2})-/.exec(base);
+  if (dated !== null && dated[1]! >= SPEC_REQUIRED_FROM && !hasSpec) {
+    failures.push({ adr: adr.path, anchor: "missing Spec:" });
+  }
+  return { superseded };
+}
+
+function checkSupersessionPairs(edges: SupersessionEdge[], failures: Failure[]): void {
+  for (const edge of edges) {
+    const reciprocal = edge.kind === "Supersedes" ? "Superseded-by" : "Supersedes";
+    const found = edges.some(
+      (other) => other.from === edge.to && other.to === edge.from && other.kind === reciprocal,
+    );
+    if (!found) {
+      failures.push({
+        adr: edge.from,
+        line: edge.line,
+        anchor: `${edge.kind}: ${edge.to} (no reciprocal ${reciprocal})`,
+      });
+    }
+  }
+}
+
+/** D1 tables ever created by migrations and absent from the final live set. */
+function droppedTableNames(root: string): Set<string> {
+  const dir = join(root, "migrations");
+  let entries: string[];
+  try {
+    entries = readdirSync(dir).filter((name) => name.endsWith(".sql")).sort();
+  } catch {
+    return new Set();
+  }
+  const live = new Set<string>();
+  const ever = new Set<string>();
+  const CREATE = /\bCREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?/gi;
+  const DROP = /\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?/gi;
+  const RENAME = /\bALTER\s+TABLE\s+["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\s+RENAME\s+TO\s+["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?/gi;
+  for (const name of entries) {
+    let sql: string;
+    try {
+      sql = readFileSync(join(dir, name), "utf8");
+    } catch {
+      continue;
+    }
+    sql = sql
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .replace(/--[^\n]*/g, " ")
+      .replace(/'(?:[^']|'')*'/g, "''");
+    for (const statement of sql.split(";")) {
+      for (const match of statement.matchAll(CREATE)) {
+        live.add(match[1]!);
+        ever.add(match[1]!);
+      }
+      for (const match of statement.matchAll(DROP)) live.delete(match[1]!);
+      for (const match of statement.matchAll(RENAME)) {
+        live.delete(match[1]!);
+        live.add(match[2]!);
+        ever.add(match[2]!);
+      }
+    }
+  }
+  return new Set([...ever].filter((name) => !live.has(name)));
+}
+
+function checkDroppedTables(
+  root: string,
+  active: Array<{ adr: AdrFile }>,
+  failures: Failure[],
+): void {
+  const dropped = droppedTableNames(root);
+  if (dropped.size === 0) return;
+  const pattern = new RegExp(
+    `(?<![A-Za-z0-9_])(?:${[...dropped].sort((a, b) => b.length - a.length).join("|")})(?![A-Za-z0-9_])`,
+  );
+  for (const { adr } of active) {
+    const fence: { open: FenceState | null } = { open: null };
+    adr.lines.forEach((text, index) => {
+      if (fenceStep(fence, text)) return;
+      if (fence.open !== null) return;
+      for (const match of text.matchAll(new RegExp(pattern.source, "g"))) {
+        failures.push({ adr: adr.path, line: index + 1, anchor: `dropped table ${match[0]}` });
+      }
+    });
+  }
+}
+
 function checkPathLine(root: string, adr: AdrFile, line: number, path: string, numbers: string): Failure | null {
   const anchor = `${path}:${numbers}`;
   // Every number and both endpoints of every range must address a real line:
@@ -259,6 +440,9 @@ function checkPathLine(root: string, adr: AdrFile, line: number, path: string, n
 
 export function checkAnchors(root: string): Failure[] {
   const failures: Failure[] = [];
+  const edges: SupersessionEdge[] = [];
+  const active: Array<{ adr: AdrFile }> = [];
+  const adrRoot = ADR_ROOT.split(sep).join("/") + "/";
   for (const file of walkAdrs(root, failures)) {
     const adrPath = relative(root, file).split(sep).join("/");
     const lines = readLines(file);
@@ -267,6 +451,10 @@ export function checkAnchors(root: string): Failure[] {
       continue;
     }
     const adr: AdrFile = { path: adrPath, lines };
+    const { superseded } = checkHeader(root, adr, failures, edges);
+    if (!adrPath.startsWith(`${adrRoot}archived/`) && adrPath !== `${adrRoot}README.md` && !superseded) {
+      active.push({ adr });
+    }
     const fence: { open: FenceState | null } = { open: null };
     lines.forEach((text, index) => {
       const line = index + 1;
@@ -287,7 +475,14 @@ export function checkAnchors(root: string): Failure[] {
       }
     });
   }
-  return failures;
+  checkSupersessionPairs(edges, failures);
+  checkDroppedTables(root, active, failures);
+  return failures.sort(
+    (a, b) =>
+      a.adr.localeCompare(b.adr) ||
+      (a.line ?? 0) - (b.line ?? 0) ||
+      a.anchor.localeCompare(b.anchor),
+  );
 }
 
 function format(failure: Failure): string {

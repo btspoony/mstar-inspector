@@ -356,9 +356,7 @@ core quality features with no Pro/tier entitlement gate.
   `review_finding_id: string`, and `pullRequestRecordsRoute("findings")` emits
   `review_finding_id` in every item alongside the existing fields (strictly
   additive).
-- The candidates routes are available to clients; the inline Promote to rule
-  panel currently builds its own draft and posts a single `feedback_ids` row
-  without calling the candidates endpoint.
+- Quality Insights mounts `FeedbackPromotionCandidatesCard` (`src/spa/pages/FeedbackPromotionCandidatesCard.tsx`), which loads `GET …/feedback/candidates` for the current read scope, renders one editable draft per `custom_rule` / `path_ignore` candidate (default `draftRuleText` or `filePath`), offers a workspace/target scope select, and promotes a whole candidate group by posting `feedback_ids: item.feedbackIds` to `POST …/feedback/promote`. The PR detail inline Promote to rule panel remains a single-row path that builds its own draft and posts one `feedback_ids` row without calling the candidates endpoint.
 
 ## Atelier Stream UI
 
@@ -416,10 +414,8 @@ core quality features with no Pro/tier entitlement gate.
     `formatRate(precision_rate)` (`—` when `precision_rate` is `null`) with the
     context counts from `insights.quality.precisionContext`
     (`helpful`, `falsePositive`, `noisy`, `intentional`).
-  - Renders `data-slot="insights-quality-false-positive-categories"` with
-    heading `insights.quality.falsePositiveHeading`, a `DataTable` of
-    `top_false_positive_categories` (category / count), and empty state
-    `insights.quality.emptyFalsePositiveCategories`.
+  - Renders `data-slot="insights-quality-false-positive-categories"` with heading `insights.quality.falsePositiveHeading`, a `DataTable` of `top_false_positive_categories` (category / count), and empty state `insights.quality.emptyFalsePositiveCategories`.
+  - Renders `<FeedbackPromotionCandidatesCard locale={locale} scope={scope} canManage={resolvedCanManage} />`: it loads the candidate lists, shows load/empty/error states, lets a manager edit each candidate's rule text and choose `workspace` or `target` scope, and promotes with optimistic removal of the promoted groups; a failed load or promote renders a `PageNotice` without discarding the loaded candidates.
 
 ### SPA data & i18n
 
@@ -509,10 +505,9 @@ core quality features with no Pro/tier entitlement gate.
   candidate / promote types and parsers, and the scoped feedback URL builders.
 - `src/spa/pages/insights-quality-data.ts`: optional `feedback_summary` schema
   field and `formatRate`.
-- `src/spa/pages/PullRequestDetail.tsx`: feedback loading/state, signal
-  controls, read-only badge, and the Promote to rule panel.
-- `src/spa/pages/AppInsightsTab.tsx`: Precision KPI cell and Top False-Positive
-  Categories table in `QualityMetricsSection`.
+- `src/spa/pages/PullRequestDetail.tsx`: feedback loading/state, signal controls, read-only badge, and the Promote to rule panel.
+- `src/spa/pages/FeedbackPromotionCandidatesCard.tsx`: the Quality Insights promotion-candidates card over `GET …/feedback/candidates` and `POST …/feedback/promote`.
+- `src/spa/pages/AppInsightsTab.tsx`: Precision KPI cell, Top False-Positive Categories table in `QualityMetricsSection`, and the `FeedbackPromotionCandidatesCard` mount.
 - `src/i18n/en.ts`, `src/i18n/zh-CN.ts`: `pullRequests.feedback.*` and
   `insights.quality.*` precision keys, plus ZH KPI labels `已解决率` / `驳回率`.
 - `src/dashboard/manifest.ts`: `pull_request_review_comment` in both

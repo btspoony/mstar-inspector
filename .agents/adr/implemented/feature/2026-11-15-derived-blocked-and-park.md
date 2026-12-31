@@ -2,6 +2,7 @@
 
 Status: implemented — retrospective: derived `blocked` and the target park route shipped with the shared-bot work; this record was filed after the fact.
 Spec: docs/specs/feature/bot-scope-and-claiming.md § Derived Blocked state
+Superseded-by: ../architecture/2026-11-25-github-app-review-bot-split.md — the park/owner-overlap repair only; derived `blocked` stands
 
 ## Problem
 
@@ -29,7 +30,7 @@ Separately, one workspace can hold two live targets whose `account_login` is the
 - **Hide the target instead of deriving.** A blocked target that vanishes from every list reads as a bug; the workspace can neither see why review stopped nor repair it by claiming an installation.
 - **Block the delivery and say nothing in the UI.** The resolver already returns no target for this case, so the review genuinely stops — without the derived state the workspace has no way to learn that the cause is the bot's scope rather than its own configuration.
 - **Soft-delete the parked target.** Destroys history the workspace owns, and makes parking indistinguishable from a user delete.
-- **An automatic overlap repair (keep the newest / keep the oldest).** Which of two targets a workspace keeps reviewing is the owner's decision; `scripts/audit-owner-overlap.sql` reports the overlap read-only, and park is the explicit act.
+- **An automatic overlap repair (keep the newest / keep the oldest).** Which of two targets a workspace keeps reviewing is the owner's decision; park was the explicit act. The repository-keyed target model retired park and the owner-overlap repair path (X3 of the target model spec), so no overlap audit script ships now.
 - **Park by clearing the installation binding.** That is a different repair (operator-only unbind) and would orphan the installation row for the bot's owner; park changes only the target's own claim.
 
 ## Consequences

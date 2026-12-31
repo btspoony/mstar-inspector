@@ -1,7 +1,6 @@
 # ADR: Recover persisted review publications through evidence-gated republishing
 
 Status: implemented — migrations `0148`–`0151` (publication evidence/action/trigger audit, owed-Check debt, M7 lane rotation, pre-send send authority) ship with the three-valued publication evidence, the fenced recovery action, complete-absence certification, the conditional stored-payload republish, explicit-trigger re-arm, owed-Check debt, and minimum-budget lane rotation, each covered by the cases cited below
-Date: 2026-12-07
 Spec: docs/specs/feature/review-lifecycle.md § 7.7a Publication evidence, bounded action and the conditional republish
 Decision source: the staging incident of 2026-12-07 — publication `b6d7bc7f-2134-4e28-bfea-fcd66e94991a` on `btspoony/mstar-factory#32` failed with `PhaseTransientError: error code: 502`, and five later passes could only adopt or park the paid result
 

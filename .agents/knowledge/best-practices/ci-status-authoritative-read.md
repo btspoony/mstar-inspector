@@ -50,10 +50,10 @@ The same product reviews different repositories from **different databases**, an
 Querying the wrong one returns "no rows", which reads exactly like "the failure left no record" — and that misdiagnosis is easy to make, because the check-run says the review ran. Before concluding a failure is untracked, confirm which database the reviewing App writes to:
 
 ```bash
-npx wrangler d1 execute mstar-inspector-db --remote --json \
+npx wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc --json \
   --command "SELECT created_at, error_code, substr(error,1,200) FROM review_failures ORDER BY created_at DESC LIMIT 5"
 ```
 
 ## When the message is not ours
 
-`Attempt failed due to internal workflows error` does not appear anywhere in this codebase: it is Cloudflare's own text for a Workflow instance whose step threw. Our failure row records that platform sentence verbatim under `review.internal.unclassified`, alongside `stage = pipeline`. Treat it as "the step threw and we did not classify it" — the cause lives in the Workflow instance's history (`wrangler workflows instances describe <name> <id>`), not in the row. A row that carries no cause is a gap in our error reporting, not evidence that nothing happened.
+`Attempt failed due to internal workflows error` does not appear anywhere in this codebase: it is Cloudflare's own text for a Workflow instance whose step threw. Our failure row records that platform sentence verbatim under `review.internal.unclassified`, alongside `stage = pipeline`. Treat it as "the step threw and we did not classify it" — the cause lives in the Workflow instance's history (`wrangler workflows instances describe <name> <id> --config wrangler.local.jsonc`), not in the row. A row that carries no cause is a gap in our error reporting, not evidence that nothing happened.

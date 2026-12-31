@@ -113,6 +113,16 @@ jobs:
       - name: ADR anchors
         run: bun scripts/check-adr-anchors.ts
 
+      # Markdown pointers drift silently: a renamed file, heading, script or
+      # unconfigured Wrangler command stays dead until a reader follows it.
+      - name: Doc links
+        run: bun scripts/check-doc-links.ts
+
+      # AGENTS.md § Configuration surfaces: a live runtime key or Admin route
+      # must be present on its documented, API and SPA surfaces together.
+      - name: Runtime surfaces
+        run: bun scripts/check-runtime-surfaces.ts
+
       # This repository is public: private repository names, account ids,
       # personal identities, account subdomains and private monitoring coupling
       # names must never enter HEAD.
