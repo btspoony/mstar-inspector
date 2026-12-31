@@ -180,6 +180,40 @@ describe("check-doc-links", () => {
     }
   });
 
+  test("account-level create and list commands need no --config; config-reading commands still fail", () => {
+    const files = baseFiles();
+    files["docs/deploy.md"] = [
+      "# Deploy",
+      "",
+      "```bash",
+      "wrangler kv namespace create KV",
+      "wrangler d1 create db --location apac",
+      "wrangler queues create review-queue",
+      "wrangler r2 bucket create review-input",
+      "wrangler deploy --env production",
+      "wrangler deployments list --env production",
+      "wrangler workflows instances describe wf id",
+      "```",
+      "",
+    ].join("\n");
+    files["docs/release.md"] = ["# Release", "", "Run `bunx wrangler containers list --json` to list images.", ""].join("\n");
+    const { root, cleanup } = fixture(files);
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).not.toContain("wrangler kv namespace create");
+      expect(out).not.toContain("wrangler d1 create");
+      expect(out).not.toContain("wrangler queues create");
+      expect(out).not.toContain("wrangler r2 bucket create");
+      expect(out).not.toContain("containers list");
+      expect(out).toContain("wrangler-config  wrangler deploy --env production");
+      expect(out).toContain("wrangler-config  wrangler deployments list --env production");
+      expect(out).toContain("wrangler-config  wrangler workflows instances describe wf id");
+    } finally {
+      cleanup();
+    }
+  });
+
   test("a skill allowed-command span missing --config fails; a prose mention does not", () => {
     const files = baseFiles();
     files[".agents/skills/demo/SKILL.md"] = [

@@ -19,7 +19,8 @@
  * - `wrangler` invocations in operational docs (`docs/{deploy,release,
  *   runtime-configuration}.md`) and `.agents/skills/**` missing `--config`
  *   after #780 templated `wrangler.jsonc` (only command-shaped lines / inline
- *   code, not prose mentions; auth-only subcommands exempt).
+ *   code, not prose mentions; auth-only subcommands and account-level
+ *   config-free create/list commands exempt).
  *
  * Excluded: CHANGELOG* and `.changes/**` (changelog material), archived trees
  * and files carrying an `Archived:` header or historical/archived blockquote
@@ -47,6 +48,16 @@ const AUTH_ONLY_WRANGLER: Record<string, true> = {
   "--version": true,
   "--help": true,
 };
+// Account-level resource bring-up runs before wrangler.local.jsonc exists (its
+// output supplies the ids the template needs), and containers list reads the
+// account rather than the Worker bindings, so neither takes a config path.
+const CONFIG_FREE_WRANGLER: ReadonlyArray<readonly string[]> = [
+  ["kv", "namespace", "create"],
+  ["d1", "create"],
+  ["queues", "create"],
+  ["r2", "bucket", "create"],
+  ["containers", "list"],
+];
 
 export interface DocLinkFailure {
   file: string;
@@ -460,6 +471,7 @@ function wranglerInvocation(command: string): string | null {
   const first = words[0] ?? "";
   if (first === "" || AUTH_ONLY_WRANGLER[first] === true) return null;
   if (!/^[a-z][a-z0-9-]*$/.test(first)) return null;
+  if (CONFIG_FREE_WRANGLER.some((prefix) => prefix.every((word, index) => words[index] === word))) return null;
   if (trimmed.includes("--help") || /(?:^|\s)-h(?:\s|$)/.test(trimmed)) return null;
   return trimmed;
 }
