@@ -131,3 +131,111 @@ describe("security headers module", () => {
     expect(nonceInlineScripts(html, "bad nonce")).toBe(html);
   });
 });
+
+describe("form-action billing handoff origin", () => {
+  test("appends zero: absent or empty formActionOrigins returns CSP_STATIC byte-for-byte", () => {
+    expect(contentSecurityPolicy()).toBe(CSP_STATIC);
+    expect(contentSecurityPolicy({})).toBe(CSP_STATIC);
+    expect(contentSecurityPolicy({ formActionOrigins: [] })).toBe(CSP_STATIC);
+  });
+
+  test("a valid cross-origin https origin is appended to form-action only", () => {
+    const csp = contentSecurityPolicy({ formActionOrigins: ["https://billing.example.test"] });
+    expect(directive(csp, "form-action")).toBe(
+      "form-action 'self' https://github.com https://billing.example.test",
+    );
+    expect(csp.replace(" https://billing.example.test", "")).toBe(CSP_STATIC);
+    expect(directive(csp, "script-src")).toBe("script-src 'self'");
+    expect(directive(csp, "connect-src")).toBe("connect-src 'self'");
+  });
+
+  test("extracts the exact origin from a full https URL with port, path, query and fragment", () => {
+    const csp = contentSecurityPolicy({
+      formActionOrigins: ["https://billing.example.test:8443/checkout?plan=pro#start"],
+    });
+    expect(directive(csp, "form-action")).toBe(
+      "form-action 'self' https://github.com https://billing.example.test:8443",
+    );
+    expect(csp).not.toContain("/checkout");
+    expect(csp).not.toContain("plan=pro");
+    expect(csp).not.toContain("#start");
+    expect(csp.replace(" https://billing.example.test:8443", "")).toBe(CSP_STATIC);
+  });
+
+  test("deduplicates the same origin supplied more than once", () => {
+    const csp = contentSecurityPolicy({
+      formActionOrigins: [
+        "https://billing.example.test/checkout",
+        "https://billing.example.test",
+        "https://billing.example.test:443/other",
+      ],
+    });
+    expect(directive(csp, "form-action")).toBe(
+      "form-action 'self' https://github.com https://billing.example.test",
+    );
+    expect(csp.split("https://billing.example.test").length - 1).toBe(1);
+  });
+
+  test("invalid, relative, non-https and wildcard values preserve CSP_STATIC exactly", () => {
+    const invalid = [
+      "",
+      "not a url",
+      "/billing/handoff",
+      "billing.example.test",
+      "http://billing.example.test/handoff",
+      "javascript:alert(1)",
+      "https:",
+      "https://",
+      "*",
+      "https://*",
+      "https://*.example.test",
+      "https://billing.example.test, https://evil.example",
+      "https://billing.example.test; script-src 'unsafe-inline'",
+      "https://billing.example.test' 'unsafe-inline",
+      "https://billing.example.test\" https://evil.example",
+      "https://billing.example.test\\@evil.example",
+      "https://user:pass@billing.example.test",
+      "https://billing.example.test\nscript-src *",
+      " https://billing.example.test",
+    ];
+    for (const value of invalid) {
+      const csp = contentSecurityPolicy({ formActionOrigins: [value] });
+      expect(csp, JSON.stringify(value)).toBe(CSP_STATIC);
+      expect(directive(csp, "form-action"), JSON.stringify(value)).not.toContain("*");
+    }
+  });
+
+  test("mixed valid and invalid entries keep only the valid origin without widening", () => {
+    const csp = contentSecurityPolicy({
+      formActionOrigins: [
+        "http://billing.example.test",
+        "https://billing.example.test/handoff",
+        "https://*.evil.example",
+        "https://billing.example.test; default-src *",
+      ],
+    });
+    expect(directive(csp, "form-action")).toBe(
+      "form-action 'self' https://github.com https://billing.example.test",
+    );
+    expect(csp).not.toContain("evil.example");
+    expect(directive(csp, "form-action")).not.toContain("*");
+  });
+
+  test("applySecurityHeaders threads formActionOrigins and coexists with a nonce", () => {
+    const headers = new Headers();
+    applySecurityHeaders(headers, {
+      nonce: "n1",
+      formActionOrigins: ["https://billing.example.test/checkout"],
+    });
+    const csp = headers.get("content-security-policy") ?? "";
+    expect(directive(csp, "script-src")).toBe("script-src 'self' 'nonce-n1'");
+    expect(directive(csp, "form-action")).toBe(
+      "form-action 'self' https://github.com https://billing.example.test",
+    );
+    expect(directive(csp, "script-src")).not.toContain("unsafe-inline");
+
+    const invalid = new Headers();
+    applySecurityHeaders(invalid, { formActionOrigins: ["http://billing.example.test"] });
+    expect(invalid.get("content-security-policy")).toBe(CSP_STATIC);
+  });
+});

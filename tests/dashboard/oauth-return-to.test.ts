@@ -111,12 +111,54 @@ describe("the login state carries one restricted return path", () => {
       "https://evil.example/setup/app",
       "//evil.example",
       "/setupok/app",
-      "/dashboard/ws/apps/1",
+      "/apps/1",
+      "/admin/overview",
+      "/dashboardx/apps/1",
       `/setup/${"a".repeat(600)}`,
       "/setup/ws/app?x=\\evil.example",
       "",
     ];
     for (const value of rejected) {
+      const state = await createStateValue(SESSION_SECRET, value);
+      expect(await verifyStateValue(state, state, SESSION_SECRET), value).toEqual({ returnTo: null });
+    }
+  });
+
+  test("safe /dashboard/... paths with query strings round-trip through the signed state", async () => {
+    const accepted = [
+      "/dashboard/acme/pull-requests?pr=o/r/1&rerun=1",
+      "/dashboard/acme/repos?tab=all&q=api",
+      "/dashboard/acme/settings?tab=mcp",
+      "/dashboard/acme/apps",
+    ];
+    for (const value of accepted) {
+      expect(safeReturnPath(value), value).toBe(value);
+      const state = await createStateValue(SESSION_SECRET, value);
+      expect(await verifyStateValue(state, state, SESSION_SECRET), value).toEqual({
+        returnTo: value,
+      });
+    }
+  });
+
+  test("unsafe dashboard variants are rejected: protocol-relative, external origin, dot segments, backslash and non-dashboard", async () => {
+    const rejected = [
+      "//evil.example/dashboard/acme",
+      "https://evil.example/dashboard/acme",
+      "http://evil.example/dashboard/acme",
+      "https://worker.local/dashboard/acme",
+      "/dashboard/../setup/app",
+      "/dashboard/acme/../../evil",
+      "/dashboard/%2e%2e/setup/app",
+      "/dashboard/%2E%2E/evil",
+      "/dashboard/acme/%2e%2e/%2e%2e/evil",
+      "/dashboard\\evil",
+      "/dashboard/acme\\evil",
+      "/dashboard/acme/apps?next=\\evil.example",
+      "/dashboard-evil/apps",
+      "/api/dashboard/acme",
+    ];
+    for (const value of rejected) {
+      expect(safeReturnPath(value), value).toBeNull();
       const state = await createStateValue(SESSION_SECRET, value);
       expect(await verifyStateValue(state, state, SESSION_SECRET), value).toEqual({ returnTo: null });
     }
@@ -270,5 +312,53 @@ describe("the signed-out setup visit returns to the setup path", () => {
     );
     expect(login.status).toBe(302);
     expect(login.headers.get("Location")).toBe(SETUP);
+  });
+
+  test("a signed-in login preserves a safe /dashboard/... deep link with its query", async () => {
+    const db = createMigratedTestD1();
+    const env = makeEnv(db);
+    const deepLink = "/dashboard/acme/pull-requests?pr=o/r/1&rerun=1";
+    const login = await worker.fetch(
+      new Request(`https://worker.local/dashboard/login?return_to=${encodeURIComponent(deepLink)}`, {
+        headers: { Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}` },
+      }),
+      env,
+    );
+    expect(login.status).toBe(302);
+    expect(login.headers.get("Location")).toBe(deepLink);
+  });
+
+  test("a login POST naming a safe /dashboard/... return_to carries it into the signed state", async () => {
+    const db = createMigratedTestD1();
+    const env = makeEnv(db);
+    const deepLink = "/dashboard/acme/pull-requests?pr=o/r/1&rerun=1";
+    const login = await worker.fetch(
+      new Request(`https://worker.local/dashboard/login?return_to=${encodeURIComponent(deepLink)}`, {
+        method: "POST",
+      }),
+      env,
+    );
+    expect(login.status).toBe(302);
+    expect(await verifyStateValue(stateCookieOf(login), stateParamOf(login), SESSION_SECRET)).toEqual({
+      returnTo: deepLink,
+    });
+  });
+
+  test("an unsafe return_to on the login POST is dropped from the signed state", async () => {
+    const db = createMigratedTestD1();
+    const env = makeEnv(db);
+    for (const bad of ["//evil.example/dashboard/acme", "https://evil.example/dashboard/acme", "/dashboard/../setup/app"]) {
+      const login = await worker.fetch(
+        new Request(`https://worker.local/dashboard/login?return_to=${encodeURIComponent(bad)}`, {
+          method: "POST",
+        }),
+        env,
+      );
+      expect(login.status, bad).toBe(302);
+      expect(
+        await verifyStateValue(stateCookieOf(login), stateParamOf(login), SESSION_SECRET),
+        bad,
+      ).toEqual({ returnTo: null });
+    }
   });
 });

@@ -10,6 +10,7 @@ import {
 } from "../../src/contracts/failure-stages";
 import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "../store/helpers";
 import { withSpaAssets } from "../helpers/spa";
+import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
 
 const SESSION_SECRET = ["test", "rerun", "routes", "session", "32-bytes!"].join("-");
 const TEST_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -159,6 +160,10 @@ function fixture() {
   seedMembership(db, "ws-other", "other-owner", "owner");
   seedAcmeApp(db);
   seedPullRequest(db);
+  seed(
+    db,
+    "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('review.route.workflow', 'on', datetime('now'))",
+  );
   return { db };
 }
 
@@ -518,5 +523,65 @@ describe("dashboard rerun POST routes", () => {
     expect(await res.json()).toEqual({ status: "refused", reason: QUOTA_PLAN_SKIP_REASON });
     expect(sent).toHaveLength(0);
     expect(claims(db)).toHaveLength(0);
+  });
+
+  test("a closed review.route.workflow gate refuses 409 with no claim and no enqueue", async () => {
+    const paths = [
+      targetRerunPath("acme", TARGET_ACME, "acme", "api", 42),
+      workspaceRerunPath("acme", "acme", "api", 42),
+    ];
+    for (const [index, path] of paths.entries()) {
+      const { db } = fixture();
+      if (index === 0) {
+        seed(db, "UPDATE review_runtime_settings SET value = 'off' WHERE key = 'review.route.workflow'");
+      } else {
+        seed(db, "DELETE FROM review_runtime_settings WHERE key = 'review.route.workflow'");
+      }
+      const { res, sent } = await postRerun(db, path, "owner-user");
+      expect(res.status, path).toBe(409);
+      const body: unknown = await res.json();
+      if (
+        body === null ||
+        typeof body !== "object" ||
+        !("status" in body) ||
+        body.status !== "refused" ||
+        !("reason" in body) ||
+        typeof body.reason !== "string"
+      ) {
+        throw new Error(`unexpected closed-gate refusal body: ${JSON.stringify(body)}`);
+      }
+      expect(body.reason, path).toMatch(/gate|workflow|route/i);
+      expect(sent, path).toHaveLength(0);
+      expect(claims(db), path).toHaveLength(0);
+    }
+  });
+
+  test("an active maintenance window refuses manual rerun 503 with no claim and no enqueue", async () => {
+    for (const path of [
+      targetRerunPath("acme", TARGET_ACME, "acme", "api", 42),
+      workspaceRerunPath("acme", "acme", "api", 42),
+    ]) {
+      const { db } = fixture();
+      await setMaintenanceMode(
+        db,
+        { enabled: true, reason: "backfill", actor: "operator" },
+        new Date().toISOString(),
+      );
+      const { res, sent } = await postRerun(db, path, "owner-user");
+      expect(res.status, path).toBe(503);
+      const body: unknown = await res.json();
+      if (
+        body === null ||
+        typeof body !== "object" ||
+        !("maintenance" in body) ||
+        body.maintenance !== true ||
+        !("reason" in body) ||
+        body.reason !== "backfill"
+      ) {
+        throw new Error(`unexpected maintenance refusal body: ${JSON.stringify(body)}`);
+      }
+      expect(sent, path).toHaveLength(0);
+      expect(claims(db), path).toHaveLength(0);
+    }
   });
 });

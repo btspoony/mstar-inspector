@@ -2863,6 +2863,15 @@ describe("SSR views honor the stored theme (F-13)", () => {
   });
 });
 
+function directiveOf(csp: string, name: string): string {
+  return (
+    csp
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith(`${name} `)) ?? ""
+  );
+}
+
 describe("dashboard security headers", () => {
   function expectBaseHeaders(res: Response, context: string): void {
     for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
@@ -2923,6 +2932,57 @@ describe("dashboard security headers", () => {
     expect(res.status).toBe(302);
     expectBaseHeaders(res, "redirect");
     expect(res.headers.get("content-security-policy")).toBe(CSP_STATIC);
+  });
+
+  test("SPA HTML carries the BILLING_HANDOFF_URL origin in form-action when it is a valid https URL", async () => {
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const env = withSpaAssets(
+      makeEnv({ BILLING_HANDOFF_URL: "https://billing.example.test:8443/handoff?plan=pro" }),
+    );
+    const res = await worker.fetch(
+      htmlDashboardRequest("/dashboard/default/apps", `${SESSION_COOKIE}=${session}`),
+      env,
+    );
+    expect(res.status).toBe(200);
+    const csp = res.headers.get("content-security-policy") ?? "";
+    const formAction = directiveOf(csp, "form-action");
+    expect(formAction).toBe(
+      "form-action 'self' https://github.com https://billing.example.test:8443",
+    );
+    expect(csp).not.toContain("/handoff");
+    expect(csp).not.toContain("plan=pro");
+    expect(csp.replace(/ 'nonce-[^']+'/, "").replace(" https://billing.example.test:8443", "")).toBe(
+      CSP_STATIC,
+    );
+  });
+
+  test("SPA HTML keeps CSP_STATIC form-action when BILLING_HANDOFF_URL is absent or invalid", async () => {
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const cases: Array<string | undefined> = [
+      undefined,
+      "http://billing.example.test/handoff",
+      "/billing/handoff",
+      "billing.example.test",
+      "not a url",
+      "https://*.example.test/handoff",
+      "*",
+      "https://billing.example.test; script-src 'unsafe-inline'",
+    ];
+    for (const value of cases) {
+      const env = withSpaAssets(
+        makeEnv(value === undefined ? {} : { BILLING_HANDOFF_URL: value }),
+      );
+      const res = await worker.fetch(
+        htmlDashboardRequest("/dashboard/default/apps", `${SESSION_COOKIE}=${session}`),
+        env,
+      );
+      expect(res.status, String(value)).toBe(200);
+      const csp = res.headers.get("content-security-policy") ?? "";
+      expect(directiveOf(csp, "form-action"), String(value)).toBe(
+        "form-action 'self' https://github.com",
+      );
+      expect(csp.replace(/ 'nonce-[^']+'/, ""), String(value)).toBe(CSP_STATIC);
+    }
   });
 });
 

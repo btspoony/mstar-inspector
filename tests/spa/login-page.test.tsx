@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+import type { Window } from "happy-dom";
 import type { SpaBoot } from "../../src/spa/boot";
 import { LoginPage } from "../../src/spa/pages/LoginPage";
 import { installDom } from "./dom";
@@ -102,6 +103,54 @@ describe("LoginPage R-LOGIN face and real auth behavior", () => {
     } finally {
       await act(async () => signedIn.root.unmount());
       signedIn.win.location.replace = realReplace;
+    }
+  });
+
+  test("the sign-in form preserves a safe /dashboard/... return_to and drops an unsafe one", async () => {
+    const readLoginFormReturnTo = (win: Window): string | null => {
+      const form = win.document.querySelector(
+        'form[action^="/dashboard/login"]',
+      ) as unknown as HTMLFormElement | null;
+      if (form === null) throw new Error("no login form rendered");
+      const action = form.getAttribute("action") ?? "";
+      const url = new URL(action, win.location.origin);
+      const hidden = form.querySelector('input[name="return_to"]') as unknown as HTMLInputElement | null;
+      return url.searchParams.get("return_to") ?? (hidden !== null ? hidden.value : null);
+    };
+
+    const deepLink = "/dashboard/acme/pull-requests?pr=o/r/1&rerun=1";
+    const safe = mount(
+      `http://localhost/dashboard/login?return_to=${encodeURIComponent(deepLink)}`,
+    );
+    try {
+      await act(async () => {
+        safe.root.render(<LoginPage boot={GUEST} />);
+      });
+      expect(readLoginFormReturnTo(safe.win)).toBe(deepLink);
+    } finally {
+      await act(async () => safe.root.unmount());
+      cleanupDom?.();
+      cleanupDom = null;
+    }
+
+    for (const unsafe of [
+      "//evil.example/dashboard/acme",
+      "https://evil.example/dashboard/acme",
+      "/dashboard/../setup/app",
+    ]) {
+      const bad = mount(
+        `http://localhost/dashboard/login?return_to=${encodeURIComponent(unsafe)}`,
+      );
+      try {
+        await act(async () => {
+          bad.root.render(<LoginPage boot={GUEST} />);
+        });
+        expect(readLoginFormReturnTo(bad.win), unsafe).toBeNull();
+      } finally {
+        await act(async () => bad.root.unmount());
+        cleanupDom?.();
+        cleanupDom = null;
+      }
     }
   });
 

@@ -1029,6 +1029,7 @@ describe("MCP OAuth token exchange", () => {
     expect(row).toBeDefined();
     expect(row!.createdBy).toBe(OWNER);
     expect(row!.revokedAt).toBeNull();
+    expect(row!.scopesJson).toBe(JSON.stringify(["mcp:read", "mcp:write"]));
 
     const revoked = await revokeWorkspaceMcpToken(db, {
       workspaceId: PRO_WS,
@@ -1058,6 +1059,44 @@ describe("MCP OAuth token exchange", () => {
     expect(body.token_type).toBe("Bearer");
     expect(body.scope).toBe("mcp:read");
     expect(body.workspace_id).toBe(PRO_WS);
+    const rows = await listWorkspaceMcpTokens(db, PRO_WS);
+    const row = rows.find((entry) => entry.label === "OAuth: IDE Client");
+    expect(row).toBeDefined();
+    expect(row!.scopesJson).toBe(JSON.stringify(["mcp:read"]));
+  });
+
+  test("issued OAuth scope is persisted on the minted workspace token (default and requested)", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const storedScopes = (): string[] => {
+      const rows: unknown = db.raw
+        .query("SELECT scopes_json FROM workspace_mcp_tokens WHERE workspace_id = ? ORDER BY rowid")
+        .all(PRO_WS);
+      if (!Array.isArray(rows)) throw new Error("unexpected token rows");
+      return rows.map((row) => {
+        if (row === null || typeof row !== "object" || !("scopes_json" in row) || typeof row.scopes_json !== "string") {
+          throw new Error("unexpected token row");
+        }
+        return row.scopes_json;
+      });
+    };
+
+    const defaultCode = await issueCode(env, db, client);
+    const defaultRes = await postToken(env, tokenFields(defaultCode.code, client.clientId));
+    expect(defaultRes.status).toBe(200);
+    const defaultBody = (await defaultRes.json()) as Record<string, unknown>;
+    expect(defaultBody.scope).toBe("mcp:read mcp:write");
+    expect(storedScopes()).toEqual([JSON.stringify(["mcp:read", "mcp:write"])]);
+
+    const readCode = await issueCode(env, db, client, { scope: "mcp:read" });
+    const readRes = await postToken(env, tokenFields(readCode.code, client.clientId));
+    expect(readRes.status).toBe(200);
+    const readBody = (await readRes.json()) as Record<string, unknown>;
+    expect(readBody.scope).toBe("mcp:read");
+    expect(storedScopes()).toEqual([
+      JSON.stringify(["mcp:read", "mcp:write"]),
+      JSON.stringify(["mcp:read"]),
+    ]);
   });
 
   test("rejects unsupported grant types and missing parameters with 400 and no-store", async () => {

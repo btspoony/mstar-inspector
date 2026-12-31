@@ -267,6 +267,28 @@ describe("the pre-workspace App face is retired", () => {
     }
   });
 
+  test("the dead workspace review-bot settings route is absent while the audit route remains", async () => {
+    const { db } = tenancyFixture();
+    const env = envFor(db);
+
+    const dead = await worker.fetch(
+      await authedRequest("/dashboard/acme/api/review-bots/app-acme/settings", "dana"),
+      env,
+    );
+    expect(dead.status).toBe(404);
+
+    const audit = await worker.fetch(
+      await authedRequest("/dashboard/acme/api/audit", "dana"),
+      env,
+    );
+    expect(audit.status).toBe(200);
+    const body: unknown = await audit.json();
+    if (body === null || typeof body !== "object" || !("events" in body)) {
+      throw new Error("audit response has no events field");
+    }
+    expect(Array.isArray(body.events)).toBe(true);
+  });
+
   test("no session on a workspace path still redirects into the OAuth flow", async () => {
     const { db } = tenancyFixture();
     const res = await worker.fetch(
