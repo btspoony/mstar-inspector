@@ -64,7 +64,8 @@ function safeLoginReturnTo(search: string): string | null {
 export function LoginPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
   const [theme, setTheme] = useState<Theme>(() => effectiveTheme());
-  const returnTo = safeLoginReturnTo(window.location.search);
+  const returnTo =
+    typeof window === "undefined" ? null : safeLoginReturnTo(window.location.search);
   const loginAction =
     returnTo === null ? "/dashboard/login" : `/dashboard/login?return_to=${encodeURIComponent(returnTo)}`;
 
