@@ -18,7 +18,7 @@ Load before the first cloud or GitHub read of a reported live review failure, wh
 
 Read these once, before the phases. They are the operational SSOT: the runbook owns permissions, retention windows, saved queries and resource navigation, and this body owns only the read order, the correlation rules and the stops.
 
-- `docs/deploy.md` § Cloudflare-native review log access.
+- `docs/deploy.md` § Cloudflare-native review log access (read-only runbook).
 - `docs/specs/architecture/ai-dense-review-logging.md` § Event catalog, § Correlation, § Storage, § Retention, § Read path.
 
 Then run the phases in order. Every command below is a read; nothing here retries, repairs, resumes, replays or deploys.
@@ -50,10 +50,10 @@ State the five resolved resource names and `ENV_FLAG` in the report header befor
 
 **Incident window.** `<window-start>` is 24 hours before the Check run's `started_at`; `<window-end>` is the later of its `completed_at` and now, or — when `completed_at` is null — the later of `started_at` and now. On the admission route the anchor is the newest Check run that belongs to this PR and this head — an `eligible` candidate; a sibling PR's run never anchors it, and neither does a run with no row in this environment's D1. When no Check run belongs to this PR and this head, fall back to the PR's `updatedAt` from Phase 1: start 24 hours before it and end at the later of `updatedAt` and now. The anchor is one source, never a mix: a Check whose `started_at` is missing or unparseable forfeits its `completed_at` too, and the PR's `updatedAt` then supplies both bounds. That is a **PR-activity window**, not proof of when the delivery happened. An unusable `now` forfeits the anchor the same way: without it there is no `<window-end>`, so the result is `Unconfirmed`, never an unbounded query. `Unconfirmed` remains when no usable anchor exists or the observation time cannot be determined; when neither the Check timestamps nor `updatedAt` are usable, the table is never scanned as a substitute. Every query that carries this window uses it as its **work** bound — `LIMIT` bounds returned rows, never rows scanned. The placeholders carry their type: `<window-start-ms>` / `<window-end-ms>` for the epoch-millisecond columns, and `<window-start-utc>` / `<window-end-utc>` for the SQLite UTC-text `created_at` columns — the same instants rendered as `YYYY-MM-DD HH:MM:SS`.
 
-Run every D1 statement below in **Workers & Pages → D1 → the resolved database → Console**, or from a shell with `SQL` set to that one statement:
+Every `wrangler` command below carries `--config wrangler.local.jsonc` (rendered by `scripts/render-wrangler-config.ts`) and the environment flag; render it before the first cloud read. Run every D1 statement below in **Workers & Pages → D1 → the resolved database → Console**, or from a shell with `SQL` set to that one statement:
 
 ```bash
-wrangler d1 execute "$D1" --remote --json $ENV_FLAG --command "$SQL"
+wrangler d1 execute "$D1" --remote --json $ENV_FLAG --config wrangler.local.jsonc --command "$SQL"
 ```
 
 ### Phase 1 — Anchor the head, then classify the Check candidates against this PR and this environment
@@ -123,7 +123,7 @@ LIMIT 2;
 
 ```bash
 set -o pipefail
-wrangler workflows instances describe "$WORKFLOW" "$ATTEMPT" --json $ENV_FLAG | jq -e --arg attempt "$ATTEMPT" 'select(.id == $attempt and (.status | IN("complete", "errored", "unknown", "paused", "queued", "running", "terminated", "waiting", "waitingForPause")) and (.steps | type == "array")) | {id, status, success, start, end, step_count: ((.steps // []) | length), steps: [((.steps // [])[0:40])[] | {name, type, success, start, end, attempt_count: ((.attempts // []) | length), attempts: [((.attempts // [])[0:10])[] | {start, end, success}]}]}'
+wrangler workflows instances describe "$WORKFLOW" "$ATTEMPT" --json $ENV_FLAG --config wrangler.local.jsonc | jq -e --arg attempt "$ATTEMPT" 'select(.id == $attempt and (.status | IN("complete", "errored", "unknown", "paused", "queued", "running", "terminated", "waiting", "waitingForPause")) and (.steps | type == "array")) | {id, status, success, start, end, step_count: ((.steps // []) | length), steps: [((.steps // [])[0:40])[] | {name, type, success, start, end, attempt_count: ((.attempts // []) | length), attempts: [((.attempts // [])[0:10])[] | {start, end, success}]}]}'
 ```
 
 The projection is mandatory and is the whole disclosure boundary: identifiers, status, success, and step and retry boundaries. It carries **no error text at all** — not the platform message, not the error name — because both are provider text of unknown shape; the failure class comes from the redacted D1 boundary facts below. `step_count` and `attempt_count` expose truncation at 40 steps and 10 attempts per step, so a capped list is visible rather than silent. `jq -e --arg attempt "$ATTEMPT"` guards the raw instance before projecting: it must carry this attempt's `id`, a recognized `.status` (`complete`, `errored`, `unknown`, `paused`, `queued`, `running`, `terminated`, `waiting`, `waitingForPause`), and a `steps` array — empty is allowed, absent is not. An id-only, status-less or malformed body is therefore **unavailable**, never an empty history, and it is recorded as missing evidence with confidence capped at `Medium`. `set -o pipefail` propagates the producer's own failure. `--truncate-output-limit` is not used: it applies only to the human renderer, while `--json` returns the raw instance.
@@ -376,7 +376,7 @@ A bound read that hits its cap is a partial result, not a silent one: report the
 
 ## Decision Rules
 
-- **Read-only, closed command set.** Allowed: `gh pr view` with `--repo "github.com/<owner>/<repo>"`, `gh api` GET on `repos/<owner>/<repo>/commits/<sha>/check-runs` with `--hostname github.com`, `wrangler workflows instances describe`, `wrangler d1 execute <db> --remote --json --command "SELECT ..."`, and the Dashboard pages named above. Every D1 statement is a `SELECT`; every wrangler command carries the environment flag. No workflow trigger, delete, restart, pause, resume, send-event or terminate; no queue send, purge or replay; no deploy, no `wrangler tail` as evidence, and no review retry, rerun or paid execution.
+- **Read-only, closed command set.** Allowed: `gh pr view` with `--repo "github.com/<owner>/<repo>"`, `gh api` GET on `repos/<owner>/<repo>/commits/<sha>/check-runs` with `--hostname github.com`, `wrangler workflows instances describe <workflow> <attempt> --json <env-flag> --config wrangler.local.jsonc`, `wrangler d1 execute <db> --remote --json <env-flag> --config wrangler.local.jsonc --command "SELECT ..."`, and the Dashboard pages named above. Every D1 statement is a `SELECT`; every wrangler command carries the environment flag and `--config wrangler.local.jsonc` (rendered by `scripts/render-wrangler-config.ts`). No workflow trigger, delete, restart, pause, resume, send-event or terminate; no queue send, purge or replay; no deploy, no `wrangler tail` as evidence, and no review retry, rerun or paid execution.
 - `scripts/live-smoke-evidence.ts` is paid execution. It is never investigation, and `scripts/mstar-export-review.ts` exports an artifact rather than answering an incident query.
 - **One environment, one head, one selected run, one route** per report. Staging reads carry no `--env`; production reads carry `--env production`. Never compare a fact from one against the fact from the other, and never resolve an unresolved candidate by reading the other environment.
 - **A terminal launch is not an execution proof.** `state = failed` says the launch ended. `paid exit` requires `sandbox_command_finished` with `data.paid = true`, `data.method = 'run_marked'` and a non-zero `data.exit_code`; an unpaid command's exit proves nothing about the paid step. `container loss` requires a positive `lost` observation — `unavailable` is not loss — and anything else, including absent execution-start evidence, is `unknown`, never refusal.
@@ -418,7 +418,7 @@ State the retention bounds from the runbook whenever they bound a conclusion: Wo
 
 | When | Open |
 |---|---|
-| Permissions, saved queries, monitors, retention or resource navigation need the full form | `docs/deploy.md` § Cloudflare-native review log access |
+| Permissions, saved queries, monitors, retention or resource navigation need the full form | `docs/deploy.md` § Cloudflare-native review log access (read-only runbook) |
 | An event name, `data` field, source or cut kind needs its definition | `docs/specs/architecture/ai-dense-review-logging.md` § Event catalog |
 | A specific log emit point must be classified, or an excluded live-tail line must be confirmed as excluded | `docs/specs/architecture/ai-dense-review-logging-emit-points.md` |
 | A column's exact type, check constraint or index is in question | `migrations/0140_review_attempt_events.sql`, `0021_review_checks.sql`, `0082_review_launches.sql`, `0083_review_route_handoffs.sql`, `0020_finding_lifecycle.sql`, `0010_review_failures.sql`, `0106_review_failures_error_code.sql`, `0011_webhook_deliveries.sql`, `0043_webhook_delivery_repository.sql` |

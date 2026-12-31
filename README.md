@@ -20,7 +20,7 @@ session inside an isolated Cloudflare Sandbox container, posts its result as a
 single upserted comment on the PR, and stores structured findings in D1 for
 later analysis.
 
-- **Multi-App from one deployment** — register any number of GitHub Apps through the dashboard; each gets its own opaque webhook path, encrypted credentials, BYOK provider keys, and model chain
+- **Multi-App from one deployment** — register any number of GitHub Apps through the dashboard; each gets its own webhook URL (`/webhook/<workspaceId>/<appId>`), encrypted credentials, BYOK provider keys, and model chain
 - **Isolated execution** — every review runs in a one-shot Cloudflare Sandbox container (clone → review → destroy), with no secrets baked into the image
 - **Structured results** — reviews emit a `mstar.review/v1` envelope (verdict + classified findings) stored in D1, so dedup, recurrence, and health analytics are possible later
 - **Retained finding lifecycle** — unresolved findings survive across rounds: each round re-verifies them against the current code and discussion, reports the outcome in the same overall comment, and automatically resolves only the Inspector-owned review threads it can prove are its own and positively fixed (a finding's *addressed* disposition is never equated with a *resolved* GitHub thread)
@@ -38,7 +38,7 @@ later analysis.
 ```mermaid
 flowchart LR
     D["Dashboard SPA<br/>register Apps · BYOK keys · model chain"] -->|"encrypted per-App credentials"| DB[("D1 store")]
-    GH["GitHub webhook<br/>POST /webhook/:webhookPath"] --> WH["verify signature<br/>with that App's secret"]
+    GH["GitHub webhook<br/>POST /webhook/:workspaceId/:appId"] --> WH["verify signature<br/>with that App's secret"]
     WH --> Q[("Queue")]
     Q --> CO["Consumer"]
     CO --> SB["Sandbox container<br/>clone → multi-seat agent review"]
@@ -49,8 +49,9 @@ flowchart LR
 One deployment serves any number of GitHub Apps. Each App is registered
 through the dashboard and brings its own encrypted credentials, provider keys
 (BYOK) and model chain, stored in D1 — there are no shared review credentials
-at the deployment level. Incoming webhooks are routed per App webhook path, reviews
-run one-at-a-time in one-shot Sandbox containers, and every result is stored
+at the deployment level. Incoming webhooks are routed by workspace and App
+(`/webhook/:workspaceId/:appId`), reviews run one-at-a-time in one-shot
+Sandbox containers, and every result is stored
 structurally (`mstar.review/v1`) in D1 for dedup, recurrence and health
 analytics.
 
@@ -80,6 +81,7 @@ Deploy a pinned release to your own Cloudflare account:
    ```bash
    wrangler queues create review-queue
    wrangler queues create review-dlq
+   wrangler queues create review-signal-queue
    wrangler kv namespace create IDEMPOTENCY_KV   # new id → STAGING_KV_ID
    wrangler d1 create mstar-inspector-db         # new id → STAGING_D1_ID
    wrangler r2 bucket create mstar-inspector-review-input   # private R2 bucket → wrangler.jsonc r2_buckets
@@ -91,10 +93,11 @@ Deploy a pinned release to your own Cloudflare account:
 
    This repository's own CI reads six GitHub Actions Variables — `STAGING_KV_ID`, `STAGING_D1_ID`, `PROD_KV_ID`, `PROD_D1_ID`, `PROD_ROUTE_HOST`, `PROD_ZONE_NAME` — and renders `./wrangler.deploy.jsonc` per deploy; see [`docs/deploy.md` § Wrangler config template and rendering](docs/deploy.md#wrangler-config-template-and-rendering).
 
-3. **Apply D1 migrations**:
+3. **Apply D1 migrations and open the review routing gate** — a fresh deployment reads `review.route.workflow` as `off`, so every queue delivery is refused until this idempotent gate SQL has run against the database:
 
    ```bash
    wrangler d1 migrations apply mstar-inspector-db --remote --config wrangler.local.jsonc
+   bunx wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc --file scripts/review-route-gate.sql
    ```
 
 4. **Set the Worker secrets and R2 review-input configuration** (Worker-level names, direct — no GitHub Secrets involved; values: two `openssl rand -base64 32`, plus a GitHub **OAuth App** whose callback is `{origin}/dashboard/oauth/callback`). The review GitHub App is NOT a Worker secret — it gets registered per-App through the dashboard later. Admission signing also requires the private R2 bucket from step 2: set the two R2 presign Worker secrets below, and set the `REVIEW_INPUT_ACCOUNT_ID` and `REVIEW_INPUT_BUCKET_NAME` `vars` in the rendered `wrangler.local.jsonc` (not in the tracked `wrangler.jsonc` template; `REVIEW_INPUT_ACCOUNT_ID` is blank by default and `REVIEW_INPUT_BUCKET_NAME` already names the bucket) — see [`docs/deploy.md` § R2 review-input bucket prerequisite](docs/deploy.md#r2-review-input-bucket-prerequisite):
@@ -124,9 +127,9 @@ Deploy a pinned release to your own Cloudflare account:
    person in creates a workspace and becomes its owner — see
    [`docs/deploy.md`](docs/deploy.md) § 6.
 
-6. **Sign in and register a GitHub App** — visit `https://<your-worker>/dashboard`, sign in with GitHub, and follow the **Register App** manifest flow. It creates the GitHub App on your account with a per-App webhook URL of the form `{origin}/webhook/<webhookPath>` (an opaque random value minted per App, not the GitHub slug), stores the PEM and webhook secret encrypted in D1, and shows you the exact webhook URL to set.
+6. **Sign in and create a GitHub App** — visit `https://<your-worker>/dashboard`, sign in with GitHub, and follow the **Create GitHub App** manifest flow. It creates the GitHub App on your account with a per-App webhook URL of the form `{origin}/webhook/<workspaceId>/<appId>`, stores the PEM and webhook secret encrypted in D1, and shows you the exact webhook URL to set.
 
-7. **Configure the App** — on the dashboard Settings page for the App, add the provider API key(s) the review model needs (BYOK, encrypted in D1) and a model chain. An App without these fails its reviews closed — see [Per-App configuration](#per-app-configuration).
+7. **Configure the Bot** — open the dashboard Bot page (`/dashboard/<workspaceRef>/bots/<botId>`), add the provider API key(s) the review model needs (BYOK, encrypted in D1) and a model chain. The App's GitHub identity settings (name, client id/client secret, webhook, visibility) live separately on `/dashboard/<workspaceRef>/apps/<appId>?tab=settings`. A Bot without these fails its reviews closed — see [Per-App configuration](#per-app-configuration).
 
 8. **Add a repository** — open **Repositories** and choose **Add repository**. Pick the App, confirm its installation, and add the repository to review. A new repository inherits the current **All repositories** defaults (a fresh workspace starts with reviews on and trigger mode `every_push`). A pull request in a repository you have not added is answered `200` and starts no review: nothing is enqueued and no pull-request ledger row is written.
 
@@ -136,14 +139,14 @@ Deploy a pinned release to your own Cloudflare account:
 
 ## How reviews work
 
-- **Per-App routing**: GitHub delivers webhooks to `POST /webhook/:webhookPath`. The Worker resolves the webhook path, verifies the signature with that App's own decrypted secret, and enqueues a review job tagged with the App's identity. There is no other review entry point.
+- **Per-App routing**: GitHub delivers webhooks to `POST /webhook/:workspaceId/:appId`. The Worker resolves the workspace and App, verifies the signature with that App's own decrypted secret, and enqueues a review job tagged with the App's identity. There is no other review entry point.
 - **Bot-PR policy**: bot-authored PRs are classified against the workspace policy read live alongside target settings: `ignore` (default) skips all `[bot]`-authored PRs, `allow_list` admits only external `[bot]` logins on the workspace allowlist (up to 50 entries), and `all` admits all external bot PRs. This App's own bot login (`<appSlug>[bot]`) is always excluded, bot senders are always ignored on comments, and an unsynced App slug fails closed under `allow_list` or `all`. The policy applies to both PR auto-triggers and human-authored bot-mention comment triggers on bot-opened PRs.
 - **Owner allowlist**: retired. `0057` moved it onto the target and `0067` dropped `allowlist_enabled` and `target_owner_allowlist`. A delivery is not refused because of its repository owner. See [`docs/deploy.md` § Check gate, and the retired owner allowlist](docs/deploy.md#check-gate-and-the-retired-owner-allowlist).
 - **GitHub App visibility**: an App's public/private state has no API field, so the metadata refresh probes it anonymously (`GET /apps/{slug}`: `200` public, `404` private; any other answer keeps the stored value; an App never probed reads `unknown`) and caches the answer as `github_visibility`. A `404` also answers for a missing or renamed slug, so `private` is a UI hint. Admission never reads the cache.
 - **Queue → Sandbox**: a Cloudflare Queue consumer clones the PR inside a one-shot Sandbox container and runs a multi-seat agent session — see [Agent runtimes](#agent-runtimes).
 - **Purpose-scoped credentials**: the Worker mints two installation grants from one auth point, each restricted to the one repository. The Sandbox always receives the `sandbox-read` grant (`contents: read`, `metadata: read`, `pull_requests: read` — the last covers the `gh pr diff` step, which runs with exactly this token) and the Worker asserts the *returned* capabilities before use, so a broader or unscoped token fails closed and never reaches a review container. GitHub writes ride a separate `review-write` grant.
 - **Permissions**: the App manifest requests `contents: write`, `metadata: read`, `pull_requests: write`, `issues: write`, `checks: write`. `contents: write` exists for exactly one Worker-only purpose — resolving positively verified, Inspector-owned review threads — and grants no model, push, merge or code-write authority. `checks: write` exists for the advisory review Check Run only.
-- **Advisory Check runs**: an eligible review appears as an in-progress Check Run named `mstar-inspector review` on the reviewed commit, then terminalizes to `success` or `failure`. A `success` conclusion means the review **was published and met the target's review gate** — its verdict is one of the target's passing verdicts and its tally score is at least the target's floor. The gate is the target's effective `check_min_score` and `check_pass_verdicts` (the workspace defaults when the target follows them; a NULL workspace floor reads as 80). A target that does not follow uses its own floor, whose column default is still the historical 80. A review passes the gate only when its verdict is one of the passing verdicts (`ship it` by default) and its score reaches that floor. A confirmed degraded publication, an unconfirmed publication, an execution failure, or a published review that misses the gate is `failure`. A conclusion is **never** an approval, a merge gate or a `REQUEST_CHANGES` equivalent, and the app never requests either. Conclusions are decided from persisted publication proof plus the applied review, not from the code path. Check failure never blocks or delays the review itself. The summary states which case it is — a gate failure names the verdict, score, floor and allowed verdicts — and no `details_url` is set. Branch protection stays **user-controlled** — this app does not configure, require or recommend a required status check.
+- **Advisory Check runs**: an eligible review appears as an in-progress Check Run named `mstar-inspector review` on the reviewed commit, then terminalizes to `success` or `failure`. A `success` conclusion means the review **was published and met the target's review gate** — its verdict is one of the target's passing verdicts and its tally score is at least the target's floor. The gate is the target's effective `check_min_score` and `check_pass_verdicts` (the workspace defaults when the target inherits that gate bit; a NULL workspace floor reads as 80). A target that overrides the gate bit uses its own floor, whose column default is still the historical 80. A review passes the gate only when its verdict is one of the passing verdicts (`ship it` by default) and its score reaches that floor. A confirmed degraded publication, an unconfirmed publication, an execution failure, or a published review that misses the gate is `failure`. A conclusion is **never** an approval, a merge gate or a `REQUEST_CHANGES` equivalent, and the app never requests either. Conclusions are decided from persisted publication proof plus the applied review, not from the code path. Check failure never blocks or delays the review itself. The summary states which case it is — a gate failure names the verdict, score, floor and allowed verdicts. The Check Run carries `details_url` = `${public_origin}/dashboard/${encodeURIComponent(workspaceRef)}/repos/${encodeURIComponent(targetId)}?tab=pull-requests&pr=${owner}/${repo}/${prNumber}` (no `&rerun=1`, no token, secret or execution state) only when `dashboard.public_origin` resolves non-null, an active target row exists for the App and repo, and either the workspace does not enable `suppress_public_repo_badge` or the PR ledger row proves `repo_private = 1` (fail-closed: missing, `NULL` or `0` `repo_private` omits it); otherwise `details_url` is omitted. Branch protection stays **user-controlled** — this app does not configure, require or recommend a required status check.
 - **Two runs of one Check name are possible**: local attempt fencing is not external exactly-once (RL-12). If a create attempt is unconfirmed — the response was lost, or a refusal landed after the request was dispatched — that attempt is settled **read-only** by recovery: it adopts and terminalizes, and never creates a second run. `external_id` is correlation, not a server-side idempotency key, so a **later attempt for the same commit** (a fresh generation with its own `external_id`) creates its own run rather than adopting the earlier one. GitHub then shows **two runs of `mstar-inspector review`** for that commit, and the **newest applicable attempt** is authoritative — it carries the latest persisted proof. Duplicate runs are not a duplicate review and are never a reason to publish twice.
 - **Addressed is not resolved**: a finding is `addressed` from typed code evidence; a GitHub thread is `resolved` only after the Worker proves the thread is its own (opaque Inspector association plus the App's authenticated identity), re-checks the reviewed HEAD and the exact conversation it inspected, and receives a confirmed `isResolved` from GitHub. Failures, ambiguity and stale context keep the row open and visible instead of claiming a resolve.
 - **Crash-safe publication**: the complete publication payload is staged privately in D1 before any GitHub mutation. If a crash or API failure interrupts the send or the subsequent database apply, the 15-minute cron reconciler completes it from that journal — or retries an already-authorized thread resolution — without re-running the paid review, with bounded retries and a visible terminal give-up state. Contract: [`docs/specs/feature/review-lifecycle.md`](docs/specs/feature/review-lifecycle.md) §7.
@@ -191,15 +194,15 @@ plugin; which coding agent executes them is pluggable:
 
 ## Per-App configuration
 
-Everything a review needs is configured **per App** on the dashboard Settings page (`/dashboard/apps/<appId>/settings`, the numeric GitHub App ID) — there are no deployment-level provider keys or model-chain knobs to leak between Apps.
+Everything a review needs is configured **per Bot** on the dashboard Bot page (`/dashboard/<workspaceRef>/bots/<botId>`); the App page (`/dashboard/<workspaceRef>/apps/<appId>?tab=settings`) owns only GitHub identity settings (name, client id/client secret, webhook, visibility). There are no deployment-level provider keys or model-chain knobs to leak between Apps.
 
-- **Provider keys (BYOK)** — encrypted in D1, injected into the review container only from the App's own config, through a fixed provider allowlist (Anthropic, OpenAI, Gemini, Ark, OpenRouter, Groq, and more — the dashboard shows the full list). Custom providers can be declared on the same page.
+- **Provider keys (BYOK)** — encrypted in D1, injected into the review container only from the Bot's own config, through the builtin provider allowlist (currently only `opencode`; legacy stored ids such as Anthropic, OpenAI, Gemini, Ark, OpenRouter and Groq still resolve at runtime). Other providers can be declared as custom providers on the same page.
 - **Model chain** — comma-separated model selectors, first = primary, rest = fallback; an App has a default chain plus optional named chains and per-seat assignments (seats fall back to the default chain). The runner uses the chain as primary/fallback failover — it starts with the primary and switches to the next selector only after a failure, never running models in parallel.
 - **Fail-closed** — a chain-less App, or one whose chain references a provider without a configured key, fails its reviews closed with a structured error (visible on the settings page + `review_failures` table) before any sandbox or token work happens. Configure every App before enabling reviews for it.
 
 ## Operations
 
-- **Review control** — the target's effective `review_enabled` is the dashboard pause (the workspace default when the target follows it). `github_apps.review_enabled = 0` still pauses that App. There is no deployment-wide brake var. A pause answers 2xx with zero enqueue while the webhook stays healthy. The inventory is [`docs/runtime-configuration.md`](docs/runtime-configuration.md).
+- **Review control** — the target's effective `review_enabled` is the dashboard pause (the workspace default when the target inherits that setting). `github_apps.review_enabled = 0` still pauses that App. There is no deployment-wide brake var. A pause answers 2xx with zero enqueue while the webhook stays healthy. The inventory is [`docs/runtime-configuration.md`](docs/runtime-configuration.md).
 - **Failure semantics, rollback, secrets inventory, and the Multi-App go-live checklist** → [`docs/deploy.md`](docs/deploy.md).
 - **Cutting a versioned release** → [`docs/release.md`](docs/release.md) and the [Releases page](https://github.com/btspoony/mstar-inspector/releases).
 
@@ -222,6 +225,8 @@ bun test
 | Document | What it covers |
 |----------|----------------|
 | [`docs/deploy.md`](docs/deploy.md) | Deploy docs: Cloudflare resources, D1 migrations, secrets inventory, manual reference steps, Multi-App go-live checklist, rollback — plus this repo's own operator docs (staging/production automated deploys, `DEPLOYMENT_MODE`) |
+| [`SECURITY_MODEL.md`](SECURITY_MODEL.md) | Security model: trust boundaries, entry points, assets, sandbox egress lockdown and shipped security controls |
+| [`docs/runtime-configuration.md`](docs/runtime-configuration.md) | Runtime configuration inventory: every system/workspace/target/Bot setting, `server_flags`, Worker secrets and deploy-time bindings |
 | [`docs/release.md`](docs/release.md) | Release docs: cutting a versioned release (fragment changelog → `release vX` PR → tag + GitHub Release), the first-cut live-verification checklist, failure/recovery paths |
 | [`docs/specs/`](docs/specs/README.md) | Behavioral specs behind the implementation (e.g. [`review-lifecycle.md`](docs/specs/feature/review-lifecycle.md)) — the contracts the tests and docs reference |
 

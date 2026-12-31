@@ -472,6 +472,9 @@ const DOC_CHECKS: DocCheck[] = [
         if (line.startsWith("wrangler ") && !line.includes("$ENV_FLAG")) {
           failures.push(`wrangler command without the environment flag: ${line}`);
         }
+        if (line.startsWith("wrangler ") && !line.includes("--config wrangler.local.jsonc")) {
+          failures.push(`wrangler command without --config wrangler.local.jsonc: ${line}`);
+        }
         if (line.startsWith("wrangler d1 execute ") && !line.includes("--command")) {
           failures.push(`d1 command without --command: ${line}`);
         }
@@ -945,6 +948,21 @@ const DOC_CHECKS: DocCheck[] = [
       return failures;
     },
   },
+  {
+    id: "doc.skill-references",
+    run: ({ text }) => {
+      const failures: string[] = [];
+      const refs = text.match(/§ Cloudflare-native review log access/g) ?? [];
+      const pinned = text.match(/§ Cloudflare-native review log access \(read-only runbook\)/g) ?? [];
+      if (refs.length < 2 || pinned.length !== refs.length) {
+        failures.push("the deploy log-access heading reference is not the runbook heading");
+      }
+      if (!text.includes("scripts/render-wrangler-config.ts")) {
+        failures.push("the rendered-config renderer is not named");
+      }
+      return failures;
+    },
+  },
 ];
 
 function runDocChecks(doc: Doc, fixture: Fixture): { id: string; failures: string[] }[] {
@@ -1307,6 +1325,22 @@ const SELF_TESTS: SelfTest[] = [
     id: "partial-stop-removed",
     check: "doc.required-reads",
     mutate: (text) => text.replace("A bound read that hits its cap is a partial result", "A capped read is complete"),
+  },
+  {
+    id: "wrangler-config-removed",
+    check: "doc.commands-read-only",
+    mutate: (text) => text.split(" --config wrangler.local.jsonc").join(""),
+  },
+  {
+    id: "runbook-heading-reverted",
+    check: "doc.skill-references",
+    mutate: (text) =>
+      text.split("§ Cloudflare-native review log access (read-only runbook)").join("§ Cloudflare-native review log access"),
+  },
+  {
+    id: "renderer-reference-removed",
+    check: "doc.skill-references",
+    mutate: (text) => text.split("scripts/render-wrangler-config.ts").join("scripts/render-config.ts"),
   },
 ];
 

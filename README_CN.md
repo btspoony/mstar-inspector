@@ -18,7 +18,7 @@
 多席位 coding-agent 会话运行在隔离的 Cloudflare Sandbox 容器中，结果以单条 upsert 评论回到 PR，结构化
 findings 落入 D1 供后续分析。
 
-- **一份部署，多 App 共用** —— 通过 dashboard 注册任意数量的 GitHub App；每个 App 拥有独立的不透明 webhook 路径、加密凭据、BYOK provider keys 和模型链
+- **一份部署，多 App 共用** —— 通过 dashboard 注册任意数量的 GitHub App；每个 App 拥有独立的 webhook URL（`/webhook/<workspaceId>/<appId>`）、加密凭据、BYOK provider keys 和模型链
 - **隔离执行** —— 每次审查运行在一次性 Cloudflare Sandbox 容器中（clone → review → 销毁），镜像内零密钥
 - **结构化结果** —— 审查产出 `mstar.review/v1` envelope（verdict + 分级 findings）持久化到 D1，为后续去重、复现统计和健康分析提供数据层
 - **findings 生命周期跨轮保留** —— 未解决的 findings 跨轮存续：每轮将它们对照当前代码与讨论重新验证，结果呈现在同一条总体评论中，且只自动 resolve 那些 Inspector 能证明属于自己、且被积极修复的 review thread（finding 的 *addressed* 处置从不等同于 *resolved* 的 GitHub thread）
@@ -36,7 +36,7 @@ findings 落入 D1 供后续分析。
 ```mermaid
 flowchart LR
     D["Dashboard SPA<br/>注册 App · BYOK keys · 模型链"] -->|"per-App 加密凭据"| DB[("D1 存储")]
-    GH["GitHub webhook<br/>POST /webhook/:webhookPath"] --> WH["用该 App 的 secret<br/>验签"]
+    GH["GitHub webhook<br/>POST /webhook/:workspaceId/:appId"] --> WH["用该 App 的 secret<br/>验签"]
     WH --> Q[("Queue")]
     Q --> CO["Consumer"]
     CO --> SB["Sandbox 容器<br/>clone → 多席位 agent 审查"]
@@ -45,8 +45,9 @@ flowchart LR
 ```
 
 一份部署服务任意数量的 GitHub App。每个 App 通过 dashboard 注册，自带加密凭据、provider key（BYOK）
-与模型链，存放在 D1——部署层不存在共享的审查凭据。入站 webhook 按 App 的 webhook 路径路由，审查在一次性
-Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.review/v1`）落入 D1，供去重、复现统计与健康
+与模型链，存放在 D1——部署层不存在共享的审查凭据。入站 webhook 按工作区与 App 路由
+（`/webhook/:workspaceId/:appId`），审查在一次性 Sandbox 容器中逐个运行，每个结果都以结构化形式
+（`mstar.review/v1`）落入 D1，供去重、复现统计与健康
 分析使用。
 
 部署形态只有一个开关：`DEPLOYMENT_MODE`——`self-hosted`（`wrangler.jsonc` 顶层默认值，用于你自己的
@@ -75,6 +76,7 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
    ```bash
    wrangler queues create review-queue
    wrangler queues create review-dlq
+   wrangler queues create review-signal-queue
    wrangler kv namespace create IDEMPOTENCY_KV   # 新 id → STAGING_KV_ID
    wrangler d1 create mstar-inspector-db         # 新 id → STAGING_D1_ID
    wrangler r2 bucket create mstar-inspector-review-input   # 私有 R2 bucket → wrangler.jsonc r2_buckets
@@ -86,10 +88,11 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 
    本仓库自己的 CI 读取六个 GitHub Actions Variables——`STAGING_KV_ID`、`STAGING_D1_ID`、`PROD_KV_ID`、`PROD_D1_ID`、`PROD_ROUTE_HOST`、`PROD_ZONE_NAME`——并在每次部署时渲染 `./wrangler.deploy.jsonc`；详见 [`docs/deploy.md` § Wrangler config template and rendering](docs/deploy.md#wrangler-config-template-and-rendering)。
 
-3. **应用 D1 迁移**：
+3. **应用 D1 迁移并打开审查路由门禁**——全新部署读取到的 `review.route.workflow` 为 `off`，在该幂等门禁 SQL 执行前，所有队列投递都会被拒绝：
 
    ```bash
    wrangler d1 migrations apply mstar-inspector-db --remote --config wrangler.local.jsonc
+   bunx wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc --file scripts/review-route-gate.sql
    ```
 
 4. **设置 Worker secret 与 R2 review-input 配置**（Worker 层命名，直接设置——不经过 GitHub Secrets；两个随机值用 `openssl rand -base64 32` 生成；OAuth App 为 GitHub **OAuth App**，回调地址 `{origin}/dashboard/oauth/callback`）。审查用的 GitHub App 不是 Worker secret——后面通过 dashboard 按 App 注册。准入签名还需要第 2 步创建的私有 R2 bucket：设置下面两个 R2 presign Worker secret，并在渲染后的 `wrangler.local.jsonc` 中设置 `REVIEW_INPUT_ACCOUNT_ID` 与 `REVIEW_INPUT_BUCKET_NAME` 两个 `vars`（不要改受版本控制的 `wrangler.jsonc` 模板；`REVIEW_INPUT_ACCOUNT_ID` 默认为空，`REVIEW_INPUT_BUCKET_NAME` 已指向该 bucket）——见 [`docs/deploy.md` § R2 review-input bucket prerequisite](docs/deploy.md#r2-review-input-bucket-prerequisite)：
@@ -117,23 +120,25 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
    无需任何登录名单：登录对任意 GitHub 账号开放，第一个进来的人创建工作区并成为其所有者——见
    [`docs/deploy.md`](docs/deploy.md) § 6。
 
-6. **登录并注册 GitHub App** —— 访问 `https://<your-worker>/dashboard`，用 GitHub 登录，走 **Register App**
+6. **登录并创建 GitHub App** —— 访问 `https://<your-worker>/dashboard`，用 GitHub 登录，走 **Create GitHub App**
    manifest 流程。它会在你的账号上创建 GitHub App（per-App webhook URL 形如
-   `{origin}/webhook/<webhookPath>`——每个 App 独立生成的不透明随机值，不是 GitHub slug），
-   把 PEM 与 webhook secret 加密存入 D1，并展示需要你在 GitHub 侧设置的准确 webhook URL。
+   `{origin}/webhook/<workspaceId>/<appId>`），把 PEM 与 webhook secret 加密存入 D1，并展示需要你在
+   GitHub 侧设置的准确 webhook URL。
 
-7. **配置 App** —— 在该 App 的 dashboard Settings 页添加审查模型所需的 provider API key（BYOK，加密落
-   D1）和模型链。缺这些的 App 审查会 fail-closed——见 [Per-App 配置](#per-app-配置)。
+7. **配置 Bot** —— 在该 dashboard Bot 页（`/dashboard/<workspaceRef>/bots/<botId>`）添加审查模型所需的
+   provider API key（BYOK，加密落 D1）和模型链。App 的 GitHub 身份设置（名称、client id/client secret、
+   webhook、可见性）位于 `/dashboard/<workspaceRef>/apps/<appId>?tab=settings`。缺这些的 Bot 审查会
+   fail-closed——见 [Per-App 配置](#per-app-配置)。
 
 8. **添加仓库** —— 打开 **仓库**，选择 **添加仓库**。选中 App、确认安装，然后添加要评审的仓库。新仓库继承当前 **所有仓库** 的默认值（新工作区出厂为审查开启、触发模式 `every_push`）。尚未添加的仓库里的 PR 会得到 `200`，且不会开始审查：不入队，也不写 PR 台账行。
 
-9. **提交 PR** —— 在该仓库开一个（或更新一个）PR。**审查触发**在该仓库的 **评审配置** 页修改，工作区默认在 **所有仓库**。设为 `manual` 时开 PR 不会触发审查，但 PR 作者或仓库 owner 在 PR 评论中 @提及 App 仍会触发：
+9. **提交 PR** —— 在该仓库开一个（或更新一个）PR。**审查触发**在该仓库的 **评审配置** 页修改，工作区默认在 **所有仓库**。设为 `manual` 时开 PR 不会触发审查，但 PR 作者或仓库 owner 在 PR 评论中 @提及 App 仍会触发。
 
    审查在 sandbox 容器内运行，结果以单条评论出现在 PR 上（upsert——force-push 不会产生评论刷屏）。
 
 ## 审查如何运作
 
-- **Per-App 路由**：GitHub 把 webhook 送到 `POST /webhook/:webhookPath`。Worker 解析该 webhook 路径、用该 App
+- **Per-App 路由**：GitHub 把 webhook 送到 `POST /webhook/:workspaceId/:appId`。Worker 解析该工作区与 App、用该 App
   解密出的 secret 验签，入队一条带 App 身份的审查任务。审查没有其他入口。
 - **Bot PR 策略**：由 bot 创建的 PR 按工作区策略判定（与目标设置在同一路径实时读取）：`ignore`（默认）跳过所有 `[bot]` 创建的 PR，`allow_list` 仅放行工作区白名单中的外部 `[bot]` 登录名（最多 50 项），`all` 放行所有外部 bot PR。本 App 自身的 bot 登录名（`<appSlug>[bot]`）始终排除，评论中的 bot 发送方始终忽略，App slug 未同步时 `allow_list` 与 `all` 均 fail-closed。该策略同时适用于 PR 自动触发与由人工 @提及机器人触发的 bot 创建 PR 评论。
 - **所有者允许名单**：已退役。`0057` 把它挪到目标上，`0067` 删除了 `allowlist_enabled` 与 `target_owner_allowlist`。投递不再因仓库所有者被拒绝。见 [`docs/deploy.md` § Check gate, and the retired owner allowlist](docs/deploy.md#check-gate-and-the-retired-owner-allowlist)。
@@ -156,7 +161,11 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
   执行失败，或已发布但未达门禁的审查，均为 `failure`。结论**绝不是**批准、merge 门禁或
   `REQUEST_CHANGES` 等价物，App 也从不请求这些。结论由持久化的发布证据加上已应用的 review 决定，
   而非代码路径。Check 失败从不阻塞或拖延审查本身。summary 会说明属于哪种情况——因门禁失败时会
-  写明 verdict、分数、下限与允许的 verdict 集合——且不设置 `details_url`。分支保护始终**由用户控制**
+  写明 verdict、分数、下限与允许的 verdict 集合。仅当 `dashboard.public_origin` 解析为非 null、该 App 与仓库存在活跃的
+  目标行，且工作区未启用 `suppress_public_repo_badge` 或 PR 台账行证明 `repo_private = 1` 时（fail-closed：缺失、`NULL`
+  或 `0` 的 `repo_private` 均省略），Check Run 才携带 `details_url` =
+  `${public_origin}/dashboard/${encodeURIComponent(workspaceRef)}/repos/${encodeURIComponent(targetId)}?tab=pull-requests&pr=${owner}/${repo}/${prNumber}`
+  （不含 `&rerun=1`，不含 token、secret 或执行状态）；否则省略 `details_url`。分支保护始终**由用户控制**
   ——本 App 不配置、不要求、也不推荐任何 required status check。
 - **同名 Check 可能出现两次运行**：本地 attempt fencing 不是外部 exactly-once（RL-12）。若一次创建
   attempt 未被确认——响应丢失，或 refusal 在请求发出后才落地——该 attempt 由 recovery **只读**结算：
@@ -199,7 +208,7 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 
 ## 质量洞察与 Remote MCP
 
-- **质量洞察（Insights）** —— dashboard 的 **Insights** 页在所选窗口内提供真实可信的审查指标：生命周期结果（已解决率、驳回/噪声率）、按合并级别细分、复核真实性、高频问题分类、热点文件、积分消耗、每个已解决发现项的成本与按 Bot 效率。存在发现项反馈时，新增 **准确率** 指标（附各信号计数，无分母时显示 `—`）与 **主要误报类别** 表格；不含反馈摘要的数据渲染保持不变。
+- **质量洞察（Insights）** —— dashboard 的 **Insights** 页在所选窗口内提供真实可信的审查指标：生命周期结果（addressed 率、驳回/噪声率）、按合并级别细分、复核真实性、高频问题分类、热点文件、积分消耗、每个 addressed 发现项的成本与按 Bot 效率。存在发现项反馈时，新增 **准确率** 指标（附各信号计数，无分母时显示 `—`）与 **主要误报类别** 表格；不含反馈摘要的数据渲染保持不变。
 - **Remote MCP（`/mcp`）** —— 无状态 Streamable HTTP MCP 服务（协议 `2025-03-26`），SaaS 与自托管部署均可用。MCP 客户端可通过 **OAuth 2.1 授权码 + PKCE（S256）** 浏览器流程连接（RFC 9728 受保护资源与 RFC 8414 授权服务器发现、RFC 7591 动态客户端注册），或使用在 **工作区设置 → 配置** 铸造的工作区 bearer token（`msm_...`）。所有者与管理员最多可铸造、查看并撤销 10 个有效 token；明文密钥仅展示一次，撤销后该 token 的下一次请求立即失败。
 - **MCP 工具集** —— 10 个工作区级工具：8 个只读工具（`list_repositories`、`list_pull_requests`、`get_pr_review`、`list_open_findings`、`get_fix_prompt`、`get_quality_insights`、`get_review_rules`、`list_feedback_candidates`）和 2 个状态变更工具（`record_finding_feedback`、`trigger_rerun`）。Token 严格限定在单个工作区；`/mcp` 对缺失、无效或已撤销的 token 返回带 `WWW-Authenticate: Bearer` 的 `401`，对非 `POST` 请求返回 `405`。
 - **MCP 权益** —— 在 SaaS 上，铸造 token 以及每次 `/mcp` 请求都要求付费套餐（`pro` 或 `unlimited`）；Free 工作区收到 `403 { "error": "mcp_requires_pro" }`，设置页显示 Pro 锁定提示而非铸造表单。自托管部署上 Remote MCP 完全开放（自托管解析为无上限的 `unlimited` 套餐）。
@@ -218,17 +227,19 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 
 ## Per-App 配置
 
-审查所需的一切都在 dashboard 的 Settings 页（`/dashboard/apps/<appId>/settings`，即数字形式的 GitHub App ID）**按 App
-配置**——不存在跨 App 泄漏的部署级 provider key 或模型链旋钮。
+审查所需的一切都在 dashboard 的 Bot 页（`/dashboard/<workspaceRef>/bots/<botId>`）**按 Bot 配置**；App 页
+（`/dashboard/<workspaceRef>/apps/<appId>?tab=settings`）只负责 GitHub 身份设置（名称、client id/client secret、
+webhook、可见性）。不存在跨 App 泄漏的部署级 provider key 或模型链旋钮。
 
-- **Provider key（BYOK）**—— 加密存 D1，只从该 App 自己的配置注入审查容器，经固定 provider
-  白名单（Anthropic、OpenAI、Gemini、Ark、OpenRouter、Groq 等——dashboard 展示完整列表）。同一页面可声明自定义 provider。
+- **Provider key（BYOK）**—— 加密存 D1，只从该 Bot 自己的配置注入审查容器，经内置 provider
+  白名单（当前仅有 `opencode`；历史存储的 Anthropic、OpenAI、Gemini、Ark、OpenRouter、Groq 等 id 在运行时仍可解析）。
+  其他 provider 可在同一页面声明为自定义 provider。
 - **模型链**——逗号分隔的模型选择器，首个 = 主模型，其余 = 回退链；App 拥有默认链以及可选命名链与按席位分配（席位未指定时回退到默认链）。运行器按主/回退故障转移使用模型链——先用主模型，只有失败后才切换到下一个选择器，绝不并行运行多个模型。
 - **Fail-closed**——没有链的 App，或链引用了未配 key 的 provider 的 App，审查将以结构化错误 fail-closed（settings 页可见 + `review_failures` 表），且发生在任何 sandbox / token 工作之前。为 App 开启审查前先配齐。
 
 ## 运维
 
-- **审查控制**：目标的有效 `review_enabled` 是 dashboard 暂停（目标跟随工作区时用工作区默认值）。`github_apps.review_enabled = 0` 仍会暂停该 App。不存在部署级总闸变量。暂停仍返回 2xx 且零入队，webhook 保持健康。清单见 [`docs/runtime-configuration.md`](docs/runtime-configuration.md)。
+- **审查控制**：目标的有效 `review_enabled` 是 dashboard 暂停（目标继承该设置时用工作区默认值）。`github_apps.review_enabled = 0` 仍会暂停该 App。不存在部署级总闸变量。暂停仍返回 2xx 且零入队，webhook 保持健康。清单见 [`docs/runtime-configuration.md`](docs/runtime-configuration.md)。
 - **失败语义、回滚、secrets 清单、完整 Multi-App go-live checklist** → [`docs/deploy.md`](docs/deploy.md)。
 - **切定版发版** → [`docs/release.md`](docs/release.md) 与 [Releases 页面](https://github.com/btspoony/mstar-inspector/releases)。
 
@@ -252,6 +263,8 @@ bun test
 | 文档 | 内容 |
 |------|------|
 | [`docs/deploy.md`](docs/deploy.md) | 完整部署 runbook：Cloudflare 资源、D1 迁移、secrets 清单、手工参考步骤、Multi-App go-live checklist、回滚——以及本仓库自己的运营文档（staging/production 自动部署、`DEPLOYMENT_MODE`） |
+| [`SECURITY_MODEL.md`](SECURITY_MODEL.md) | 安全模型：信任边界、入口、资产、sandbox 出站锁定与已交付安全控制 |
+| [`docs/runtime-configuration.md`](docs/runtime-configuration.md) | 运行时配置清单：全部 system/workspace/target/Bot 设置、`server_flags`、Worker secrets 与部署期绑定 |
 | [`docs/release.md`](docs/release.md) | 发版文档：切定版（片段 changelog → `release vX` PR → tag + GitHub Release）、首切 live 验收 checklist、失败与恢复路径 |
 | [`docs/specs/`](docs/specs/README.md) | 实现背后的行为 spec（如 [`review-lifecycle.md`](docs/specs/feature/review-lifecycle.md)）——测试与文档引用的契约 |
 
