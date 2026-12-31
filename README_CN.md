@@ -95,12 +95,12 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 4. **设置 Worker secret 与 R2 review-input 配置**（Worker 层命名，直接设置——不经过 GitHub Secrets；两个随机值用 `openssl rand -base64 32` 生成；OAuth App 为 GitHub **OAuth App**，回调地址 `{origin}/dashboard/oauth/callback`）。审查用的 GitHub App 不是 Worker secret——后面通过 dashboard 按 App 注册。准入签名还需要第 2 步创建的私有 R2 bucket：设置下面两个 R2 presign Worker secret，并在 `wrangler.jsonc` 的 `vars` 中填好 `REVIEW_INPUT_ACCOUNT_ID` 与 `REVIEW_INPUT_BUCKET_NAME`（提交的顶层 `vars` 中 `REVIEW_INPUT_ACCOUNT_ID` 为空，`REVIEW_INPUT_BUCKET_NAME` 已指向该 bucket）——见 [`docs/deploy.md` § R2 review-input bucket prerequisite](docs/deploy.md#r2-review-input-bucket-prerequisite)：
 
    ```bash
-   wrangler secret put GITHUB_OAUTH_CLIENT_ID
-   wrangler secret put GITHUB_OAUTH_CLIENT_SECRET
-   wrangler secret put DASHBOARD_SESSION_SECRET
-   wrangler secret put DASHBOARD_ENCRYPTION_KEY
-   wrangler secret put R2_PRESIGN_ACCESS_KEY_ID
-   wrangler secret put R2_PRESIGN_SECRET_ACCESS_KEY
+   wrangler secret put GITHUB_OAUTH_CLIENT_ID --config wrangler.local.jsonc
+   wrangler secret put GITHUB_OAUTH_CLIENT_SECRET --config wrangler.local.jsonc
+   wrangler secret put DASHBOARD_SESSION_SECRET --config wrangler.local.jsonc
+   wrangler secret put DASHBOARD_ENCRYPTION_KEY --config wrangler.local.jsonc
+   wrangler secret put R2_PRESIGN_ACCESS_KEY_ID --config wrangler.local.jsonc
+   wrangler secret put R2_PRESIGN_SECRET_ACCESS_KEY --config wrangler.local.jsonc
    ```
 
 5. **构建、部署、验证**——`/healthz` 会回报部署的版本，可直接确认线上跑的就是你 pin 的 tag：

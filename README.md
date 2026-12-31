@@ -100,12 +100,12 @@ Deploy a pinned release to your own Cloudflare account:
 4. **Set the Worker secrets and R2 review-input configuration** (Worker-level names, direct — no GitHub Secrets involved; values: two `openssl rand -base64 32`, plus a GitHub **OAuth App** whose callback is `{origin}/dashboard/oauth/callback`). The review GitHub App is NOT a Worker secret — it gets registered per-App through the dashboard later. Admission signing also requires the private R2 bucket from step 2: set the two R2 presign Worker secrets below, and fill the `REVIEW_INPUT_ACCOUNT_ID` and `REVIEW_INPUT_BUCKET_NAME` `vars` in `wrangler.jsonc` (`REVIEW_INPUT_ACCOUNT_ID` is blank in the committed top-level `vars`; `REVIEW_INPUT_BUCKET_NAME` already names the bucket) — see [`docs/deploy.md` § R2 review-input bucket prerequisite](docs/deploy.md#r2-review-input-bucket-prerequisite):
 
    ```bash
-   wrangler secret put GITHUB_OAUTH_CLIENT_ID
-   wrangler secret put GITHUB_OAUTH_CLIENT_SECRET
-   wrangler secret put DASHBOARD_SESSION_SECRET
-   wrangler secret put DASHBOARD_ENCRYPTION_KEY
-   wrangler secret put R2_PRESIGN_ACCESS_KEY_ID
-   wrangler secret put R2_PRESIGN_SECRET_ACCESS_KEY
+   wrangler secret put GITHUB_OAUTH_CLIENT_ID --config wrangler.local.jsonc
+   wrangler secret put GITHUB_OAUTH_CLIENT_SECRET --config wrangler.local.jsonc
+   wrangler secret put DASHBOARD_SESSION_SECRET --config wrangler.local.jsonc
+   wrangler secret put DASHBOARD_ENCRYPTION_KEY --config wrangler.local.jsonc
+   wrangler secret put R2_PRESIGN_ACCESS_KEY_ID --config wrangler.local.jsonc
+   wrangler secret put R2_PRESIGN_SECRET_ACCESS_KEY --config wrangler.local.jsonc
    ```
 
 5. **Build, deploy, verify** — `/healthz` reports the deployed version, so you can confirm the tag you pinned is what's running:

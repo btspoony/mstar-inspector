@@ -104,7 +104,7 @@ function runStep(step: Step, result: "created" | "duplicate" | "unrelated") {
   }
 }
 
-  test("both workflows render ./wrangler.deploy.jsonc before the first wrangler call", () => {
+  test("both workflows render ./wrangler.deploy.jsonc before config-bound wrangler calls", () => {
     for (const [label, path] of [
       ["staging", STAGING],
       ["production", PRODUCTION],
@@ -116,11 +116,22 @@ function runStep(step: Step, result: "created" | "duplicate" | "unrelated") {
         "--out ./wrangler.deploy.jsonc",
       );
       expect(render!.text, `${label}: render step must not use $RUNNER_TEMP`).not.toContain("$RUNNER_TEMP");
-      const firstWrangler = steps.findIndex((step) => commandText(step.text).includes("bunx wrangler"));
-      expect(firstWrangler, `${label}: no wrangler invocation found`).toBeGreaterThan(-1);
-      expect(steps.indexOf(render!), `${label}: render must precede the first wrangler call`).toBeLessThan(
-        firstWrangler,
+      const firstConfigWrangler = steps.findIndex((step) =>
+        /bunx wrangler (d1 migrations apply|d1 execute|deploy|secret bulk|deployments list|r2 bucket create)\b/.test(
+          commandText(step.text),
+        ),
       );
+      expect(firstConfigWrangler, `${label}: no config-bound wrangler invocation found`).toBeGreaterThan(-1);
+      expect(steps.indexOf(render!), `${label}: render must precede config-bound wrangler calls`).toBeLessThan(
+        firstConfigWrangler,
+      );
+      if (label === "production") {
+        const names = steps.map((step) => step.name);
+        expect(steps.indexOf(render!)).toBeGreaterThan(names.indexOf("Assert tag identity"));
+        expect(steps.indexOf(render!)).toBeGreaterThan(
+          names.indexOf("Validate the tag against the checked-out version surfaces"),
+        );
+      }
     }
   });
 

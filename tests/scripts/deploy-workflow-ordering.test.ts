@@ -411,13 +411,34 @@ for (const { file, migrations, refIdentity, refNeedles, redNeedles, serving, dis
         ),
       );
 
-      test("Render wrangler config runs before the first wrangler invocation", () => {
+      test("Render wrangler config runs before the first config-bound wrangler invocation", () => {
         expect(render, `${file}: Render wrangler config step is missing`).toBeDefined();
-        const firstWrangler = steps.findIndex((s) => /bunx wrangler\b/.test(s.run ?? ""));
-        expect(firstWrangler, `${file}: no wrangler invocation found`).toBeGreaterThan(-1);
-        expect(renderIndex, `${file}: render must precede the first wrangler call`).toBeLessThan(
-          firstWrangler,
+        const firstConfigBound = steps.findIndex((s) =>
+          /bunx wrangler (d1 migrations apply|d1 execute|deploy|secret bulk|deployments list)\b/.test(
+            s.run ?? "",
+          ),
         );
+        expect(firstConfigBound, `${file}: no config-bound wrangler invocation found`).toBeGreaterThan(-1);
+        expect(renderIndex, `${file}: render must precede the first config-bound wrangler call`).toBeLessThan(
+          firstConfigBound,
+        );
+        if (file === "deploy.yml") {
+          const firstWrangler = steps.findIndex((s) => /bunx wrangler\b/.test(s.run ?? ""));
+          expect(firstWrangler, `${file}: no wrangler invocation found`).toBeGreaterThan(-1);
+          expect(renderIndex, `${file}: staging render must precede the first wrangler call`).toBeLessThan(
+            firstWrangler,
+          );
+        } else {
+          const tagIdentity = steps.findIndex((s) => s.name === "Assert tag identity");
+          const validate = steps.findIndex(
+            (s) => s.name === "Validate the tag against the checked-out version surfaces",
+          );
+          expect(tagIdentity, `${file}: tag identity step missing`).toBeGreaterThan(-1);
+          expect(validate, `${file}: tag version validation step missing`).toBeGreaterThan(tagIdentity);
+          expect(renderIndex, `${file}: prod render must follow tag identity/version validation`).toBeGreaterThan(
+            validate,
+          );
+        }
       });
 
       test("the render step maps the expected GitHub Variables and writes ./wrangler.deploy.jsonc", () => {

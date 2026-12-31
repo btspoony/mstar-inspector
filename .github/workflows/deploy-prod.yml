@@ -216,17 +216,6 @@ jobs:
       - name: Build SPA
         run: bun run build:spa
 
-      # Wrangler resolves paths relative to the --config file, so the rendered
-      # config stays at the repo root (never $RUNNER_TEMP) and is cleaned up at
-      # the end of the job.
-      - name: Render wrangler config
-        env:
-          PROD_KV_ID: ${{ vars.PROD_KV_ID }}
-          PROD_D1_ID: ${{ vars.PROD_D1_ID }}
-          PROD_ROUTE_HOST: ${{ vars.PROD_ROUTE_HOST }}
-          PROD_ZONE_NAME: ${{ vars.PROD_ZONE_NAME }}
-        run: bun scripts/render-wrangler-config.ts --env production --out ./wrangler.deploy.jsonc
-
       - name: Verify Cloudflare account
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -287,6 +276,18 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: bun run release:validate -- "$TAG"
+
+      # Wrangler resolves paths relative to the --config file, so the rendered
+      # config stays at the repo root (never $RUNNER_TEMP) and is cleaned up at
+      # the end of the job. Rendered only after tag identity/version validation
+      # so a non-tag or mismatched tag fails before any config is materialized.
+      - name: Render wrangler config
+        env:
+          PROD_KV_ID: ${{ vars.PROD_KV_ID }}
+          PROD_D1_ID: ${{ vars.PROD_D1_ID }}
+          PROD_ROUTE_HOST: ${{ vars.PROD_ROUTE_HOST }}
+          PROD_ZONE_NAME: ${{ vars.PROD_ZONE_NAME }}
+        run: bun scripts/render-wrangler-config.ts --env production --out ./wrangler.deploy.jsonc
 
       # Prod D1 starts empty and migrations are forward-only — apply before deploy.
       - name: Apply prod D1 migrations (remote)

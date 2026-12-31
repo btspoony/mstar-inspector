@@ -142,10 +142,13 @@ the placeholders from environment variables:
 | `PROD_ROUTE_HOST` | `production` environment variable | bare hostname for the 12 production routes (no scheme or path) |
 | `PROD_ZONE_NAME` | `production` environment variable | bare Cloudflare zone name for those routes |
 
-The renderer validates every required value fail-closed (missing, empty,
-whitespace, placeholder, malformed KV/UUID/hostname), writes valid JSON with
-mode `0600`, leaves zero placeholder tokens in the selected output, and never
-prints injected values:
+The renderer accepts the JSON + comments subset of `wrangler.jsonc`: `//`
+line comments and `/* ... */` block comments are stripped, but trailing
+commas, single quotes and unquoted keys are **not** supported; unterminated
+strings or block comments fail closed. It validates every required value
+fail-closed (missing, empty, whitespace, placeholder, malformed
+KV/UUID/hostname), writes valid JSON with mode `0600`, leaves zero placeholder
+tokens in the selected output, and never prints injected values:
 
 ```bash
 bun scripts/render-wrangler-config.ts --env staging --out wrangler.local.jsonc
@@ -154,18 +157,23 @@ bun scripts/render-wrangler-config.ts --env all --out wrangler.local.jsonc
 ```
 
 `--env` defaults to `staging` and `--out` defaults to `wrangler.local.jsonc`.
-`--env staging` requires only `STAGING_KV_ID` + `STAGING_D1_ID` and omits
-`env.production`; `--env production` requires the four `PROD_*` values and
-drops the top-level staging `kv_namespaces`/`d1_databases` (both restated
-under `env.production`); `--env all` requires all six.
+`--out` must resolve inside the repository root — paths escaping it (`../…`
+or absolute paths outside the repo) are rejected — because Wrangler resolves
+`main`, `assets`, migrations and container paths relative to the `--config`
+file's directory. `--env staging` requires only `STAGING_KV_ID` +
+`STAGING_D1_ID` and omits `env.production`; `--env production` requires the
+four `PROD_*` values and drops the top-level staging
+`kv_namespaces`/`d1_databases` (both restated under `env.production`); `--env
+all` requires all six.
 
 Both deploy workflows render `./wrangler.deploy.jsonc` at the repository root
 and pass `--config ./wrangler.deploy.jsonc` to every config-bound `wrangler`
 invocation (`d1 migrations apply`, `d1 execute`, `deploy`, `secret bulk`,
-`deployments list`). The file stays at the repo root — never `$RUNNER_TEMP` —
-because Wrangler resolves `main`, `assets`, migrations, the container
-`dockerfile` and `build_context` relative to the `--config` file's directory.
-A cleanup step removes it after every run outcome.
+`deployments list`). In `deploy-prod.yml`, rendering runs after tag identity
+and version validation, before D1 migrations. The file stays at the repo root —
+never `$RUNNER_TEMP` — because Wrangler resolves `main`, `assets`, migrations,
+the container `dockerfile` and `build_context` relative to the `--config`
+file's directory. A cleanup step removes it after every run outcome.
 
 For local operator work, export your own values and point `wrangler` at the
 rendered file:
@@ -177,6 +185,13 @@ bun scripts/render-wrangler-config.ts --out wrangler.local.jsonc
 wrangler d1 migrations apply mstar-inspector-db --remote --config wrangler.local.jsonc
 wrangler deploy --config wrangler.local.jsonc
 ```
+
+Every operational `wrangler` command in this runbook that reads the Worker/D1
+config passes `--config wrangler.local.jsonc`; render `wrangler.local.jsonc`
+first with the environment the command targets (`--env staging` for
+top-level/staging commands, `--env production` for `--env production`
+commands). Resource-creation commands (`queues create`, `kv namespace
+create`, `d1 create`) need no rendered config.
 
 `wrangler.local.jsonc`, `wrangler.deploy.jsonc` and `.wrangler.env` are
 gitignored; never commit a rendered config.
@@ -389,7 +404,8 @@ plan, and both rejected for now in favour of the applied approval gate.
 
    Then apply the migration chain to the new D1
    (`wrangler d1 migrations apply mstar-inspector-prod-db --remote --env
-   production`, forward-only — the same chain as staging). `--env production`
+   production --config wrangler.local.jsonc`, forward-only — the same chain as
+   staging). `--env production`
    is not optional: the production database is declared only inside the
    `env.production` block of `wrangler.jsonc`, so without it the command
    resolves the top-level (staging) database.
@@ -619,14 +635,14 @@ rolls back. A failed run stops red; the operator investigates and, if needed,
 restores by hand.
 
 - **Code/config** — `wrangler versions deploy --env production
-  <version-id>@100%` **is version-only**: it re-points production at an
+  --config wrangler.local.jsonc <version-id>@100%` **is version-only**: it re-points production at an
   already-uploaded version and changes no secret, var or migration. It
   re-points the **Worker version only** — the sandbox **container image**
   keeps whatever the last `wrangler deploy` pushed, so a version-only rollback
   across a container-affecting release pairs the old Worker with the newer
   image. Use the re-dispatch door below (it ships the older tag's container
   image too) when the rollback spans such a release. Version ids
-  come from `wrangler deployments list --env production` or the run's summary /
+  come from `wrangler deployments list --env production --config wrangler.local.jsonc` or the run's summary /
   `deploy-evidence` artifact.
 - **Re-dispatching `deploy-prod.yml` on an older tag is NOT version-only** —
   `gh workflow run deploy-prod.yml --ref <older-tag>` deploys exactly the
@@ -665,7 +681,7 @@ restores by hand.
   destructive in place, bookmark lookups limited to the last 30 days.
   **Before a risky deploy the operator must capture the current bookmark and
   keep it with the deploy record**:
-  `wrangler d1 time-travel info mstar-inspector-prod-db --env production`
+  `wrangler d1 time-travel info mstar-inspector-prod-db --env production --config wrangler.local.jsonc`
   (or `--timestamp=<RFC3339>` from before the apply, for that point's
   bookmark). Two outcomes are distinct: a confirmed `alpha` backend means
   Time Travel does not exist for that database — skip the bookmark path and
@@ -768,7 +784,7 @@ VALUES
 ```
 
 ```sh
-wrangler d1 execute mstar-inspector-prod-db --remote --env production \
+wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc \
   --command "INSERT INTO support_grants (id, workspace_id, operator_login, reason, granted_by, created_at, expires_at) VALUES ('$(uuidgen)','<workspace_id>','<operator>','<reason>','<you>','$(date -u +%FT%TZ)','<ISO expiry>')"
 ```
 
@@ -776,7 +792,7 @@ Closing a window by hand is a delete of the same pair the console's Revoke
 removes:
 
 ```sh
-wrangler d1 execute mstar-inspector-prod-db --remote --env production \
+wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc \
   --command "DELETE FROM support_grants WHERE workspace_id = '<workspace_id>' AND operator_login = '<operator>'"
 ```
 
@@ -821,7 +837,7 @@ could only have got a `default` membership from the replay, so the join on
    list is exactly the damage:
 
    ```sh
-   wrangler d1 execute mstar-inspector-prod-db --remote --env production \
+   wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc \
      --command "SELECT u.github_login, wm.role, wm.created_at, u.created_at AS signed_up_at FROM workspace_members wm JOIN users u ON u.id = wm.user_id WHERE wm.workspace_id = 'default' AND wm.created_at = '2026-10-21T00:00:00.000Z' AND u.created_at >= '2026-10-22T11:13:45.000Z'"
    ```
 
@@ -837,7 +853,7 @@ could only have got a `default` membership from the replay, so the join on
    they carry the same fixed stamp. The `users` rows themselves stay.
 
    ```sh
-   wrangler d1 execute mstar-inspector-prod-db --remote --env production \
+   wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc \
      --command "DELETE FROM workspace_members WHERE workspace_id = 'default' AND created_at = '2026-10-21T00:00:00.000Z' AND user_id IN (SELECT id FROM users WHERE created_at >= '2026-10-22T11:13:45.000Z')"
    ```
 
@@ -859,7 +875,8 @@ could only have got a `default` membership from the replay, so the join on
 
 Ordering note: run (1), then (2). There is no third step to order against. If
 the deployment has **not** yet applied `0030`, apply it first (`wrangler d1
-migrations apply mstar-inspector-prod-db --remote --env production`): until it
+migrations apply mstar-inspector-prod-db --remote --env production --config
+wrangler.local.jsonc`): until it
 has, the legitimate pre-cutover rows it would write are missing, and step (2)
 is still correct on its own predicate.
 
@@ -888,7 +905,7 @@ never a member, and the first apply re-adds them to `default` with no invite.
 An operator of such a database should, **before** applying `0030`:
 
 ```sh
-wrangler d1 execute mstar-inspector-db --remote \
+wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc \
   --command "SELECT u.id, u.github_login, u.created_at FROM users u WHERE u.created_at < '2026-10-22T11:13:45.000Z' AND u.role IN ('admin', 'member') AND NOT EXISTS (SELECT 1 FROM workspace_members wm WHERE wm.workspace_id = 'default' AND wm.user_id = u.id) AND NOT EXISTS (SELECT 1 FROM removed_logins r WHERE r.github_login = u.github_login COLLATE NOCASE)"
 ```
 
@@ -913,7 +930,7 @@ login they remember removing is the row to tombstone. Do it for **only** those
 logins:
 
 ```sh
-wrangler d1 execute mstar-inspector-db --remote \
+wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc \
   --command "INSERT INTO removed_logins (github_login, removed_at) VALUES ('<login>', '<ISO-8601 UTC>')"
 ```
 
@@ -1192,21 +1209,21 @@ bookmark path below cannot be followed at all — use the export fallback.
 #       output) is UNKNOWN — stop and resolve it, never assume GA.
 #       Take step 1b′ in the meantime: an export is a valid
 #       restore point on BOTH backends.
-wrangler d1 time-travel info mstar-inspector-db
+wrangler d1 time-travel info mstar-inspector-db --config wrangler.local.jsonc
 
 # 1b. GA backend: keep the printed bookmark string — it is the restore point.
 #     (Re-running the command reprints the CURRENT bookmark.)
-wrangler d1 time-travel info mstar-inspector-db
+wrangler d1 time-travel info mstar-inspector-db --config wrangler.local.jsonc
 
 # 1b′. alpha — or an UNKNOWN backend (fail closed): export the whole database
 #      instead — this file IS the restore point, and it restores on either
 #      backend by importing it into a fresh database (an alpha database cannot
 #      be recovered in place).
-wrangler d1 export mstar-inspector-db --remote --output pre-0025-snapshot.sql
+wrangler d1 export mstar-inspector-db --remote --config wrangler.local.jsonc --output pre-0025-snapshot.sql
 
 # 2. Then apply
-wrangler d1 migrations apply mstar-inspector-db --remote   # remote (staging DB)
-wrangler d1 migrations apply mstar-inspector-db            # local dev
+wrangler d1 migrations apply mstar-inspector-db --remote --config wrangler.local.jsonc   # remote (staging DB)
+wrangler d1 migrations apply mstar-inspector-db --config wrangler.local.jsonc            # local dev
 ```
 
 Local dev has no Time Travel backend and no remote counterpart to export — the
@@ -1304,7 +1321,7 @@ mention at all** until its metadata is synced once:
    comment mentioned a login, but that App's `github_slug` is NULL, so the
    delivery was ignored. The delivery row still reads `ignored` — the warn is
    the only signal. Read it from the Worker's live log with
-   `wrangler tail --env production` (grep for `mention_unresolved`), or from
+  `wrangler tail --env production --config wrangler.local.jsonc` (grep for `mention_unresolved`), or from
    Workers Logs in the dashboard, which is persisted for this deployment
    (`observability.logs.persist` in `wrangler.jsonc`) and is limited only by
    the plan's retention window.
@@ -1397,7 +1414,7 @@ taken from that log alone would misreport the live version in the
 step (the mode-binding `wrangler deploy` that follows the optional
 `ALERT_WEBHOOK_URL` write / delete) the workflow therefore
 re-reads the live deployment with
-`bunx wrangler deployments list --env production --json`, selects the **newest**
+`bunx wrangler deployments list --env production --json --config ./wrangler.deploy.jsonc`, selects the **newest**
 deployment by `created_on` — the CLI lists deployments **ascending**, so index 0
 of the returned page is the *oldest*, not the live one — and overwrites
 `version_id.txt` with that deployment's version id
@@ -1499,11 +1516,11 @@ route writes `github_apps.review_enabled`.
 
 ```bash
 # staging (default environment)
-wrangler d1 execute mstar-inspector-db --remote --command \
+wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc --command \
   "SELECT a.id, a.github_app_id, a.status, a.review_enabled AS app_review_enabled, t.repo_owner, t.repo_name, t.follow_workspace_defaults, t.review_enabled AS target_review_enabled, w.default_review_enabled FROM github_apps a LEFT JOIN review_targets t ON t.app_id = a.id AND t.deleted_at IS NULL LEFT JOIN workspaces w ON w.id = t.workspace_id AND w.deleted_at IS NULL WHERE a.deleted_at IS NULL;"
 
 # production
-wrangler d1 execute mstar-inspector-prod-db --remote --env production --command \
+wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc --command \
   "SELECT a.id, a.github_app_id, a.status, a.review_enabled AS app_review_enabled, t.repo_owner, t.repo_name, t.follow_workspace_defaults, t.review_enabled AS target_review_enabled, w.default_review_enabled FROM github_apps a LEFT JOIN review_targets t ON t.app_id = a.id AND t.deleted_at IS NULL LEFT JOIN workspaces w ON w.id = t.workspace_id AND w.deleted_at IS NULL WHERE a.deleted_at IS NULL;"
 ```
 
@@ -1666,7 +1683,8 @@ runs through the flows below instead of a staging domain.
 
 > **Staging environment** — the flows below run against the default (staging)
 > environment and the `<staging-hostname>` domain; the environment-free
-> `wrangler versions upload` and `wrangler versions deploy <version-id>@0%`
+> `wrangler versions upload --config wrangler.local.jsonc` and
+> `wrangler versions deploy --config wrangler.local.jsonc <version-id>@0%`
 > resolve the top-level config block. Production promotion is a separate path
 > with its own resources and approval (§ Production environment,
 > § Rollback (production)).
@@ -1679,18 +1697,18 @@ every version row reports `has_preview:false` and versioned
 flows that DO work:
 
 1. **Version upload without deploy (verification via gradual rollout).**
-   `wrangler versions upload` registers a version that serves 0% traffic and
+   `wrangler versions upload --config wrangler.local.jsonc` registers a version that serves 0% traffic and
    prints NO preview URL for this Worker — verify by deploying it at 0%:
    ```bash
-   wrangler versions upload --tag "pr-<N>" --message "..."
-   wrangler versions deploy <version-id>@0%          # prod stays 100% old
+   wrangler versions upload --config wrangler.local.jsonc --tag "pr-<N>" --message "..."
+   wrangler versions deploy --config wrangler.local.jsonc <version-id>@0%          # prod stays 100% old
    # pin a test request to the new version in the CURRENT deployment:
    curl -s https://<staging-hostname>/healthz \
      -H 'Cloudflare-Workers-Version-Overrides: mstar-inspector="<version-id>"'
    ```
    The override header only applies while the version is in the active
    deployment (the 0% slot above) — that IS the pre-prod check. Bump to 100%
-   with `wrangler versions deploy <version-id>@100%` when satisfied.
+   with `wrangler versions deploy --config wrangler.local.jsonc <version-id>@100%` when satisfied.
    (Version override smoke-tested semantics: docs Version overrides.)
 2. **Gradual canary** — same command with e.g. `@10%` instead of `@0%`:
    real traffic splits between old/new; DO instances are assigned a version
@@ -1716,8 +1734,9 @@ only via `wrangler deploy`).
 > **Staging environment** — every command below targets the default (staging)
 > environment: the staging Worker `mstar-inspector`, the staging database
 > (`mstar-inspector-db`), and the `<staging-hostname>` domain. The
-> environment-free form in this section (`wrangler deployments list`) resolves
-> the top-level config block; production is a separate environment with its
+> environment-free form in this section (`wrangler deployments list --config
+> wrangler.local.jsonc`) resolves the top-level config block; production is a
+> separate environment with its
 > own Worker, database and workflow (§ Production environment).
 
 Order lock (plan Clarify #5): code merge → `wrangler deploy` (the container
@@ -1770,7 +1789,7 @@ smoke → record the digest.
    branch, fetches `main`, and diffs against it. `/smoke` only reaches the
    clone in its **fallback** path; its primary path runs
    `gh pr diff 1 --repo <repo>` on the same PR.
-4. `bun run build:spa && wrangler deploy` —
+4. `bun run build:spa && wrangler deploy --config wrangler.local.jsonc` —
    build the SPA assets first
    (`dist/spa` is gitignored — a fresh clone has none, and `wrangler.jsonc`
    serves them via `assets`), then deploy the Worker (webhook face + queue
@@ -1787,7 +1806,7 @@ smoke → record the digest.
    **Digest drift check (DOCS-01):** after every deploy, check the live
    version against the recorded baseline —
    ```bash
-   wrangler deployments list   # or: wrangler versions list
+   wrangler deployments list --config wrangler.local.jsonc   # or: wrangler versions list --config wrangler.local.jsonc
    ```
    The **baseline** is the latest successful run's summary / `deploy-evidence`
    artifact (see § Image pins and digest record) — its digest is the bare
@@ -1890,9 +1909,9 @@ after `USER mstar`: uid 10001, user `mstar`, writable `/workspace` and
 2. **D1 migration check (real D1)** — verifies migration 0010 applied and the
    sweep's signal table is queryable:
    ```bash
-   wrangler d1 execute mstar-inspector-db --remote --command \
+   wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc --command \
      "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-   wrangler d1 execute mstar-inspector-db --remote --command \
+   wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc --command \
      "SELECT COUNT(*) AS n FROM review_failures"
    ```
    `review_failures` must be present and the count queryable.
@@ -1916,10 +1935,10 @@ after `USER mstar`: uid 10001, user `mstar`, writable `/workspace` and
    actually carries the v0.6 runner. Note: `reviews.model` records the
    effective BASE chain head only — overrides are deliberately not
    column-reflected (consumer.ts put call), so verification is the completed
-   review + `wrangler tail` runner evidence, not the column.
+   review + `wrangler tail --config wrangler.local.jsonc` runner evidence, not the column.
 4. **Confirm the D1 row:**
    ```bash
-   wrangler d1 execute mstar-inspector-db --remote --command \
+   wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc --command \
      "SELECT id, model, skill_version FROM reviews ORDER BY reviewed_at DESC LIMIT 1"
    ```
    `model` is the effective chain head selector, or NULL meaning the in-image
@@ -1933,7 +1952,7 @@ after `USER mstar`: uid 10001, user `mstar`, writable `/workspace` and
    delivery with a `review.blocked.deployment_gate` failure row and a paused
    Check, then acks it. Confirm the row:
    ```bash
-   wrangler d1 execute mstar-inspector-db --remote --command \
+   wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc --command \
      "SELECT key, value FROM review_runtime_settings WHERE key = 'review.route.workflow'"
    ```
    `value = on` after every deploy; anything else means the pipeline step did
@@ -1959,7 +1978,7 @@ after `USER mstar`: uid 10001, user `mstar`, writable `/workspace` and
    deploy (staging shown; production adds `--env production` and reads
    `mstar-inspector-prod-db`):
    ```bash
-   bunx wrangler d1 execute mstar-inspector-db --remote --file scripts/review-route-gate.sql
+   bunx wrangler d1 execute mstar-inspector-db --remote --config wrangler.local.jsonc --file scripts/review-route-gate.sql
    ```
 
    **"Deployment gate closed" is not "state unreadable".** A closed gate is a
@@ -1981,16 +2000,17 @@ after `USER mstar`: uid 10001, user `mstar`, writable `/workspace` and
 > They are not the staging checks above.
 
 ```bash
-wrangler d1 execute mstar-inspector-prod-db --remote --env production --command \
+wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc --command \
   "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-wrangler d1 execute mstar-inspector-prod-db --remote --env production --command \
+wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc --command \
   "SELECT COUNT(*) AS n FROM review_failures"
-wrangler tail --env production
+wrangler tail --env production --config wrangler.local.jsonc
 ```
 
 `review_failures` must be present and the count queryable. `wrangler tail
---env production` streams the production Worker's log — the same evidence the
-staging checks read from a flag-free `wrangler tail`.
+--env production --config wrangler.local.jsonc` streams the production Worker's
+log — the same evidence the staging checks read from
+`wrangler tail --config wrangler.local.jsonc`.
 
 ### Cloudflare-native review log access (read-only runbook)
 
@@ -2283,7 +2303,7 @@ form: it targets the default (staging) environment, while production's value is
 set through the GitHub Secret above:
 
 ```bash
-wrangler secret put DASHBOARD_ENCRYPTION_KEY
+wrangler secret put DASHBOARD_ENCRYPTION_KEY --config wrangler.local.jsonc
 ```
 
 This key is a plain Worker secret (no key script — the `bun run keys`
@@ -2361,7 +2381,7 @@ and the settings model faces write and read.
    and webhook URL. Verify in D1 (grab the `id` — the R1 pin below needs
    it):
    ```bash
-   wrangler d1 execute mstar-inspector-prod-db --remote --env production --command \
+   wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc --command \
      "SELECT id, github_app_id, name, status, created_by, created_at FROM github_apps ORDER BY created_at DESC LIMIT 1"
    ```
    Healthy — exactly one row (the App just committed; the query caps at
@@ -2543,7 +2563,7 @@ closed the same way (Bugbot 7aaf18f4).
 Per-role overrides (the seat references in `app_model_chain_seats`, 0017; the
 pre-`0017` `app_model_roles` rows were backfilled into named chains and are
 read-retired) are deliberately NOT column-reflected — pin those with the
-completed review + `wrangler tail --env production` runner evidence, not the
+completed review + `wrangler tail --env production --config wrangler.local.jsonc` runner evidence, not the
 column.
 
 1. **Configure the chain** — on the App's settings page, set **Model chain**
@@ -2560,7 +2580,7 @@ column.
 3. **Assert the column** — the review lands and the row records the chain
    head:
    ```bash
-   wrangler d1 execute mstar-inspector-prod-db --remote --env production --command \
+   wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc --command \
      "SELECT model, skill_version, reviewed_at FROM reviews WHERE app_id = '<app-id>' ORDER BY reviewed_at DESC LIMIT 1"
    ```
    `model` must equal the configured chain head (`openai/gpt-5` in the
@@ -2568,7 +2588,7 @@ column.
    precedence in `effectiveModelChain`). The triggering delivery is visible in the same
    window:
    ```bash
-   wrangler d1 execute mstar-inspector-prod-db --remote --env production --command \
+   wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc --command \
      "SELECT outcome, event_name, status_code, created_at FROM webhook_deliveries WHERE app_id = '<app-id>' ORDER BY created_at DESC LIMIT 1"
    ```
    `outcome` must be `ok` — the ok row records the webhook ACCEPTED
@@ -2579,11 +2599,11 @@ column.
 
 ### 5. Rollback (multi-App)
 
-Rollback is `wrangler versions deploy --env production <version-id>@100%`
+Rollback is `wrangler versions deploy --env production --config wrangler.local.jsonc <version-id>@100%`
 (see ### Rollback (production) above) — it re-points production at an
 already-uploaded version and leaves the container image at whatever the last
 `wrangler deploy` pushed; there is no legacy face to repoint to, and the
-per-App webhook URL on GitHub is unchanged. `wrangler rollback` is acceptable
+per-App webhook URL on GitHub is unchanged. `wrangler rollback --config wrangler.local.jsonc` is acceptable
 only as a one-step shortcut for that same version-only re-point when the
 target is the immediately previous version and no container image changed;
 across a container-affecting release use the explicit version id (or the
@@ -2668,8 +2688,8 @@ Operationally that means:
 > back automatically. A failed deploy stops red; the operator investigates
 > and, if needed, rolls back by hand.
 
-- Worker code/config: redeploy the previous version — `wrangler rollback`
-  (or check out the previous commit and `wrangler deploy`). Rollback restores
+- Worker code/config: redeploy the previous version — `wrangler rollback --config wrangler.local.jsonc`
+  (or check out the previous commit and `wrangler deploy --config wrangler.local.jsonc`). Rollback restores
   Worker code + cron triggers + consumer config; the container image follows
   the checked-out Dockerfile.
 - D1 migrations are **forward-only**: never reverse a migration on rollback.
@@ -2688,7 +2708,7 @@ Operationally that means:
   # (The bookmark is the one printed by the staging `time-travel info` step in
   # § D1 migrations. That step also decides this branch: it fails outright on
   # an alpha database, which takes the alpha path below.)
-  wrangler d1 time-travel restore mstar-inspector-db --bookmark=<pre-apply-bookmark>
+  wrangler d1 time-travel restore mstar-inspector-db --config wrangler.local.jsonc --bookmark=<pre-apply-bookmark>
   ```
   The bookmark is valid for 30 days after the apply and is the only restore
   point for these migrations — without it, a pre-`0024` rollback is a
@@ -2706,7 +2726,7 @@ Operationally that means:
   what make this migration the one place where the distinction matters.
   ```bash
   wrangler d1 create mstar-inspector-db-restored
-  wrangler d1 execute mstar-inspector-db-restored --remote --file=pre-0025-snapshot.sql
+  wrangler d1 execute mstar-inspector-db-restored --remote --config wrangler.local.jsonc --file=pre-0025-snapshot.sql
   ```
 - Secrets/vars are untouched by rollback — rotate explicitly when the
   rollback is security-motivated.
@@ -3688,7 +3708,7 @@ row, so the retention DELETE keeps every row that is requested and not yet sent;
 deleting one would silently destroy an accepted recovery:
 
 ```bash
-wrangler d1 execute mstar-inspector-prod-db --remote --env production --command \
+wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc --command \
   "DELETE FROM review_failures
     WHERE created_at < datetime('now','-30 days')
       AND (maintenance_replay_requested_at IS NULL OR maintenance_replay_sent_at IS NOT NULL)"
@@ -3724,7 +3744,7 @@ Find the failure row first — the maintenance alert names only a count, and the
 row is the unit of replay:
 
 ```bash
-wrangler d1 execute mstar-inspector-prod-db --remote --env production --command \
+wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc --command \
   "SELECT id, target_id, owner, repo, pr_number, created_at,
           maintenance_replay_requested_at, maintenance_replay_sent_at
      FROM review_failures
@@ -3828,7 +3848,7 @@ neither one is "clear the stamp":
   the request; that loss is the point, so state it before running it:
 
 ```bash
-wrangler d1 execute mstar-inspector-prod-db --remote --env production --command \
+wrangler d1 execute mstar-inspector-prod-db --remote --env production --config wrangler.local.jsonc --command \
   "DELETE FROM review_failures WHERE id = '<failureId>' AND maintenance_replay_sent_at IS NULL"
 ```
 

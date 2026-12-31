@@ -13,11 +13,17 @@
  *   STAGING_KV_ID, STAGING_D1_ID
  *   PROD_KV_ID, PROD_D1_ID, PROD_ROUTE_HOST, PROD_ZONE_NAME
  *
+ * Template subset: JSON plus `//` line comments and block comments.
+ * Trailing commas, single quotes and unquoted keys are NOT supported;
+ * unterminated strings or block comments fail closed.
+ * `--out` must resolve inside the repository root because Wrangler resolves
+ * `main`, `assets`, migrations and container paths relative to the config.
+ *
  * Fail-closed: missing/blank/whitespace/placeholder values and malformed
  * shapes abort before any file is written, and values are never printed.
  */
 import { chmodSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 import { stripJsonComments } from "./check-image-inputs";
 
@@ -33,7 +39,7 @@ type EnvKey =
   | "PROD_ZONE_NAME";
 type JsonObject = Record<string, unknown>;
 
-const REPO_ROOT = join(import.meta.dir, "..");
+const REPO_ROOT = resolve(import.meta.dir, "..");
 const TEMPLATE_PATH = join(REPO_ROOT, "wrangler.jsonc");
 const DEFAULT_OUT = "wrangler.local.jsonc";
 
@@ -103,6 +109,53 @@ function substitute(value: unknown, replacements: ReadonlyMap<string, string>): 
   return value;
 }
 
+function assertStrictJsonc(text: string): void {
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (inString) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "/" && text.charAt(i + 1) === "/") {
+      while (i < text.length && text.charAt(i) !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && text.charAt(i + 1) === "*") {
+      i += 2;
+      let closed = false;
+      while (i < text.length) {
+        if (text.charAt(i) === "*" && text.charAt(i + 1) === "/") {
+          i++;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) fail("JSONC block comment is unterminated");
+      continue;
+    }
+  }
+  if (inString) fail("JSONC string is unterminated");
+}
+
+function resolveOutPath(out: string): string {
+  const target = resolve(process.cwd(), out);
+  const rel = relative(REPO_ROOT, target);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+    fail("--out must resolve inside the repository root");
+  }
+  return target;
+}
+
 export function renderConfig(mode: Mode, source: string, env: NodeJS.ProcessEnv = process.env): string {
   const required = REQUIRED[mode];
   const replacements = new Map<string, string>();
@@ -111,6 +164,7 @@ export function renderConfig(mode: Mode, source: string, env: NodeJS.ProcessEnv 
     replacements.set(PLACEHOLDER_FOR[name], value);
   }
 
+  assertStrictJsonc(source);
   const parsed = JSON.parse(stripJsonComments(source)) as JsonObject;
   if (mode === "staging") {
     delete parsed.env;
@@ -163,7 +217,7 @@ if (import.meta.main) {
   try {
     const { mode, out } = parseArgs(process.argv.slice(2));
     const rendered = renderConfig(mode, readFileSync(TEMPLATE_PATH, "utf8"), process.env);
-    const target = resolve(process.cwd(), out);
+    const target = resolveOutPath(out);
     writeFileSync(target, rendered, { mode: 0o600 });
     chmodSync(target, 0o600);
     console.log(`Rendered ${mode} wrangler config at ${out}`);

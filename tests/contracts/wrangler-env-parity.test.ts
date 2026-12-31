@@ -413,17 +413,27 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
 describe("public wrangler template hygiene", () => {
   const template = readFileSync(CONFIG_PATH, "utf8");
 
-  test("carries none of the retired resource coordinates or production host literals", () => {
-    for (const literal of [
-      "554c5cd4",
-      "7a737173",
-      "7bd2996b",
-      "7c06fce1",
-      "inspector.mstar.page",
-      "mstar.page",
-    ]) {
-      expect(template, `wrangler.jsonc still leaks ${literal}`).not.toContain(literal);
+  test("carries only synthetic resource coordinates, never raw hex ids or production host literals", () => {
+    const identityValues = [
+      ...asArray(staging.kv_namespaces).map((entry) => ["staging kv id", entry.id]),
+      ...asArray(staging.d1_databases).map((entry) => ["staging d1 id", entry.database_id]),
+      ...asArray(production.kv_namespaces).map((entry) => ["production kv id", entry.id]),
+      ...asArray(production.d1_databases).map((entry) => ["production d1 id", entry.database_id]),
+      ...asArray(production.routes).flatMap((entry) => [
+        ["production route pattern", entry.pattern],
+        ["production route zone", entry.zone_name],
+      ]),
+    ];
+    expect(identityValues.length).toBeGreaterThan(0);
+    for (const [label, value] of identityValues) {
+      expect(String(value), `${label} must carry an explicit synthetic placeholder`).toMatch(
+        /^__[A-Z0-9_]+__/,
+      );
     }
+    expect(template, "wrangler.jsonc leaks a raw 32-hex identifier").not.toMatch(/[0-9a-f]{32}/i);
+    expect(template, "wrangler.jsonc leaks a raw UUID identifier").not.toMatch(
+      /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+    );
   });
 
   test("declares explicit placeholders for every externally injected resource coordinate", () => {

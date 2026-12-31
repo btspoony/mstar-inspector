@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { stripJsonComments } from "../../scripts/render-wrangler-config";
+import { renderConfig, stripJsonComments } from "../../scripts/render-wrangler-config";
 
 const REPO_ROOT = join(import.meta.dir, "..", "..");
 const SCRIPT = join(REPO_ROOT, "scripts", "render-wrangler-config.ts");
@@ -48,7 +48,7 @@ function runRenderer(
   env: Partial<Record<(typeof ENV_KEYS)[number], string>>,
   extraArgs: string[] = [],
 ): { code: number; out: string; outPath: string; dir: string } {
-  const dir = mkdtempSync(join(tmpdir(), "render-wrangler-"));
+  const dir = mkdtempSync(join(REPO_ROOT, ".render-wrangler-test-"));
   const outPath = join(dir, "wrangler.rendered.jsonc");
   const proc = Bun.spawnSync(["bun", SCRIPT, ...extraArgs, "--out", outPath], {
     cwd: REPO_ROOT,
@@ -244,5 +244,71 @@ describe("render-wrangler-config.ts", () => {
     ) as { url?: string; nested?: { value?: string } };
     expect(parsed.url).toBe("https://example.test/a//b");
     expect(parsed.nested?.value).toBe("ok");
+  });
+
+  test("fails closed on unterminated block comments and strings", () => {
+    const env = {
+      STAGING_KV_ID: SYNTHETIC.STAGING_KV_ID,
+      STAGING_D1_ID: SYNTHETIC.STAGING_D1_ID,
+    };
+    expect(() => renderConfig("staging", '{"name":"x"} /* unterminated', env)).toThrow(
+      /block comment is unterminated/,
+    );
+    expect(() => renderConfig("staging", '{"name":"unterminated}', env)).toThrow(
+      /string is unterminated/,
+    );
+  });
+
+  test("does not support trailing commas in the JSON+comments subset", () => {
+    const env = {
+      STAGING_KV_ID: SYNTHETIC.STAGING_KV_ID,
+      STAGING_D1_ID: SYNTHETIC.STAGING_D1_ID,
+    };
+    expect(() => renderConfig("staging", '{"name":"x",}', env)).toThrow();
+  });
+
+  test("rejects --out paths outside the repository root", () => {
+    const outside = join(tmpdir(), `render-wrangler-outside-${process.pid}.jsonc`);
+    rmSync(outside, { force: true });
+    const proc = Bun.spawnSync(
+      ["bun", SCRIPT, "--env", "staging", "--out", outside],
+      {
+        cwd: REPO_ROOT,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...baseEnv(),
+          STAGING_KV_ID: SYNTHETIC.STAGING_KV_ID,
+          STAGING_D1_ID: SYNTHETIC.STAGING_D1_ID,
+        },
+      },
+    );
+    expect(proc.exitCode, proc.stderr.toString()).not.toBe(0);
+    expect(proc.stdout.toString() + proc.stderr.toString()).toContain(
+      "--out must resolve inside the repository root",
+    );
+    expect(existsSync(outside)).toBe(false);
+
+    const escape = `../render-wrangler-escape-${process.pid}.jsonc`;
+    const relative = Bun.spawnSync(
+      ["bun", SCRIPT, "--env", "staging", "--out", escape],
+      {
+        cwd: REPO_ROOT,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...baseEnv(),
+          STAGING_KV_ID: SYNTHETIC.STAGING_KV_ID,
+          STAGING_D1_ID: SYNTHETIC.STAGING_D1_ID,
+        },
+      },
+    );
+    expect(relative.exitCode, relative.stderr.toString()).not.toBe(0);
+    expect(relative.stdout.toString() + relative.stderr.toString()).toContain(
+      "--out must resolve inside the repository root",
+    );
+    expect(existsSync(join(REPO_ROOT, escape))).toBe(false);
+    rmSync(outside, { force: true });
+    rmSync(join(REPO_ROOT, escape), { force: true });
   });
 });
