@@ -1867,6 +1867,72 @@ describe("the bounded incomplete-settlement lane", () => {
     );
     expect(settlementRow(db, FRESH)).toMatchObject({ settled_ms: expect.any(Number), settlement_dead_letter: null });
   });
+
+  test("a charged closed-set failure completed by reconciliation refunds once", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedIncomplete(db, FRESH, payload, '["failure-row"]');
+    const executionToken = `usage-attempt:${FRESH}`;
+    const lotId = `lot-reconcile-${FRESH}`;
+    const at = new Date().toISOString();
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures (
+           id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id
+         ) VALUES (?, ?, ?, ?, ?, ?, 'pipeline', 'replay', 'review.output.invalid', ?)`,
+      )
+      .run(FRESH, payload.installation_id, payload.owner, payload.repo, payload.pr_number, payload.head_sha, FRESH);
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+         VALUES (?, 1, ?, 'default', ?, 10, 'shared', NULL)`,
+      )
+      .run(`review-${FRESH}`, executionToken, at);
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES (?, 'default', 'comp', 1000000, 1000000, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(lotId, at);
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_entries (
+           id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
+           execution_token, created_at
+         ) VALUES (?, 'default', ?, 'consume', -25000, ?, 1, ?, ?)`,
+      )
+      .run(`consume:${executionToken}:${lotId}`, lotId, `review-${FRESH}`, executionToken, at);
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+    const refundLotId = `refund:${executionToken}`;
+    expect(
+      db.raw
+        .prepare(`SELECT kind, amount_micros FROM billing_credit_entries WHERE id = ?`)
+        .get(refundLotId),
+    ).toEqual({ kind: "grant", amount_micros: 25_000 });
+    expect(
+      db.raw
+        .prepare(`SELECT COUNT(*) AS n FROM billing_credit_entries WHERE id = ?`)
+        .get(refundLotId),
+    ).toEqual({ n: 1 });
+
+    // A second reconciliation pass is idempotent.
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW + 60_000);
+    expect(
+      db.raw
+        .prepare(`SELECT COUNT(*) AS n FROM billing_credit_entries WHERE id = ?`)
+        .get(refundLotId),
+    ).toEqual({ n: 1 });
+    expect(
+      db.raw
+        .prepare(`SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`)
+        .get(refundLotId),
+    ).toEqual({ n: 1 });
+  });
 });
 
 describe("a rejection is not an observation", () => {
@@ -5884,5 +5950,168 @@ describe("the persisted-adoption lane and preempted attempts", () => {
         FAILURE_SUMMARIES["review.superseded.preempted"],
       );
     expect(await selected()).toEqual([]);
+  });
+});
+
+describe("platform-fault settlement auto-refund", () => {
+  async function launchedAttempt(db: TestD1): Promise<void> {
+    const now = Date.now();
+    expect(await claimReviewAttempt(db as never, ATTEMPT_ID, now, null)).toBe("claimed");
+    expect(await claimReviewLaunch(db as never, ATTEMPT_ID, now)).toEqual({ ok: true });
+  }
+
+  function seedChargedExecution(db: TestD1, amountMicros: number): string {
+    const executionToken = `usage-attempt:${ATTEMPT_ID}`;
+    const reviewId = `review-${ATTEMPT_ID}`;
+    const lotId = `lot-charged-${ATTEMPT_ID}`;
+    const at = new Date().toISOString();
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+         VALUES (?, 1, ?, 'default', ?, 10, 'shared', NULL)`,
+      )
+      .run(reviewId, executionToken, at);
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES (?, 'default', 'comp', 1000000, 1000000, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(lotId, at);
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_entries (
+           id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
+           execution_token, created_at
+         ) VALUES (?, 'default', ?, 'consume', ?, ?, 1, ?, ?)`,
+      )
+      .run(`consume:${executionToken}:${lotId}`, lotId, -amountMicros, reviewId, executionToken, at);
+    return executionToken;
+  }
+
+  function countOf(db: TestD1, sql: string, ...binds: string[]): number {
+    const row = db.raw.prepare(sql).get(...binds) as { n: number } | null;
+    return row?.n ?? 0;
+  }
+
+  test("a charged runner budget stop refunds once across settlement replay", async () => {
+    const db = await createSeededTestD1();
+    const ref = makeRef(makePayload());
+    await launchedAttempt(db);
+    const executionToken = seedChargedExecution(db, 25_000);
+    const deps = await makeDeps(db);
+    const phase = {
+      class: "budget",
+      phase: "review",
+      stage: "runner",
+      headSha: null,
+      runnerReturned: true,
+      message: "runner budget exhausted",
+      window: "runner",
+      outcome: {
+        kind: "budget-exhausted",
+        cause: "runner-deadline",
+        tier: "default",
+        budgetWindow: "runner",
+        limitedBy: "tier-ceiling",
+        budgetMs: 600_000,
+        seatsDispatched: 1,
+        seatsStopped: 1,
+        changedLines: null,
+      },
+      sendAttemptPublicationId: null,
+    } as const;
+
+    expect((await settleAttemptFailure(deps, ref, phase, null)).kind).toBe("budget-exhausted");
+    const lotId = `refund:${executionToken}`;
+    expect(
+      db.raw
+        .prepare(
+          `SELECT workspace_id, source, granted_micros, remaining_micros, expires_at
+             FROM billing_credit_lots WHERE id = ?`,
+        )
+        .get(lotId),
+    ).toEqual({
+      workspace_id: "default",
+      source: "comp",
+      granted_micros: 25_000,
+      remaining_micros: 25_000,
+      expires_at: null,
+    });
+    expect(
+      db.raw
+        .prepare(`SELECT kind, amount_micros, lot_id FROM billing_credit_entries WHERE id = ?`)
+        .get(lotId),
+    ).toEqual({ kind: "grant", amount_micros: 25_000, lot_id: lotId });
+
+    // A settlement replay and a reconciliation pass append no second refund.
+    expect((await settleAttemptFailure(deps, ref, phase, null)).kind).toBe("budget-exhausted");
+    expect(countOf(db, `SELECT COUNT(*) AS n FROM billing_credit_entries WHERE id = ?`, lotId)).toBe(1);
+    expect(countOf(db, `SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`, lotId)).toBe(1);
+  });
+
+  test("a charged classified failure refunds when it published nothing", async () => {
+    const db = await createSeededTestD1();
+    const ref = makeRef(makePayload());
+    await launchedAttempt(db);
+    const executionToken = seedChargedExecution(db, 25_000);
+    const deps = await makeDeps(db);
+    const phase = {
+      class: "failure",
+      phase: "review",
+      stage: "pipeline",
+      headSha: null,
+      runnerReturned: true,
+      message: "the review output could not be read",
+      code: "review.output.invalid",
+      sendAttemptPublicationId: null,
+    } as const;
+
+    expect(await settleAttemptFailure(deps, ref, phase, null)).toEqual({ kind: "ok" });
+    const lotId = `refund:${executionToken}`;
+    expect(
+      db.raw
+        .prepare(`SELECT kind, amount_micros FROM billing_credit_entries WHERE id = ?`)
+        .get(lotId),
+    ).toEqual({ kind: "grant", amount_micros: 25_000 });
+  });
+
+  test("a charged failure with a durable publication is not refunded", async () => {
+    const db = await createSeededTestD1();
+    const ref = makeRef(makePayload());
+    await launchedAttempt(db);
+    const executionToken = seedChargedExecution(db, 25_000);
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, created_ms, updated_ms)
+         VALUES ('pub-attempt-refund', ?, 123, ?, ?, ?, ?, 'review', 'prepared', ?, 1000, 1000)`,
+      )
+      .run(
+        TEST_APP_ID,
+        TEST_OWNER,
+        TEST_REPO,
+        TEST_PR_NUMBER,
+        SHA,
+        JSON.stringify({ admittedAttemptId: ATTEMPT_ID }),
+      );
+    const deps = await makeDeps(db);
+    const phase = {
+      class: "failure",
+      phase: "review",
+      stage: "pipeline",
+      headSha: null,
+      runnerReturned: true,
+      message: "the review output could not be read",
+      code: "review.output.invalid",
+      sendAttemptPublicationId: null,
+    } as const;
+
+    expect(await settleAttemptFailure(deps, ref, phase, null)).toEqual({ kind: "ok" });
+    const lotId = `refund:${executionToken}`;
+    expect(countOf(db, `SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`, lotId)).toBe(0);
+    expect(countOf(db, `SELECT COUNT(*) AS n FROM billing_credit_entries WHERE id = ?`, lotId)).toBe(0);
   });
 });

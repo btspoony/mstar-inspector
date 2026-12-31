@@ -4,6 +4,8 @@ import { FAILURE_SUMMARIES, REVIEW_HALT_CODES } from "../../src/contracts/failur
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { settlePreemptedAttempt } from "../../src/pipeline/preempted-settlement";
+import { refundPlatformFaultExecution } from "../../src/store/billing-refund";
+import { readCreditBalance } from "../../src/store/billing-credits";
 
 const ATTEMPT = "attempt-preempted-1";
 const TARGET = "target-preempted";
@@ -48,6 +50,39 @@ function seedLaunch(db: TestD1, state: "launched" | "provisioned"): void {
 function rowCount(db: TestD1, table: "review_failures" | "review_token_usage"): number {
   const row = db.raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number } | null;
   return row?.n ?? 0;
+}
+
+function countOf(db: TestD1, sql: string, ...binds: string[]): number {
+  const row = db.raw.prepare(sql).get(...binds) as { n: number } | null;
+  return row?.n ?? 0;
+}
+
+function seedChargedExecution(db: TestD1, executionToken: string, amountMicros: number): void {
+  const at = new Date().toISOString();
+  const reviewId = `review-${executionToken}`;
+  const lotId = `lot-charged-${executionToken}`;
+  db.raw
+    .prepare(
+      `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+       VALUES (?, 1, ?, 'default', ?, 10, 'shared', NULL)`,
+    )
+    .run(reviewId, executionToken, at);
+  db.raw
+    .prepare(
+      `INSERT INTO billing_credit_lots (
+         id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+         sequence, catalog_version_id, source_ref, created_at
+       ) VALUES (?, 'default', 'comp', 1000000, 1000000, NULL, 1, NULL, NULL, ?)`,
+    )
+    .run(lotId, at);
+  db.raw
+    .prepare(
+      `INSERT INTO billing_credit_entries (
+         id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
+         execution_token, created_at
+       ) VALUES (?, 'default', ?, 'consume', ?, ?, 1, ?, ?)`,
+    )
+    .run(`consume:${executionToken}:${lotId}`, lotId, -amountMicros, reviewId, executionToken, at);
 }
 
 describe("settlePreemptedAttempt", () => {
@@ -339,5 +374,91 @@ describe("settlePreemptedAttempt", () => {
       message: FAILURE_SUMMARIES["review.superseded.preempted"],
     });
     expect(REVIEW_HALT_CODES).toContain("review.superseded.preempted");
+  });
+
+  test("a charged watchdog stop refunds its consumed Credits exactly once", async () => {
+    const db = freshDb();
+    seedLaunch(db, "launched");
+    const executionToken = `usage-attempt:${ATTEMPT}`;
+    seedChargedExecution(db, executionToken, 25_000);
+
+    const result = await settlePreemptedAttempt(
+      db,
+      {
+        attemptId: ATTEMPT,
+        payload: PAYLOAD,
+        workspaceId: WORKSPACE,
+        tokenUsage: null,
+        launchNonce: NONCE,
+        mode: "forced-kill",
+        code: "review.runner.unresponsive",
+      },
+      NOW_MS,
+    );
+
+    expect(result).toEqual({ kind: "settled", usageRows: 0 });
+    const lotId = `refund:${executionToken}`;
+    expect(
+      db.raw
+        .query(
+          `SELECT workspace_id, source, granted_micros, remaining_micros, expires_at
+             FROM billing_credit_lots WHERE id = ?`,
+        )
+        .get(lotId),
+    ).toEqual({
+      workspace_id: "default",
+      source: "comp",
+      granted_micros: 25_000,
+      remaining_micros: 25_000,
+      expires_at: null,
+    });
+    expect(
+      db.raw
+        .query(`SELECT workspace_id, lot_id, kind, amount_micros FROM billing_credit_entries WHERE id = ?`)
+        .get(lotId),
+    ).toEqual({
+      workspace_id: "default",
+      lot_id: lotId,
+      kind: "grant",
+      amount_micros: 25_000,
+    });
+    expect((await readCreditBalance(db, "default", new Date())).availableMicros).toBe(1_000_000);
+
+    // A recovery pass or duplicate settlement call is at-most-once.
+    expect(
+      await refundPlatformFaultExecution(db, {
+        attemptId: ATTEMPT,
+        failureCode: "review.runner.unresponsive",
+      }),
+    ).toEqual({ kind: "noop", reason: "already-refunded" });
+    expect(countOf(db, `SELECT COUNT(*) AS n FROM billing_credit_entries WHERE id = ?`, lotId)).toBe(1);
+    expect(countOf(db, `SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`, lotId)).toBe(1);
+  });
+
+  test("a charged supersession is not auto-refunded", async () => {
+    const db = freshDb();
+    seedLaunch(db, "launched");
+    const executionToken = `usage-attempt:${ATTEMPT}`;
+    seedChargedExecution(db, executionToken, 25_000);
+
+    const result = await settlePreemptedAttempt(
+      db,
+      {
+        attemptId: ATTEMPT,
+        payload: PAYLOAD,
+        workspaceId: WORKSPACE,
+        tokenUsage: null,
+        launchNonce: NONCE,
+        mode: "forced-kill",
+        code: "review.superseded.preempted",
+      },
+      NOW_MS,
+    );
+
+    expect(result).toEqual({ kind: "settled", usageRows: 0 });
+    expect(
+      db.raw.query(`SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`).get(`refund:${executionToken}`),
+    ).toEqual({ n: 0 });
+    expect((await readCreditBalance(db, "default", new Date())).availableMicros).toBe(975_000);
   });
 });

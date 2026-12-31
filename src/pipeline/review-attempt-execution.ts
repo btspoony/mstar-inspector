@@ -66,6 +66,7 @@ import {
   type ReviewFailureInput,
 } from "../store/failure-store";
 import { terminalSettlementStatements } from "../store/token-usage-store";
+import { refundPlatformFaultExecution } from "../store/billing-refund";
 import {
   hasUsageEventForAttempt,
   hasUsageEventForExecutionToken,
@@ -277,6 +278,7 @@ import { isCiStatus, type CiStatus } from "../../packages/shared/src/runtime";
 import { ciStatusTimeoutMs } from "./ci-status";
 import {
   FAILURE_SUMMARIES,
+  isAutoRefundFailureCode,
   REVIEW_HALT_CODES,
   type FailureCode,
 } from "../contracts/failure-codes";
@@ -9830,6 +9832,23 @@ export type SettlementConclusion = {
   failureRowInserted?: boolean;
 };
 
+async function refundRecordedPlatformFault(deps: ProcessDeps, attemptId: string): Promise<void> {
+  const db = deps.env.DB as unknown as D1Like;
+  const row = await db
+    .prepare(
+      `SELECT error_code FROM review_failures
+        WHERE id = ?1
+           OR (track_id = ?1 AND stage NOT IN ('recheck', 'usage', 'rate-limit')
+               AND substr(id, 1, length(?1) + 1) <> (?1 || ':'))
+        ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END
+        LIMIT 1`,
+    )
+    .bind(attemptId)
+    .first<{ error_code: string | null }>();
+  if (row === null || !isAutoRefundFailureCode(row.error_code)) return;
+  await refundPlatformFaultExecution(db, { attemptId, failureCode: row.error_code });
+}
+
 export async function settleAttemptFailure(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -10426,6 +10445,7 @@ async function settleAttemptFailureCore(
       return done({ kind: "unknown" });
     }
     await recordUnresolvedHeadDebt(deps, ref, failure);
+    await refundPlatformFaultExecution(deps.env.DB as unknown as D1Like, { attemptId, failureCode: code });
     await check?.terminalize(null, "budget-exhausted", undefined, budgetOutcome);
     await markSettled(["failure-row"]);
     await releaseManualRerunClaimForPayload(deps.env.DB, payload, "failed", deps.log);
@@ -10537,6 +10557,9 @@ async function settleAttemptFailureCore(
       durableOutcome = landed.inserted;
       failureRowInserted = landed.inserted;
       if (!landed.inserted) {
+        // A pre-existing row may still owe its idempotent refund; a row that
+        // never landed has no settled code and the lookup is a no-op.
+        await refundRecordedPlatformFault(deps, attemptId);
         // The guard lost: no failure effect, no Check conclusion, no release.
         return { outcome: { kind: "unknown" }, errorClass: sanitizedErrorClass ?? null, failureRowInserted: false };
       }
@@ -10589,6 +10612,9 @@ async function settleAttemptFailureCore(
     return done({ kind: "unknown" });
   }
   await recordUnresolvedHeadDebt(deps, ref, failure);
+  if (durableOutcome) {
+    await refundPlatformFaultExecution(deps.env.DB as unknown as D1Like, { attemptId, failureCode: code });
+  }
   // The Check carries the PUBLISHABLE half — phase, stage, class, attempt —
   // never the runner-controlled message body the row keeps for the operator.
   const failureDetail =

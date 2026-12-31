@@ -1,5 +1,9 @@
 import type { D1Database, D1PreparedStatement, D1Result, KVNamespace, Queue } from "@cloudflare/workers-types";
-import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
+import {
+  FAILURE_SUMMARIES,
+  isAutoRefundFailureCode,
+  type FailureCode,
+} from "../contracts/failure-codes";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import type { createProcessDeps } from "./consumer";
 import { getLostReplySettleMs, getReconcileSettings } from "../dashboard/runtime-config-store";
@@ -90,7 +94,8 @@ import {
   type AttemptObservation,
   type SettlementEffect,
 } from "../store/review-route-store";
-import type { D1StatementLike } from "../store/types";
+import type { D1Like, D1StatementLike } from "../store/types";
+import { refundPlatformFaultExecution } from "../store/billing-refund";
 import { appendAttemptEvents } from "../store/attempt-log-store";
 import { EVENT_WRITE_WAIT_MS } from "../contracts/log-event";
 
@@ -339,6 +344,30 @@ async function settlementFailureInput(
  * selection and its insert must still be described. It is a GATE — a failed read
  * throws, the row is not written, and the lane retries.
  */
+async function refundSettledPlatformFault(
+  env: ReviewRouteEnv,
+  attemptId: string,
+  knownCode: FailureCode | string | null,
+): Promise<void> {
+  let code = knownCode;
+  if (code === null) {
+    const row = await env.DB
+      .prepare(
+        `SELECT error_code FROM review_failures
+          WHERE id = ?1
+             OR (track_id = ?1 AND stage NOT IN ('recheck', 'usage', 'rate-limit')
+                 AND substr(id, 1, length(?1) + 1) <> (?1 || ':'))
+          ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END
+          LIMIT 1`,
+      )
+      .bind(attemptId)
+      .first<{ error_code: string | null }>();
+    code = row?.error_code ?? null;
+  }
+  if (!isAutoRefundFailureCode(code)) return;
+  await refundPlatformFaultExecution(env.DB as unknown as D1Like, { attemptId, failureCode: code });
+}
+
 async function landSettlementEffects(
   env: ReviewRouteEnv,
   handoff: AttemptHandoff,
@@ -363,13 +392,16 @@ async function landSettlementEffects(
 ): Promise<boolean> {
   const finalizeRecheck = await ensureRecheckAccounting(env, handoff, nowMs, replayEligible);
   let owned = created === true;
+  let recordedFailure: ReviewFailureInput | null = null;
+  let recordedOwned = false;
   if (!landed.has("failure-row")) {
+    recordedFailure = await settlementFailureInput(env, handoff, detail, failure);
     const recorded = await landFailureEffect(
       env.DB,
       {
         attemptId: handoff.attemptId,
         landed: [...landed],
-        failure: await settlementFailureInput(env, handoff, detail, failure),
+        failure: recordedFailure,
         replayEligible,
       },
       nowMs,
@@ -380,8 +412,14 @@ async function landSettlementEffects(
     // record that does not exist (F-005).
     if (!recorded.landed) return false;
     owned = recorded.owned;
+    recordedOwned = recorded.owned;
     landed.add("failure-row");
   }
+  await refundSettledPlatformFault(
+    env,
+    handoff.attemptId,
+    recordedOwned ? (recordedFailure?.code ?? null) : null,
+  );
   if (!landed.has("claim-stamp") && handoff.payload.head_sha) {
     // The delivery's OWN abandonment, never the head-wide claim key: KV has no
     // compare-and-set, so a delayed pass writing the shared key could overwrite a
@@ -812,17 +850,20 @@ async function settleUnusableAdoption(
   nowMs: number,
   fault: string,
 ): Promise<void> {
+  const failure = await settlementFailureInput(
+    env,
+    handoff,
+    `the adoption input is unusable after the attempt's deadline (${fault})`,
+    { code: "review.publish.deadline_spent" },
+  );
   const landed = await landAdoptionExpiryFailure(env.DB, {
     attemptId: handoff.attemptId,
-    failure: await settlementFailureInput(
-      env,
-      handoff,
-      `the adoption input is unusable after the attempt's deadline (${fault})`,
-      { code: "review.publish.deadline_spent" },
-    ),
+    failure,
     expectedNextAttemptMs: claimToken,
     nowMs,
   });
+  // Only an existing settled record may refund; a lost guard writes nothing.
+  await refundSettledPlatformFault(env, handoff.attemptId, null);
   emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
     lane: "adoption",
     landed: landed.inserted ? ["failure-row"] : [],
