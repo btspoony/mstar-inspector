@@ -159,12 +159,10 @@ describe("the deleted bot-configuration paths answer 404 (never aliased)", () =>
 });
 
 describe("the new bot routes resolve the intended entity", () => {
-  test("GET /api/review-bots/:botId/settings resolves the bot", async () => {
+  test("the dead GET /api/review-bots/:botId/settings route answers 404", async () => {
     const { db } = await world();
     const res = await req(db, "GET", "default/api/review-bots/bot-own-uuid/settings", "dana");
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { app: { id: string } };
-    expect(body.app.id).toBe("bot-own-uuid");
+    expect(res.status).toBe(404);
   });
 
   test("GET /api/review-bots/:botId/bot resolves the bot with an empty mount list", async () => {
@@ -184,14 +182,27 @@ describe("the new bot routes resolve the intended entity", () => {
   });
 });
 
+describe("the workspace audit route remains registered and serves", () => {
+  test("GET /api/audit answers 200 with an events array", async () => {
+    const { db } = await world();
+    const res = await req(db, "GET", "default/api/audit", "dana");
+    expect(res.status).toBe(200);
+    const body: unknown = await res.json();
+    if (body === null || typeof body !== "object" || !("events" in body)) {
+      throw new Error("audit response has no events field");
+    }
+    expect(Array.isArray(body.events)).toBe(true);
+  });
+});
+
 describe("the id boundary refuses the wrong shape (F1)", () => {
   test("a numeric bot id is refused on the bot route", async () => {
     const { db } = await world();
     // 9201 IS a live numeric GitHub App id in this world — exactly the
     // collision F1 forbids. The bot route must never resolve it.
-    const res = await req(db, "GET", "default/api/review-bots/9201/settings", "dana");
+    const res = await req(db, "GET", "default/api/review-bots/9201/bot", "dana");
     expect(res.status).toBe(404);
-    expect(await res.text()).toBe("unknown app");
+    expect(await res.json()).toEqual({ error: "unknown app" });
   });
 
   test("a non-numeric segment is refused on the App route", async () => {
@@ -204,9 +215,9 @@ describe("the id boundary refuses the wrong shape (F1)", () => {
 describe("foreign-workspace authorization (F2)", () => {
   test("a bot owned by another workspace is refused", async () => {
     const { db } = await world();
-    const res = await req(db, "GET", "default/api/review-bots/bot-foreign-uuid/settings", "dana");
+    const res = await req(db, "GET", "default/api/review-bots/bot-foreign-uuid/bot", "dana");
     expect(res.status).toBe(404);
-    expect(await res.text()).toBe("unknown app");
+    expect(await res.json()).toEqual({ error: "unknown app" });
   });
 });
 
@@ -216,8 +227,10 @@ describe("route registration pins", () => {
       APP_ROUTES.some((row: { method: string; path: string }) => row.method === method && row.path === path);
     expect(has("patch", "/api/apps/:appId/scope")).toBe(true);
     expect(has("patch", "/api/review-bots/:botId/scope")).toBe(true);
-    expect(has("get", "/api/review-bots/:botId/settings")).toBe(true);
+    expect(has("get", "/api/review-bots/:botId/bot")).toBe(true);
+    expect(has("get", "/api/review-bots/:botId/settings")).toBe(false);
     expect(has("get", "/api/apps/:appId/deliveries")).toBe(true);
+    expect(has("get", "/api/audit")).toBe(true);
   });
 
   test("the operator console registers the distinct bot-scope route", () => {
