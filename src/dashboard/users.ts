@@ -220,9 +220,14 @@ async function removeUser(db: DashboardD1, id: string, removedBy: string | null)
     db
       .prepare(`DELETE FROM workspace_members WHERE user_id = ? AND ${SOLE_OWNER_GUARD}`)
       .bind(id, id),
+    // Rollback-only artifact (migration 0131, runtime-unused since 0168) whose
+    // claimed_by FK would otherwise block the users-row delete.
+    db
+      .prepare(`DELETE FROM installation_repo_claims WHERE claimed_by = ? AND ${SOLE_OWNER_GUARD}`)
+      .bind(id, id),
     db.prepare(`DELETE FROM users WHERE id = ? AND ${SOLE_OWNER_GUARD}`).bind(id, id),
   ]);
-  return results[3]!.meta.changes > 0;
+  return results[4]!.meta.changes > 0;
 }
 
 /**

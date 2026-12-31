@@ -103,7 +103,8 @@ forbidden.
   removal: records the login in `removed_logins` (`removed_by` = the acting
   operator), writes one `platform_audit_events` row (`action = 'user.removed'`,
   target `user`, `actor_login` = the acting operator, detail `{login, role}`),
-  and deletes the user's workspace memberships and `users` row in one `batch`.
+  and deletes the user's workspace memberships, legacy rollback-only
+  `installation_repo_claims` rows (`claimed_by`) and `users` row in one `batch`.
   Unknown login → `404 user_not_found`; removing oneself →
   `400 self_removal_forbidden`; a sole owner of any live workspace →
   `409 user_removal_refused` with zero writes.

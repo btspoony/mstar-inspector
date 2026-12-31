@@ -63,6 +63,32 @@ function membershipCount(db: TestD1, userId: string): number {
   return row.n;
 }
 
+/** Seed a legacy rollback-only repo claim whose claimed_by FK names `userId`. */
+function seedLegacyRepoClaim(db: TestD1, userId: string): void {
+  db.raw
+    .prepare(
+      `INSERT INTO github_apps
+         (id, github_app_id, name, private_key_enc, webhook_secret_enc, created_by,
+          status, deleted_at, created_at, updated_at)
+       VALUES ('app-legacy', 1234, 'legacy', 'enc', 'enc', 'tester', 'active', NULL, ?, ?)`,
+    )
+    .run(NOW, NOW);
+  db.raw
+    .prepare(
+      `INSERT INTO installation_repo_claims
+         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+       VALUES ('app-legacy', 123, 456, 'ws-1', 'acme', 'widgets', ?, ?)`,
+    )
+    .run(userId, NOW);
+}
+
+function legacyRepoClaimCount(db: TestD1): number {
+  const row = db.raw
+    .query("SELECT COUNT(*) AS n FROM installation_repo_claims")
+    .get() as { n: number };
+  return row.n;
+}
+
 describe("DELETE /_internal_admin/api/users/:login", () => {
   test("an operator removal tombstones the login, drops memberships and the users row, and denies sign-in", async () => {
     const db = await fixture();
@@ -72,6 +98,8 @@ describe("DELETE /_internal_admin/api/users/:login", () => {
         "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES ('ws-1', ?, 'member', ?)",
       )
       .run(target.id, NOW);
+    seedLegacyRepoClaim(db, target.id);
+    expect(legacyRepoClaimCount(db)).toBe(1);
 
     const res = await removeUser(db, "target");
     expect(res.status).toBe(200);
@@ -107,6 +135,9 @@ describe("DELETE /_internal_admin/api/users/:login", () => {
       target_id: target.id,
     });
     expect(JSON.parse(audits[0]!.detail_json)).toEqual({ login: "Target", role: "member" });
+    // The legacy rollback-only claim row is removed before the users delete,
+    // so its claimed_by FK cannot roll the whole removal batch back.
+    expect(legacyRepoClaimCount(db)).toBe(0);
   });
 
   test("refuses a sole workspace owner with zero writes", async () => {
@@ -117,6 +148,7 @@ describe("DELETE /_internal_admin/api/users/:login", () => {
         "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES ('ws-1', ?, 'owner', ?)",
       )
       .run(owner.id, NOW);
+    seedLegacyRepoClaim(db, owner.id);
 
     const res = await removeUser(db, "soloowner");
     expect(res.status).toBe(409);
@@ -124,6 +156,7 @@ describe("DELETE /_internal_admin/api/users/:login", () => {
     expect((await getUserByLogin(db, "SoloOwner"))?.id).toBe(owner.id);
     expect(membershipCount(db, owner.id)).toBe(1);
     expect(await isLoginRemoved(db, "SoloOwner")).toBe(false);
+    expect(legacyRepoClaimCount(db)).toBe(1);
     expect(db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get()).toEqual({ n: 0 });
   });
 
