@@ -103,15 +103,25 @@ function seedPublication(
   attemptId: string,
   phase: string,
   payload: Record<string, string>,
+  options: { dispatchState?: string; proofJson?: string | null } = {},
 ): void {
   db.raw
     .prepare(
       `INSERT INTO review_publications (
          id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
-         payload_json, created_ms, updated_ms
-       ) VALUES (?, 'bot-refund', 123, 'acme', 'widgets', 42, ?, 'review', ?, ?, ?, ?)`,
+         payload_json, proof_json, dispatch_state, created_ms, updated_ms
+       ) VALUES (?, 'bot-refund', 123, 'acme', 'widgets', 42, ?, 'review', ?, ?, ?, ?, ?, ?)`,
     )
-    .run(`pub-${attemptId}`, "a".repeat(40), phase, JSON.stringify(payload), Date.now(), Date.now());
+    .run(
+      `pub-${attemptId}-${phase}-${options.dispatchState ?? "default"}`,
+      "a".repeat(40),
+      phase,
+      JSON.stringify(payload),
+      options.proofJson ?? null,
+      options.dispatchState ?? "unknown",
+      Date.now(),
+      Date.now(),
+    );
 }
 
 describe("auto-refund closed set", () => {
@@ -225,15 +235,33 @@ describe("auto-refund closed set", () => {
     });
   }
 
-  test("an attempt with a durable publication is not refunded", async () => {
-    for (const [phase, payload] of [
-      ["failed", { admittedAttemptId: "attempt-published" }],
-      ["prepared", { attemptId: "attempt-published" }],
-    ] as const) {
+  test("an attempt with a durable or still-sendable publication is not refunded", async () => {
+    const scenarios: Array<{
+      phase: string;
+      payload: Record<string, string>;
+      dispatchState: string;
+      proofJson?: string;
+    }> = [
+      { phase: "confirmed", payload: { admittedAttemptId: "attempt-published" }, dispatchState: "completed" },
+      { phase: "applied", payload: { attemptId: "attempt-published" }, dispatchState: "completed" },
+      { phase: "prepared", payload: { admittedAttemptId: "attempt-published" }, dispatchState: "unknown" },
+      { phase: "sending", payload: { admittedAttemptId: "attempt-published" }, dispatchState: "possibly-sent" },
+      { phase: "unknown", payload: { admittedAttemptId: "attempt-published" }, dispatchState: "timeout" },
+      {
+        phase: "failed",
+        payload: { admittedAttemptId: "attempt-published" },
+        dispatchState: "unknown",
+        proofJson: '{"publicationId":"pub-proof"}',
+      },
+    ];
+    for (const scenario of scenarios) {
       const { db, attemptId, executionToken, now } = await chargedAttempt({
         attemptId: "attempt-published",
       });
-      seedPublication(db, attemptId, phase, payload);
+      seedPublication(db, attemptId, scenario.phase, scenario.payload, {
+        dispatchState: scenario.dispatchState,
+        proofJson: scenario.proofJson ?? null,
+      });
       const before = await readCreditBalance(db, WORKSPACE, now);
       const result = await refundPlatformFaultExecution(db, {
         attemptId,
@@ -244,6 +272,56 @@ describe("auto-refund closed set", () => {
       expect(refundRows(db, executionToken)).toEqual({ lots: [], entries: [] });
       expect(await readCreditBalance(db, WORKSPACE, now)).toEqual(before);
     }
+  });
+
+  test("a failed, superseded or proven zero-dispatch publication row does not block a refund", async () => {
+    const scenarios = [
+      { phase: "failed", dispatchState: "zero-dispatch" },
+      { phase: "failed", dispatchState: "unknown" },
+      { phase: "superseded", dispatchState: "unknown" },
+      { phase: "prepared", dispatchState: "zero-dispatch" },
+      { phase: "sending", dispatchState: "zero-dispatch" },
+    ];
+    for (const scenario of scenarios) {
+      const { db, attemptId, executionToken, consumedMicros, now } = await chargedAttempt({
+        attemptId: "attempt-non-durable",
+      });
+      seedPublication(
+        db,
+        attemptId,
+        scenario.phase,
+        { admittedAttemptId: attemptId },
+        { dispatchState: scenario.dispatchState },
+      );
+      const result = await refundPlatformFaultExecution(db, {
+        attemptId,
+        failureCode: "review.output.invalid",
+        now,
+      });
+      expect(result).toMatchObject({ kind: "refunded", amountMicros: consumedMicros });
+      expect(refundRows(db, executionToken).entries).toHaveLength(1);
+    }
+  });
+
+  test("concurrent duplicate refund calls append exactly one refund", async () => {
+    const { db, attemptId, executionToken, consumedMicros, now } = await chargedAttempt({
+      attemptId: "attempt-concurrent",
+    });
+    const before = await readCreditBalance(db, WORKSPACE, now);
+    const results = await Promise.all([
+      refundPlatformFaultExecution(db, { attemptId, failureCode: "review.runner.unresponsive", now }),
+      refundPlatformFaultExecution(db, { attemptId, failureCode: "review.runner.unresponsive", now }),
+    ]);
+    expect(results.map((result) => result.kind).sort()).toEqual(["noop", "refunded"]);
+    expect(refundRows(db, executionToken).lots).toHaveLength(1);
+    expect(refundRows(db, executionToken).entries).toHaveLength(1);
+    expect((await readCreditBalance(db, WORKSPACE, now)).availableMicros).toBe(
+      before.availableMicros + consumedMicros,
+    );
+    expect(refundRows(db, executionToken).lots[0]).toMatchObject({
+      granted_micros: consumedMicros,
+      remaining_micros: consumedMicros,
+    });
   });
 
   test("an uncharged attempt and a zero-rate charge write no refund lot", async () => {

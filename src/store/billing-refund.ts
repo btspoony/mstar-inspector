@@ -64,13 +64,21 @@ export async function refundPlatformFaultExecution(
     throw new Error("platform fault refund needs an execution token");
   }
 
-  // Any publication row for this attempt — whatever its phase — is a durable
-  // deliverable and disqualifies the refund.
+  // A settled proof (`proof_json`) or a durable/already-published phase blocks
+  // the refund. A terminal `failed`/`superseded` journal concluded nothing to
+  // publish, and a proven `zero-dispatch` row never left the Worker — neither
+  // is a deliverable. A row still in `prepared`/`sending`/`unknown` without a
+  // zero-dispatch proof stays conservative: it might yet reach the PR.
   const published = await db
     .prepare(
-      `SELECT 1 AS present FROM review_publications
-        WHERE COALESCE(json_extract(payload_json, '$.admittedAttemptId'),
-                       json_extract(payload_json, '$.attemptId')) = ?1
+      `SELECT 1 AS present FROM review_publications p
+        WHERE COALESCE(json_extract(p.payload_json, '$.admittedAttemptId'),
+                       json_extract(p.payload_json, '$.attemptId')) = ?1
+          AND (
+            p.proof_json IS NOT NULL
+            OR p.phase IN ('confirmed', 'applied')
+            OR (p.phase NOT IN ('failed', 'superseded') AND p.dispatch_state <> 'zero-dispatch')
+          )
         LIMIT 1`,
     )
     .bind(input.attemptId)

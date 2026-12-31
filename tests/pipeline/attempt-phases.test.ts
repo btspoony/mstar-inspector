@@ -31,6 +31,7 @@ import { createConsumerHarness, failureRows, makePayload } from "../helpers/cons
 import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
+import { refundPlatformFaultExecution } from "../../src/store/billing-refund";
 import { decideConclusion } from "../../src/pipeline/checks";
 import {
   assertCustomProviderModelIds,
@@ -312,6 +313,34 @@ function replaceStoredInput(db: TestD1, text: string, attemptId = ATTEMPT_ID): v
     .get(attemptId) as { pointer: string | null } | null;
   if (row?.pointer == null) throw new Error("the attempt's input is not stored as an object");
   h.reviewInputBucket.seed(row.pointer, text);
+}
+
+function seedChargedConsume(db: TestD1, attemptId: string, amountMicros: number): void {
+  const at = new Date().toISOString();
+  const reviewId = `refund-review-${attemptId}`;
+  const lotId = `lot-charged-${attemptId}`;
+  db.raw
+    .prepare(
+      `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+       VALUES (?, 1, ?, 'default', ?, 10, 'shared', NULL)`,
+    )
+    .run(reviewId, `refund-fixture-usage-${attemptId}`, at);
+  db.raw
+    .prepare(
+      `INSERT INTO billing_credit_lots (
+         id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+         sequence, catalog_version_id, source_ref, created_at
+       ) VALUES (?, 'default', 'comp', 1000000, 1000000, NULL, 1, NULL, NULL, ?)`,
+    )
+    .run(lotId, at);
+  db.raw
+    .prepare(
+      `INSERT INTO billing_credit_entries (
+         id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
+         execution_token, created_at
+       ) VALUES (?, 'default', ?, 'consume', ?, ?, 1, ?, ?)`,
+    )
+    .run(`consume:usage-attempt:${attemptId}:${lotId}`, lotId, -amountMicros, reviewId, `usage-attempt:${attemptId}`, at);
 }
 
 function makeRef(payload: ReviewJobPayload): AttemptRef {
@@ -12140,6 +12169,125 @@ describe("the review-attempt log · branch matrix", () => {
       ]);
     });
 
+    test("a failed degraded publication with a failed journal row refunds a charged attempt once", async () => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = "not a verdict";
+      h.commenterState.preparedDegradedError = new PreparedSendRejected(
+        "degraded target no longer shows its expected version",
+      );
+      const ref = makeRef(payload);
+      const step = await prepareAttempt(deps, ref);
+      if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+      const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+      const { deps: reviewing } = await makeDeps({ db });
+      await reviewAttempt(reviewing, ref, prepared);
+      seedChargedConsume(db, ATTEMPT_ID, 25_000);
+
+      const { deps: collecting } = await makeDeps({ db });
+      const events: Promise<unknown>[] = [];
+      collecting.background = { waitUntil: (promise) => events.push(promise) };
+      await collectAttempt(collecting, ref, prepared);
+      await Promise.allSettled(events);
+
+      expect(
+        db.raw.prepare("SELECT phase, dispatch_state, proof_json FROM review_publications WHERE kind = 'degraded'").get(),
+      ).toEqual({ phase: "failed", dispatch_state: "zero-dispatch", proof_json: null });
+      expect(failureRows(db)).toEqual([
+        expect.objectContaining({
+          id: `${ATTEMPT_ID}:parse`,
+          track_id: ATTEMPT_ID,
+          stage: "parse",
+          error_code: "review.output.invalid",
+        }),
+      ]);
+      const lotId = `refund:usage-attempt:${ATTEMPT_ID}`;
+      expect(
+        db.raw
+          .prepare(
+            `SELECT workspace_id, source, granted_micros, remaining_micros, expires_at
+               FROM billing_credit_lots WHERE id = ?`,
+          )
+          .get(lotId),
+      ).toEqual({
+        workspace_id: "default",
+        source: "comp",
+        granted_micros: 25_000,
+        remaining_micros: 25_000,
+        expires_at: null,
+      });
+      expect(
+        db.raw
+          .prepare(`SELECT workspace_id, lot_id, kind, amount_micros FROM billing_credit_entries WHERE id = ?`)
+          .get(lotId),
+      ).toEqual({
+        workspace_id: "default",
+        lot_id: lotId,
+        kind: "grant",
+        amount_micros: 25_000,
+      });
+
+      // A replay or reconciliation retry appends no second refund.
+      expect(
+        await refundPlatformFaultExecution(db as never, {
+          attemptId: ATTEMPT_ID,
+          failureCode: "review.output.invalid",
+        }),
+      ).toEqual({ kind: "noop", reason: "already-refunded" });
+      expect(
+        db.raw.prepare(`SELECT COUNT(*) AS n FROM billing_credit_entries WHERE id = ?`).get(lotId),
+      ).toEqual({ n: 1 });
+    });
+
+    test("a confirmed degraded publication does not refund the charged attempt", async () => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = "not a verdict";
+      const ref = makeRef(payload);
+      const step = await prepareAttempt(deps, ref);
+      if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+      const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+      const { deps: reviewing } = await makeDeps({ db });
+      await reviewAttempt(reviewing, ref, prepared);
+      seedChargedConsume(db, ATTEMPT_ID, 25_000);
+
+      const { deps: collecting } = await makeDeps({ db });
+      const events: Promise<unknown>[] = [];
+      collecting.background = { waitUntil: (promise) => events.push(promise) };
+      expect(await collectAttempt(collecting, ref, prepared)).toEqual({
+        kind: "settled",
+        outcome: { kind: "degraded" },
+      });
+      await Promise.allSettled(events);
+
+      expect(
+        db.raw.prepare("SELECT phase, proof_json IS NOT NULL AS proved FROM review_publications WHERE kind = 'degraded'").get(),
+      ).toEqual({ phase: "applied", proved: 1 });
+      expect(failureRows(db)).toEqual([
+        expect.objectContaining({
+          id: `${ATTEMPT_ID}:parse`,
+          error_code: "review.output.degraded_published",
+        }),
+      ]);
+      expect(
+        db.raw
+          .prepare(`SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`)
+          .get(`refund:usage-attempt:${ATTEMPT_ID}`),
+      ).toEqual({ n: 0 });
+      expect(
+        db.raw
+          .prepare(
+            `SELECT COUNT(*) AS n FROM billing_credit_entries
+              WHERE execution_token = ? AND kind = 'grant'`,
+          )
+          .get(`usage-attempt:${ATTEMPT_ID}`),
+      ).toEqual({ n: 0 });
+    });
+
     test("a foreign terminal failed degraded journal settles the attempt as failed without superseding it", async () => {
       const { deps, db } = await makeDeps();
       const payload = makePayload();
@@ -12152,6 +12300,7 @@ describe("the review-attempt log · branch matrix", () => {
       const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
       const { deps: reviewing } = await makeDeps({ db });
       await reviewAttempt(reviewing, ref, prepared);
+      seedChargedConsume(db, ATTEMPT_ID, 25_000);
 
       // The foreign degraded journal is terminal and its owner's handoff is
       // still open: staging must leave it failed instead of superseding it.
@@ -12211,6 +12360,11 @@ describe("the review-attempt log · branch matrix", () => {
         .get() as { phase: string; payload_json: string };
       expect(row.phase).toBe("failed");
       expect(JSON.parse(row.payload_json).body).toBe("historical degraded body");
+      expect(
+        db.raw.prepare(`SELECT kind, amount_micros FROM billing_credit_entries WHERE id = ?`).get(
+          `refund:usage-attempt:${ATTEMPT_ID}`,
+        ),
+      ).toEqual({ kind: "grant", amount_micros: 25_000 });
     });
 
     test("a settlement-owned degradation stores settlement-owned", async () => {

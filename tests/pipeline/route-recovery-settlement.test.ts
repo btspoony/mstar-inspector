@@ -1933,6 +1933,67 @@ describe("the bounded incomplete-settlement lane", () => {
         .get(refundLotId),
     ).toEqual({ n: 1 });
   });
+
+  test("a parse-only review.output.invalid record completed by reconciliation refunds", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedIncomplete(db, FRESH, payload, '["failure-row"]');
+    const executionToken = `usage-attempt:${FRESH}`;
+    const lotId = `lot-reconcile-parse-${FRESH}`;
+    const at = new Date().toISOString();
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures (
+           id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id
+         ) VALUES (?, ?, ?, ?, ?, ?, 'parse', 'replay', 'review.output.invalid', ?)`,
+      )
+      .run(
+        `${FRESH}:parse`,
+        payload.installation_id,
+        payload.owner,
+        payload.repo,
+        payload.pr_number,
+        payload.head_sha,
+        FRESH,
+      );
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+         VALUES (?, 1, ?, 'default', ?, 10, 'shared', NULL)`,
+      )
+      .run(`review-parse-${FRESH}`, `refund-fixture-usage-${FRESH}`, at);
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES (?, 'default', 'comp', 1000000, 1000000, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(lotId, at);
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_entries (
+           id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
+           execution_token, created_at
+         ) VALUES (?, 'default', ?, 'consume', -25000, ?, 1, ?, ?)`,
+      )
+      .run(
+        `consume:${executionToken}:${lotId}`,
+        lotId,
+        `review-parse-${FRESH}`,
+        executionToken,
+        at,
+      );
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+    expect(
+      db.raw
+        .prepare(`SELECT kind, amount_micros FROM billing_credit_entries WHERE id = ?`)
+        .get(`refund:${executionToken}`),
+    ).toEqual({ kind: "grant", amount_micros: 25_000 });
+  });
 });
 
 describe("a rejection is not an observation", () => {

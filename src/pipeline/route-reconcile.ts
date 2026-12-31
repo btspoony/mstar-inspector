@@ -355,8 +355,7 @@ async function refundSettledPlatformFault(
       .prepare(
         `SELECT error_code FROM review_failures
           WHERE id = ?1
-             OR (track_id = ?1 AND stage NOT IN ('recheck', 'usage', 'rate-limit')
-                 AND substr(id, 1, length(?1) + 1) <> (?1 || ':'))
+             OR (track_id = ?1 AND stage NOT IN ('recheck', 'usage', 'rate-limit'))
           ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END
           LIMIT 1`,
       )

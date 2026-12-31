@@ -6999,6 +6999,10 @@ async function collectPhase(
         });
         const foreign = await readPublication(deps.env.DB, degradedOutcome.foreignPublicationId).catch(() => null);
         if (foreign !== null && (foreign.phase === "failed" || foreign.phase === "superseded")) {
+          await refundPlatformFaultExecution(deps.env.DB as unknown as D1Like, {
+            attemptId,
+            failureCode: "review.internal.unclassified",
+          });
           return {
             kind: "failed",
             failure: terminalJournalFailure(headSha, foreign.id, foreign.phase),
@@ -7010,6 +7014,10 @@ async function collectPhase(
           discharge: { discharged: false, owner: "publication-recovery", reason: "recovery-held" },
         };
       }
+      await refundPlatformFaultExecution(deps.env.DB as unknown as D1Like, {
+        attemptId,
+        failureCode: "review.output.invalid",
+      });
       await check?.terminalize(null, "degraded-not-posted");
       await settleAttemptPublication(
         deps,
@@ -9838,8 +9846,7 @@ async function refundRecordedPlatformFault(deps: ProcessDeps, attemptId: string)
     .prepare(
       `SELECT error_code FROM review_failures
         WHERE id = ?1
-           OR (track_id = ?1 AND stage NOT IN ('recheck', 'usage', 'rate-limit')
-               AND substr(id, 1, length(?1) + 1) <> (?1 || ':'))
+           OR (track_id = ?1 AND stage NOT IN ('recheck', 'usage', 'rate-limit'))
         ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END
         LIMIT 1`,
     )
