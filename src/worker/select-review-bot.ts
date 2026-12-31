@@ -2,6 +2,7 @@ import type { BotScope } from "../dashboard/apps-store";
 import type { DashboardD1 } from "../dashboard/users";
 import {
   decodeWorkspacePlanRows,
+  FREE_PLAN_ID,
   resolveSharedBotEligibilityForPlan,
   UNLIMITED_PLAN_ID,
   workspacePlanStatement,
@@ -32,13 +33,33 @@ export type ChainBot = {
   multiplier: number;
 };
 
+/** Why a Free workspace is not eligible for the shared bot. */
+export type SharedBotIneligibleReason =
+  | "account_too_new"
+  | "account_age_unverified"
+  | "disabled_by_platform";
+
 /** Why a delivery was refused. One value per delivery (D30). */
 export type RelayRefusal =
   | { kind: "quota-plan" }
   | { kind: "quota-bot"; botId: string }
   | { kind: "shared-bot-not-included" }
+  | { kind: "shared-bot-ineligible"; reason: SharedBotIneligibleReason }
   | { kind: "no-review-bot" }
   | { kind: "entitlement-unreadable" };
+
+function ineligibleReasonOf(
+  reason: FreeSharedBotEligibility["reason"],
+): SharedBotIneligibleReason | null {
+  switch (reason) {
+    case "account_too_new":
+    case "account_age_unverified":
+    case "disabled_by_platform":
+      return reason;
+    default:
+      return null;
+  }
+}
 
 /** What the relay decided: the bot to execute as, or the one reason it refused. */
 export type RelayOutcome =
@@ -271,6 +292,7 @@ export async function selectReviewBotChain(
   let eligibility: FreeSharedBotEligibility | null = null;
   let planBlocked = false;
   let capabilityBlocked = false;
+  let ineligibleReason: SharedBotIneligibleReason | null = null;
   let botBlocked: string | null = null;
   const eligible: ChainBot[] = [];
   const stopAfterFirst = opts?.stopAfterFirst === true;
@@ -301,7 +323,13 @@ export async function selectReviewBotChain(
     try {
       plan ??= await readSharedBotPlan(db, target.workspace_id, now);
       if (!plan.sharedBotAllowed) {
-        capabilityBlocked = true;
+        // For a SaaS Free workspace the live platform switch IS this plan
+        // capability, so the refusal names the switch instead of the plan.
+        if (mode === "saas" && plan.id === FREE_PLAN_ID) {
+          ineligibleReason ??= "disabled_by_platform";
+        } else {
+          capabilityBlocked = true;
+        }
         continue;
       }
 
@@ -313,7 +341,9 @@ export async function selectReviewBotChain(
         now,
       );
       if (!eligibility.allowed) {
-        capabilityBlocked = true;
+        const reason = ineligibleReasonOf(eligibility.reason);
+        if (reason !== null) ineligibleReason ??= reason;
+        else capabilityBlocked = true;
         continue;
       }
 
@@ -361,6 +391,9 @@ export async function selectReviewBotChain(
   if (eligible.length > 0) return { kind: "selected", bots: eligible };
   if (planBlocked) return { kind: "refused", refusal: { kind: "quota-plan" } };
   if (botBlocked !== null) return { kind: "refused", refusal: { kind: "quota-bot", botId: botBlocked } };
+  if (ineligibleReason !== null) {
+    return { kind: "refused", refusal: { kind: "shared-bot-ineligible", reason: ineligibleReason } };
+  }
   if (capabilityBlocked) return { kind: "refused", refusal: { kind: "shared-bot-not-included" } };
   return { kind: "refused", refusal: { kind: "no-review-bot" } };
 }

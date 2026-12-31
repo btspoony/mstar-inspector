@@ -489,7 +489,7 @@ describe("selectReviewBot — the capability gate precedes the quota reads", () 
     db.raw.close();
   });
 
-  test("a shared-only disallowed chain refuses shared-bot-not-included with no quota read", async () => {
+  test("a shared-only unverified-age chain refuses ineligible with no quota read", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "provider");
     seedApp(db, "app-1");
@@ -501,7 +501,7 @@ describe("selectReviewBot — the capability gate precedes the quota reads", () 
     const { d1, statements } = countingDb(db);
     expect(await selectReviewBot({ ...relayInput(db, "app-1"), db: d1 })).toEqual({
       kind: "refused",
-      refusal: { kind: "shared-bot-not-included" },
+      refusal: { kind: "shared-bot-ineligible", reason: "account_age_unverified" },
     });
     expect(statements().filter((sql) => QUOTA_DATA.test(sql))).toEqual([]);
     db.raw.close();

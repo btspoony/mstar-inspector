@@ -221,4 +221,19 @@ describe("worker entry delivery refusals", () => {
       "review.delivery.deferred",
     );
   });
+
+  test("a Free shared-bot account-age refusal carries its own code", async () => {
+    expect(
+      await refusalCode({ kind: "shared-bot-ineligible", reason: "account_age_unverified" }),
+    ).toBe("review.delivery.shared_bot_account_age");
+    expect(
+      await refusalCode({ kind: "shared-bot-ineligible", reason: "account_too_new" }),
+    ).toBe("review.delivery.shared_bot_account_age");
+  });
+
+  test("a Free shared-bot platform-off refusal carries its own code", async () => {
+    expect(
+      await refusalCode({ kind: "shared-bot-ineligible", reason: "disabled_by_platform" }),
+    ).toBe("review.delivery.shared_bot_platform_disabled");
+  });
 });

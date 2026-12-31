@@ -6,11 +6,15 @@ import {
   QUOTA_PLAN_SKIP_REASON,
   NO_REVIEW_BOT_SKIP_REASON,
   QUOTA_STAGE,
+  SHARED_BOT_ACCOUNT_AGE_UNVERIFIED_SKIP_REASON,
+  SHARED_BOT_ACCOUNT_TOO_NEW_SKIP_REASON,
   SHARED_BOT_ENTITLEMENT_SKIP_REASON,
   SHARED_BOT_ENTITLEMENT_STAGE,
+  SHARED_BOT_PLATFORM_DISABLED_SKIP_REASON,
 } from "../contracts/failure-stages";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import type { SharedBotRefusal } from "../dashboard/entitlement";
+import type { SharedBotIneligibleReason } from "./select-review-bot";
 import { CHECK_SUMMARIES } from "../pipeline/checks";
 import type { IngestReply, PushIntent } from "../pipeline/pr-coordinator";
 import { createDiagnosticQueue, enqueueDiagnostic, type DiagnosticQueue } from "../pipeline/review-attempt-execution";
@@ -358,6 +362,7 @@ export type DeliveryRefusal =
   | { kind: "quota-exhausted"; limit: number; used: number; cost: number }
   | { kind: "quota-plan" }
   | { kind: "quota-bot"; botId: string }
+  | { kind: "shared-bot-ineligible"; reason: SharedBotIneligibleReason }
   | { kind: "no-review-bot" }
   | { kind: "entitlement-unreadable" };
 
@@ -393,6 +398,13 @@ export function deliveryRefusalReason(refusal: DeliveryRefusal): string {
       return ENTITLEMENT_UNREADABLE_SKIP_REASON;
     case "shared-bot-not-included":
       return SHARED_BOT_ENTITLEMENT_SKIP_REASON;
+    case "shared-bot-ineligible":
+      if (refusal.reason === "disabled_by_platform") {
+        return SHARED_BOT_PLATFORM_DISABLED_SKIP_REASON;
+      }
+      return refusal.reason === "account_too_new"
+        ? SHARED_BOT_ACCOUNT_TOO_NEW_SKIP_REASON
+        : SHARED_BOT_ACCOUNT_AGE_UNVERIFIED_SKIP_REASON;
     case "no-review-bot":
       return NO_REVIEW_BOT_SKIP_REASON;
   }
@@ -411,6 +423,10 @@ function deliveryRefusalCode(refusal: DeliveryRefusal): FailureCode {
       return "review.delivery.quota_exhausted";
     case "entitlement-unreadable":
       return "review.delivery.entitlement_unreadable";
+    case "shared-bot-ineligible":
+      return refusal.reason === "disabled_by_platform"
+        ? "review.delivery.shared_bot_platform_disabled"
+        : "review.delivery.shared_bot_account_age";
     case "shared-bot-not-included":
     case "no-review-bot":
       return "review.delivery.deferred";

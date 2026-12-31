@@ -76,6 +76,8 @@ export function rerunRelayRefusal(refusal: RelayRefusal, appId: string): Deliver
       return { kind: "no-review-bot" };
     case "shared-bot-not-included":
       return { kind: "shared-bot-not-included", planId: appId };
+    case "shared-bot-ineligible":
+      return { kind: "shared-bot-ineligible", reason: refusal.reason };
     case "entitlement-unreadable":
       return { kind: "entitlement-unreadable" };
   }

@@ -38,6 +38,8 @@ export const FAILURE_CODES = [
   "review.delivery.deferred",
   "review.delivery.quota_exhausted",
   "review.delivery.entitlement_unreadable",
+  "review.delivery.shared_bot_account_age",
+  "review.delivery.shared_bot_platform_disabled",
   "review.metering.unrecorded",
   "review.recheck.unaccounted",
   "review.internal.unclassified",
@@ -143,6 +145,10 @@ export const FAILURE_SUMMARIES: Record<FailureCode, string> = {
     "This commit was not reviewed: the workspace's remaining review quota for this period is less than this review needs. Nothing was charged.",
   "review.delivery.entitlement_unreadable":
     "This commit was not reviewed: the bot could not confirm its access to this repository. Nothing was charged.",
+  "review.delivery.shared_bot_account_age":
+    "This commit was not reviewed: the workspace owner's GitHub account does not yet meet the minimum age for the shared review bot, or its age could not be verified. Nothing was charged.",
+  "review.delivery.shared_bot_platform_disabled":
+    "This commit was not reviewed: the platform has turned off the shared review bot for Free workspaces. Nothing was charged; the review can run once an operator turns the shared bot back on.",
   "review.metering.unrecorded":
     "The review's usage row could not be confirmed: it may be missing or written more than once. Usage figures may be off; nothing extra was charged, and the review itself is unaffected.",
   "review.recheck.unaccounted":

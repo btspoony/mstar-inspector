@@ -328,7 +328,10 @@ describe("buildFallbackPlan — frozen multi-bot plan", () => {
         encryptionKey: TEST_KEY,
         attemptId: ATTEMPT_ID,
       }),
-    ).toEqual({ kind: "refused", refusal: { kind: "shared-bot-not-included" } });
+    ).toEqual({
+      kind: "refused",
+      refusal: { kind: "shared-bot-ineligible", reason: "account_age_unverified" },
+    });
     db.raw.close();
   });
 

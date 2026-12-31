@@ -345,7 +345,7 @@ describe("selectReviewBotChain — shared capability, eligibility, Credit and qu
     db.raw.close();
   });
 
-  test("a shared-only chain without capability refuses shared-bot-not-included", async () => {
+  test("a shared-only Free chain with the platform switch off refuses platform-disabled", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "provider");
     seedApp(db, "app-1");
@@ -355,7 +355,7 @@ describe("selectReviewBotChain — shared capability, eligibility, Credit and qu
 
     expect(await selectReviewBotChain(relayInput(db, "app-1"))).toEqual({
       kind: "refused",
-      refusal: { kind: "shared-bot-not-included" },
+      refusal: { kind: "shared-bot-ineligible", reason: "disabled_by_platform" },
     });
     db.raw.close();
   });
