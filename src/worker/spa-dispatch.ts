@@ -49,6 +49,7 @@ import {
   readFirstInstanceValue,
   readLastWorkspaceValue,
   readSessionValue,
+  safeReturnPath,
   serializeCookie,
 } from "../dashboard/session";
 import { removedPage } from "../dashboard/views";
@@ -74,6 +75,7 @@ import {
 
 type SpaContext = Context<{ Bindings: Env; Variables: DashboardVariables }>;
 
+
 function withSecurityHeaders(response: Response, nonce?: string): Response {
   const headers = new Headers(response.headers);
   applySecurityHeaders(headers, { nonce });
@@ -93,7 +95,14 @@ function noSessionShell(c: SpaContext, locale: Locale): ShellAuth {
   if (c.req.path === "/" || c.req.path === "/index.html" || c.req.path === "/dashboard/login") {
     return { kind: "shell", boot: { locale, login: null, name: null } };
   }
-  return { kind: "redirect", location: "/dashboard/login" };
+  const url = new URL(c.req.url);
+  const target =
+    url.pathname.startsWith("/dashboard/") ? safeReturnPath(`${url.pathname}${url.search}`) : null;
+  return {
+    kind: "redirect",
+    location:
+      target === null ? "/dashboard/login" : `/dashboard/login?return_to=${encodeURIComponent(target)}`,
+  };
 }
 
 async function readShellAuth(c: SpaContext): Promise<ShellAuth> {
@@ -303,7 +312,10 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
       const nonce = generateCspNonce();
       const html = nonceInlineScripts(await auth.response.text(), nonce);
       const headers = new Headers(auth.response.headers);
-      applySecurityHeaders(headers, { nonce });
+      applySecurityHeaders(headers, {
+        nonce,
+        formActionOrigins: c.env.BILLING_HANDOFF_URL === undefined ? [] : [c.env.BILLING_HANDOFF_URL],
+      });
       return new Response(html, { status: auth.response.status, headers });
     }
     return withSecurityHeaders(auth.response);
@@ -401,7 +413,10 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "private, no-store",
   });
-  applySecurityHeaders(headers, { nonce });
+  applySecurityHeaders(headers, {
+    nonce,
+    formActionOrigins: c.env.BILLING_HANDOFF_URL === undefined ? [] : [c.env.BILLING_HANDOFF_URL],
+  });
   for (const cookie of auth.setCookies ?? []) headers.append("set-cookie", cookie);
   if (firstInstance) headers.append("set-cookie", expireCookie(FIRST_INSTANCE_COOKIE));
   const matchedMembership =

@@ -4,6 +4,7 @@ import { clampWindow, createInsightsStore } from "../dashboard/insights-store";
 import { buildAgentFixPrompt, GITHUB_COMMENT_MAX_CHARS, type AgentFixPromptPr } from "../pipeline/fix-prompt";
 import type { ReviewFinding } from "../review/schema";
 import type { D1Like } from "../store/types";
+import type { WorkspaceMcpTokenScopes } from "../store/workspace-mcp-tokens";
 import {
   FINDING_FEEDBACK_NOTE_MAX_CHARS,
   FINDING_FEEDBACK_SIGNALS,
@@ -19,6 +20,7 @@ export type McpToolContext = {
   db: D1Like;
   workspaceId: string;
   tokenId: string;
+  scopes: WorkspaceMcpTokenScopes;
   env: Env;
   waitUntil?: (promise: Promise<unknown>) => void;
 };

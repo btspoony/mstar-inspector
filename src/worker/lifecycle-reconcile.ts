@@ -67,6 +67,7 @@ import { createReviewCommenter, dispatchFactOfSendFailure, isDeterministicReview
 import { sha256Hex } from "../pipeline/review-threads";
 import { settlementStatementIfDischarged } from "../store/review-route-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
+import { readRecordedFailureCode, refundPlatformFaultExecution } from "../store/billing-refund";
 import { writeWorkerLog } from "../observability/workers-log";
 import { readAttemptEventClock } from "../pipeline/sandbox-observer";
 import {
@@ -1033,6 +1034,15 @@ async function sendPreparedPublication(
     if (error instanceof PreparedSendRejected) {
       const marked = await markPublicationFailed(db, row.id, lease, error.message, now());
       if (marked) {
+        const attemptId = row.payload.admittedAttemptId ?? row.payload.attemptId;
+        if (attemptId !== undefined && attemptId.length > 0) {
+          const failureCode = await readRecordedFailureCode(db, attemptId);
+          await refundPlatformFaultExecution(db, {
+            attemptId,
+            failureCode,
+            now: new Date(now()),
+          });
+        }
         log.warn(
           { event: "ops_lifecycle_publication_failed", detail: `publication=${row.id}: ${error.message}` },
           "prepared publication definitively rejected before send — recorded failed, never re-sent",

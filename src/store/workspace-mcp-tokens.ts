@@ -1,5 +1,6 @@
 import { createSecretbox, SecretboxKeyError, validateSecretboxKey } from "../dashboard/secretbox";
 import { base64urlEncode } from "../dashboard/session";
+import { MCP_OAUTH_SCOPES } from "./mcp-oauth";
 import type { D1Like } from "./types";
 
 /** Maximum number of simultaneously active MCP tokens per workspace. */
@@ -12,7 +13,8 @@ const AAD_PREFIX = "workspace_mcp_tokens.secret_enc:";
 const TOKEN_BYTES = 32;
 const TOKEN_PREFIX = "msm_";
 const LAST_USED_THROTTLE_MS = 60_000;
-const DEFAULT_SCOPES_JSON = JSON.stringify(["read"]);
+const ALLOWED_SCOPES = new Set<string>(MCP_OAUTH_SCOPES);
+const DEFAULT_SCOPES = ["mcp:read"] as const;
 const METADATA_COLUMNS = `id, label, fingerprint,
   scopes_json AS scopesJson,
   created_by AS createdBy, created_at AS createdAt,
@@ -65,6 +67,7 @@ type MintWorkspaceMcpTokenInput = {
   createdBy: string;
   now: string;
   masterKey?: string;
+  scopes?: readonly string[];
 };
 
 type MintWorkspaceMcpTokenOutcome =
@@ -115,6 +118,19 @@ function validateLabel(label: string): string {
   return trimmed;
 }
 
+/** Normalize legacy `["read"]` to `mcp:read` and keep only known scopes. */
+function normalizeScopes(scopes: readonly unknown[]): string[] | null {
+  if (scopes.length === 0) return null;
+  const normalized: string[] = [];
+  for (const scope of scopes) {
+    if (typeof scope !== "string") return null;
+    const mapped = scope === "read" ? "mcp:read" : scope;
+    if (!ALLOWED_SCOPES.has(mapped)) return null;
+    if (!normalized.includes(mapped)) normalized.push(mapped);
+  }
+  return normalized.length === 0 ? null : normalized;
+}
+
 function parseScopes(scopesJson: string): WorkspaceMcpTokenScopes | null {
   let parsed: unknown;
   try {
@@ -122,11 +138,8 @@ function parseScopes(scopesJson: string): WorkspaceMcpTokenScopes | null {
   } catch {
     return null;
   }
-  if (!Array.isArray(parsed) || !parsed.every((scope) => typeof scope === "string")) {
-    return null;
-  }
-  if (!parsed.includes("read")) return null;
-  return parsed as string[];
+  if (!Array.isArray(parsed)) return null;
+  return normalizeScopes(parsed);
 }
 
 function constantTimeEqual(left: string, right: string): boolean {
@@ -151,6 +164,11 @@ export async function mintWorkspaceMcpToken(
   input: MintWorkspaceMcpTokenInput,
 ): Promise<MintWorkspaceMcpTokenOutcome> {
   const label = validateLabel(input.label);
+  const scopes = input.scopes === undefined ? [...DEFAULT_SCOPES] : normalizeScopes(input.scopes);
+  if (scopes === null) {
+    throw new Error("workspace MCP token scopes must be mcp:read and/or mcp:write");
+  }
+  const scopesJson = JSON.stringify(scopes);
   const id = crypto.randomUUID();
   const secret = `${TOKEN_PREFIX}${base64urlEncode(crypto.getRandomValues(new Uint8Array(TOKEN_BYTES)))}`;
   const tokenHash = await hashToken(secret);
@@ -172,7 +190,7 @@ export async function mintWorkspaceMcpToken(
         secretEnc,
         tokenHash,
         fingerprint,
-        DEFAULT_SCOPES_JSON,
+        scopesJson,
         input.createdBy,
         input.now,
         input.workspaceId,
@@ -186,7 +204,7 @@ export async function mintWorkspaceMcpToken(
       id,
       label,
       fingerprint,
-      scopesJson: DEFAULT_SCOPES_JSON,
+      scopesJson,
       createdBy: input.createdBy,
       createdAt: input.now,
       lastUsedAt: null,

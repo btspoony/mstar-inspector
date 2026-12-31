@@ -8,7 +8,12 @@ import {
   type GithubAppTenantRow,
   type WorkspaceInstallationRow,
 } from "../dashboard/apps-store";
-import { readDefaultReviewLevel } from "../dashboard/runtime-config-store";
+import {
+  getMaintenanceMode,
+  getReviewRouteWorkflowGate,
+  maintenanceClosed,
+  readDefaultReviewLevel,
+} from "../dashboard/runtime-config-store";
 import { readEffectiveTargetSettings, type ReviewTargetRow } from "../dashboard/targets-store";
 import type { DashboardD1 } from "../dashboard/users";
 import { createDiagnosticQueue } from "../pipeline/review-attempt-execution";
@@ -121,7 +126,9 @@ export type ManualRerunGuardReason =
   | "no_installation"
   | "operational_paused"
   | "business_paused"
-  | "review_global_off";
+  | "review_global_off"
+  | "maintenance"
+  | "review_route_gate_off";
 
 export type ManualRerunPrepared = {
   target: ReviewTargetRow;
@@ -160,6 +167,12 @@ export async function prepareManualRerun(input: {
   const targetId = target.id;
   if (headSha === null || headSha.trim() === "") {
     return { ok: false, reason: "no_head", targetId };
+  }
+  if (maintenanceClosed(await getMaintenanceMode(db))) {
+    return { ok: false, reason: "maintenance", headSha, targetId };
+  }
+  if ((await getReviewRouteWorkflowGate(db)).mode !== "on") {
+    return { ok: false, reason: "review_route_gate_off", headSha, targetId };
   }
 
   const apps = createReviewBotsStore(db);

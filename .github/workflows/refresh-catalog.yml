@@ -249,7 +249,7 @@ jobs:
         # lands in the commit; the verdict below reads it as a second witness.
         run: |
           set -o pipefail
-          bun test tests 2>&1 | tee "${RUNNER_TEMP}/test.log"
+          bun test --isolate 2>&1 | tee "${RUNNER_TEMP}/test.log"
 
       - name: Decide whether this run may publish
         id: gate
