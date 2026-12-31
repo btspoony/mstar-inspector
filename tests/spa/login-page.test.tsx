@@ -143,6 +143,8 @@ describe("LoginPage R-LOGIN face and real auth behavior", () => {
       "//evil.example/dashboard/acme",
       "https://evil.example/dashboard/acme",
       "/dashboard/../setup/app",
+      "/dashboard/logout",
+      "/dashboard/logout?x=1",
     ]) {
       const bad = mount(
         `http://localhost/dashboard/login?return_to=${encodeURIComponent(unsafe)}`,

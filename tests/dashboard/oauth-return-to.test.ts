@@ -154,6 +154,8 @@ describe("the login state carries one restricted return path", () => {
       "/dashboard\\evil",
       "/dashboard/acme\\evil",
       "/dashboard/acme/apps?next=\\evil.example",
+      "/dashboard/logout",
+      "/dashboard/logout?x=1",
       "/dashboard-evil/apps",
       "/api/dashboard/acme",
     ];
