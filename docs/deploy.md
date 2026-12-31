@@ -69,7 +69,7 @@ credentials; it is documented here and never bypassed by code.
 
 - Staging (top-level `wrangler.jsonc`): `mstar-inspector-review-input`.
 - Production (`env.production`): `mstar-inspector-production-review-input`.
-- The step runs `bunx wrangler r2 bucket create <name>` and accepts exactly the
+- The step runs `bunx wrangler r2 bucket create <name> --config ./wrangler.deploy.jsonc` and accepts exactly the
   already-exists answer, so a re-run is a no-op; every other failure aborts the
   deploy. `r2 bucket create` is not documented as idempotent on the pinned CLI,
   which is why the tolerance is explicit rather than assumed.
@@ -101,8 +101,8 @@ credentials; it is documented here and never bypassed by code.
   window; a later release drops it only through a guarded migration that refuses while any legacy
   value remains.
 - Manual equivalent for a hand-run deploy:
-  `bunx wrangler r2 bucket create mstar-inspector-review-input` (staging) and
-  `bunx wrangler r2 bucket create mstar-inspector-production-review-input`.
+  `bunx wrangler r2 bucket create mstar-inspector-review-input --config wrangler.local.jsonc` (staging) and
+  `bunx wrangler r2 bucket create mstar-inspector-production-review-input --config wrangler.local.jsonc`.
 
 ## Production environment
 
@@ -1092,11 +1092,13 @@ Each deploy run performs, in order:
    **no** `workspace_members` row: replaying a per-person write is what made a
    routine deploy re-add every login (removed members included) to `default`.
    Never add one back.
-3. `bun scripts/assert-tenant-attribution.ts` —
+3. `bun scripts/assert-tenant-attribution.ts --db <name> [--env production] --config ./wrangler.deploy.jsonc` —
    `SELECT COUNT(*) … WHERE w.bot_id IS NULL` through
    `wrangler d1 execute --remote --json`. **A non-zero count exits the run
    before every deploy-capable step** (an unmapped App vanishes from every
-   execution-facing read, silently). The same script then asks whether every
+   execution-facing read, silently). Both questions forward `--config` to that
+   internal `wrangler d1 execute`, so they read the rendered deploy config and
+   never the tracked placeholder template. The same script then asks whether every
    live bot owns a live `review_targets` row, and a non-zero answer exits the
    same way: the review configuration lives on that row, so a target-less bot
    answers no delivery.

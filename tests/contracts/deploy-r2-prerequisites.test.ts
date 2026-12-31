@@ -153,6 +153,7 @@ describe("deploy prerequisites — the private review-input bucket", () => {
       // The account check's token is step-scoped; a clean runner cannot create
       // (or even check) a bucket without this step's own token.
       expect(step!.text).toContain("CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}");
+      expect(step!.text).toContain("--config ./wrangler.deploy.jsonc");
     }
   });
 

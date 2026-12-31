@@ -10,7 +10,8 @@
  * of itself.
  */
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   attributionVerdict,
@@ -21,6 +22,67 @@ import {
 import { createMigratedTestD1, mapAppToDefaultWorkspace, seedBot, seedTarget, type TestD1 } from "../store/helpers";
 
 const REPAIR_SQL = readFileSync(join(import.meta.dir, "../../scripts/workspace-backfill.sql"), "utf8");
+const SCRIPT = join(import.meta.dir, "../../scripts/assert-tenant-attribution.ts");
+
+function runGateCli(args: string[]): { code: number; out: string; calls: string[] } {
+  const dir = mkdtempSync(join(tmpdir(), "attribution-gate-"));
+  try {
+    const log = join(dir, "calls.log");
+    const fakeBunx = join(dir, "bunx");
+    writeFileSync(
+      fakeBunx,
+      `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "$FAKE_BUNX_LOG"\nprintf '%s\\n' '[{"results":[{"n":0}],"success":true}]'\n`,
+    );
+    chmodSync(fakeBunx, 0o755);
+    const proc = Bun.spawnSync(["bun", SCRIPT, ...args], {
+      cwd: join(import.meta.dir, "..", ".."),
+      stdout: "pipe",
+      stderr: "pipe",
+      env: {
+        ...process.env,
+        PATH: `${dir}:${process.env.PATH ?? ""}`,
+        FAKE_BUNX_LOG: log,
+      },
+    });
+    return {
+      code: proc.exitCode ?? -1,
+      out: proc.stdout.toString() + proc.stderr.toString(),
+      calls: existsSync(log)
+        ? readFileSync(log, "utf8").split("\n").filter((line) => line !== "")
+        : [],
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe("CLI --config forwarding", () => {
+  test("forwards --db/--env/--config to both wrangler d1 execute questions", () => {
+    const run = runGateCli([
+      "--db",
+      "mstar-inspector-prod-db",
+      "--env",
+      "production",
+      "--config",
+      "./wrangler.deploy.jsonc",
+    ]);
+    expect(run.code, run.out).toBe(0);
+    expect(run.calls).toEqual([
+      `wrangler d1 execute mstar-inspector-prod-db --remote --env production --config ./wrangler.deploy.jsonc --json --command ${ZERO_ORPHAN_SQL}`,
+      `wrangler d1 execute mstar-inspector-prod-db --remote --env production --config ./wrangler.deploy.jsonc --json --command ${TARGETLESS_BOT_SQL}`,
+    ]);
+  });
+
+  test("omits --config when not supplied and rejects a value-less --config", () => {
+    const run = runGateCli(["--db", "mstar-inspector-db"]);
+    expect(run.code, run.out).toBe(0);
+    for (const call of run.calls) expect(call).not.toContain("--config");
+
+    const bad = runGateCli(["--db", "mstar-inspector-db", "--config"]);
+    expect(bad.code).not.toBe(0);
+    expect(bad.out).toContain("--config needs a path");
+  });
+});
 
 function wranglerJson(n: unknown, success = true): string {
   return JSON.stringify([{ results: [{ n }], success, meta: { changes: 0, last_row_id: 0 } }]);

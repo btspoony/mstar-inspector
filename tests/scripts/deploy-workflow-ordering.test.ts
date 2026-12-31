@@ -460,6 +460,19 @@ for (const { file, migrations, refIdentity, refNeedles, redNeedles, serving, dis
         }
       });
 
+      test("every attribution gate passes the rendered config", () => {
+        const attribution = steps.filter((s) =>
+          /bun scripts\/assert-tenant-attribution\.ts\b/.test(s.run ?? ""),
+        );
+        expect(attribution, `${file}: expected the pre- and post-deploy attribution gates`).toHaveLength(2);
+        for (const step of attribution) {
+          expect(
+            step.run,
+            `${file}: "${step.name}" attribution gate is missing --config ./wrangler.deploy.jsonc`,
+          ).toContain("--config ./wrangler.deploy.jsonc");
+        }
+      });
+
       test("a cleanup step removes the rendered config after every outcome", () => {
         const cleanup = steps.find((s) => s.name === "Remove rendered wrangler config");
         expect(cleanup, `${file}: cleanup step is missing`).toBeDefined();

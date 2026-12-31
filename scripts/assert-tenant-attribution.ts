@@ -4,7 +4,7 @@
  * bot cannot work without (the 0026/0027 and 0057 data planes).
  *
  * Usage:
- *   bun scripts/assert-tenant-attribution.ts [--db <name>] [--env <environment>]
+ *   bun scripts/assert-tenant-attribution.ts [--db <name>] [--env <environment>] [--config <path>]
  *
  * Two questions, each its own `COUNT(*)`:
  *
@@ -19,7 +19,9 @@
  *
  * Both queries run through the same `wrangler d1 execute` path the deploy
  * uses, against the remote database, and against the environment's config
- * block (`--env production`).
+ * block (`--env production`). `--config <path>` is forwarded to every
+ * `wrangler d1 execute` call so the gate reads the rendered deploy config, not
+ * the tracked placeholder template.
  *
  * Exit codes: 0 = both counts are zero; 1 = a count above zero, wrangler
  * failed, or the output could not be read (an unreadable answer is never a
@@ -117,9 +119,11 @@ function queryCount(
   db: string,
   envName: string | undefined,
   sql: string,
+  configPath?: string,
 ): { stdout: string } | { failure: string } {
   const args = ["bunx", "wrangler", "d1", "execute", db, "--remote"];
   if (envName !== undefined) args.push("--env", envName);
+  if (configPath !== undefined) args.push("--config", configPath);
   args.push("--json", "--command", sql);
   const proc = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" });
   if (proc.exitCode !== 0) {
@@ -133,16 +137,16 @@ function queryCount(
  * Run the zero-orphan question against one remote database. Exported so a
  * caller can reuse the exact wrangler invocation.
  */
-export function runAttributionGate(db: string, envName?: string): AttributionVerdict {
-  const out = queryCount(db, envName, ZERO_ORPHAN_SQL);
+export function runAttributionGate(db: string, envName?: string, configPath?: string): AttributionVerdict {
+  const out = queryCount(db, envName, ZERO_ORPHAN_SQL, configPath);
   return "failure" in out
     ? { ok: false, count: null, message: `tenant attribution: ${out.failure}` }
     : attributionVerdict(out.stdout);
 }
 
 /** Run the target-less question against the same database. */
-export function runTargetlessGate(db: string, envName?: string): AttributionVerdict {
-  const out = queryCount(db, envName, TARGETLESS_BOT_SQL);
+export function runTargetlessGate(db: string, envName?: string, configPath?: string): AttributionVerdict {
+  const out = queryCount(db, envName, TARGETLESS_BOT_SQL, configPath);
   return "failure" in out
     ? { ok: false, count: null, message: `tenant attribution: ${out.failure}` }
     : targetlessVerdict(out.stdout);
@@ -152,10 +156,12 @@ if (import.meta.main) {
   const argv = process.argv.slice(2);
   let db = "mstar-inspector-db";
   let envName: string | undefined;
+  let configPath: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "--db") db = argv[++i] ?? "";
     else if (arg === "--env") envName = argv[++i];
+    else if (arg === "--config") configPath = argv[++i] ?? "";
     else {
       console.error(`assert-tenant-attribution: unknown argument ${arg}`);
       process.exit(1);
@@ -165,8 +171,15 @@ if (import.meta.main) {
     console.error("assert-tenant-attribution: --db needs a database name");
     process.exit(1);
   }
+  if (configPath === "") {
+    console.error("assert-tenant-attribution: --config needs a path");
+    process.exit(1);
+  }
   let failed = false;
-  for (const verdict of [runAttributionGate(db, envName), runTargetlessGate(db, envName)]) {
+  for (const verdict of [
+    runAttributionGate(db, envName, configPath),
+    runTargetlessGate(db, envName, configPath),
+  ]) {
     if (verdict.ok) console.log(verdict.message);
     else {
       console.error(`::error::${verdict.message}`);
