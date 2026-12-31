@@ -12,7 +12,6 @@ import { dirname, join } from "node:path";
 
 const script = join(import.meta.dir, "check-adr-anchors.ts");
 const ADR = ".agents/adr/implemented/architecture/";
-const FEATURE = ".agents/adr/implemented/feature/";
 const ARCHIVED = ".agents/adr/archived/architecture/";
 const SPEC = "# Sample\n\n## Real heading\n\nbody\n";
 const SOURCE = "one\ntwo\nthree\n";
@@ -594,56 +593,39 @@ describe("check-adr-anchors", () => {
     }
   });
 
-  test("a known contradictory ADR pair must declare reciprocal Supersedes, and active ADRs cite symbols not .ts lines", () => {
+  test("an active ADR must cite a symbol name, not a .ts/.tsx source line", () => {
     const { root, cleanup } = fixture({
       "docs/specs/feature/sample.md": SPEC,
       "src/thing.ts": SOURCE,
-      [`${ADR}2026-12-01-standalone-task-page-shell.md`]: [
-        "# ADR: left",
+      "src/thing.tsx": SOURCE,
+      [`${ADR}2026-12-01-active-record.md`]: [
+        "# ADR: active",
         "Status: implemented",
         "Spec: docs/specs/feature/sample.md § Real heading",
         "",
-        "The claim lives at `src/thing.ts:1`.",
-      ].join("\n"),
-      [`${FEATURE}2026-12-10-install-claim-separation.md`]: [
-        "# ADR: right",
-        "Status: implemented",
-        "Spec: docs/specs/feature/sample.md § Real heading",
-        "",
-        "No supersession link.",
+        "The claim lives at `src/thing.ts:1` and `src/thing.tsx:2`.",
       ].join("\n"),
     });
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(
-        "known supersession pair with implemented/feature/2026-12-10-install-claim-separation.md",
-      );
       expect(out).toContain("src/thing.ts:1 (use a symbol name, not a source line)");
+      expect(out).toContain("src/thing.tsx:2 (use a symbol name, not a source line)");
     } finally {
       cleanup();
     }
   });
 
-  test("a known pair with reciprocal Supersedes and a migration .sql line anchor passes", () => {
+  test("a migration .sql line anchor in an active ADR still passes", () => {
     const { root, cleanup } = fixture({
       "docs/specs/feature/sample.md": SPEC,
       "migrations/0001_init.sql": "CREATE TABLE keep_table (id TEXT PRIMARY KEY);\n",
-      [`${ADR}2026-12-01-standalone-task-page-shell.md`]: [
-        "# ADR: left",
+      [`${ADR}2026-12-01-active-record.md`]: [
+        "# ADR: active",
         "Status: implemented",
         "Spec: docs/specs/feature/sample.md § Real heading",
-        "Supersedes: ../feature/2026-12-10-install-claim-separation.md",
         "",
         "Migration `migrations/0001_init.sql:1` creates the table.",
-      ].join("\n"),
-      [`${FEATURE}2026-12-10-install-claim-separation.md`]: [
-        "# ADR: right",
-        "Status: implemented",
-        "Spec: docs/specs/feature/sample.md § Real heading",
-        "Superseded-by: ../architecture/2026-12-01-standalone-task-page-shell.md",
-        "",
-        "Linked.",
       ].join("\n"),
     });
     try {

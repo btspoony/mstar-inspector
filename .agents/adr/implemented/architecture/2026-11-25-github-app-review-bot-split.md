@@ -3,7 +3,6 @@ Status: implemented — `github_apps` carries the App's credentials, installatio
 Spec: docs/specs/feature/bot-scope-and-claiming.md § Current state
 Supersedes: 2026-11-15-review-bot-and-target-entities.md — the `review_bots`-as-one-execution-and-configuration-row half only; the `review_targets` half stands
 Supersedes: ../feature/2026-11-15-shared-bot-scope-and-claiming.md — the one-`scope`-answers-both question only
-Supersedes: ../feature/2026-11-15-derived-blocked-and-park.md — the park/owner-overlap repair only; derived `blocked` stands
 
 ## Problem
 

@@ -1,7 +1,7 @@
 # ADR: Remove the global insights face
 
 Status: implemented — Insights are App-scoped and restricted to App managers.
-Superseded-by: ../architecture/2026-12-05-d1-session-read-replication-policy.md — the per-App-only insights scope only; the global-face removal stands
+Archived: 2027-01-01 — workspace-scoped `/dashboard/:workspaceRef/insights` restored workspace insights without a separate superseding ADR; the global-face removal stands.
 
 ## Problem
 

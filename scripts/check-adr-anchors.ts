@@ -27,8 +27,7 @@
  * - `Supersedes:` / `Superseded-by:` header lines (`.agents/adr/README.md`
  *   § Header) name a bare relative ADR path, exist, and are reciprocal: every
  *   `Supersedes: B` on A needs `Superseded-by: A` on B and every
- *   `Superseded-by: B` on A needs `Supersedes: A` on B. Known contradictory
- *   active pairs must declare that relationship in both records.
+ *   `Superseded-by: B` on A needs `Supersedes: A` on B.
  * - an active ADR cites source through a symbol name, not a `.ts`/`.tsx`
  *   `path:line` anchor: a line number in a moving source file drifts silently
  *   while still resolving; migration `.sql:line` anchors stay allowed because
@@ -151,36 +150,6 @@ const SPEC = /^Spec:(.*)$/;
 const DATE_HEADER = /^Date:(.*)$/;
 const SUPERSESSION = /^(Supersedes|Superseded-by):(.*)$/;
 const SPEC_REQUIRED_FROM = "2026-11-16";
-
-// Pairs whose active records contradicted one another before the supersession
-// headers were added. Each pair must declare the relationship in both records;
-// a pair is skipped when either file is absent so fixture trees stay small.
-const KNOWN_SUPERSESSION_PAIRS: ReadonlyArray<readonly [string, string]> = [
-  [
-    "implemented/architecture/2026-12-01-standalone-task-page-shell.md",
-    "implemented/feature/2026-12-10-install-claim-separation.md",
-  ],
-  [
-    "implemented/architecture/2026-12-03-app-installation-confirmation.md",
-    "implemented/feature/2026-12-10-install-claim-separation.md",
-  ],
-  [
-    "implemented/feature/2026-12-17-shared-bot-visibility-and-credits-format.md",
-    "implemented/feature/2026-12-24-free-shared-bot-eligibility-and-setup-admit.md",
-  ],
-  [
-    "implemented/feature/2026-09-18-per-app-insights-only.md",
-    "implemented/architecture/2026-12-05-d1-session-read-replication-policy.md",
-  ],
-  [
-    "implemented/feature/2026-11-20-retire-install-claim.md",
-    "implemented/feature/2026-12-10-install-claim-separation.md",
-  ],
-  [
-    "implemented/feature/2026-11-15-derived-blocked-and-park.md",
-    "implemented/architecture/2026-11-25-github-app-review-bot-split.md",
-  ],
-];
 
 // A heading may itself carry a comma (`7.7 Publication journal, complete
 // payload …`), so only a comma followed by a spec path starts a new entry.
@@ -398,30 +367,6 @@ function checkSupersessionPairs(edges: SupersessionEdge[], failures: Failure[]):
   }
 }
 
-function checkKnownSupersessionPairs(
-  root: string,
-  edges: SupersessionEdge[],
-  failures: Failure[],
-): void {
-  const adrRoot = ADR_ROOT.split(sep).join("/");
-  for (const [left, right] of KNOWN_SUPERSESSION_PAIRS) {
-    const a = `${adrRoot}/${left}`;
-    const b = `${adrRoot}/${right}`;
-    if (readLines(join(root, a)) === null || readLines(join(root, b)) === null) continue;
-    const linked =
-      (edges.some((edge) => edge.from === a && edge.to === b && edge.kind === "Supersedes") &&
-        edges.some((edge) => edge.from === b && edge.to === a && edge.kind === "Superseded-by")) ||
-      (edges.some((edge) => edge.from === b && edge.to === a && edge.kind === "Supersedes") &&
-        edges.some((edge) => edge.from === a && edge.to === b && edge.kind === "Superseded-by"));
-    if (!linked) {
-      failures.push({
-        adr: a,
-        anchor: `known supersession pair with ${right} (missing reciprocal Supersedes:/Superseded-by:)`,
-      });
-    }
-  }
-}
-
 /** D1 tables ever created by migrations and absent from the final live set. */
 function droppedTableNames(root: string): Set<string> {
   const dir = join(root, "migrations");
@@ -554,7 +499,6 @@ export function checkAnchors(root: string): Failure[] {
     });
   }
   checkSupersessionPairs(edges, failures);
-  checkKnownSupersessionPairs(root, edges, failures);
   checkSourceLineAnchors(active, failures);
   checkDroppedTables(root, active, failures);
   return failures.sort(

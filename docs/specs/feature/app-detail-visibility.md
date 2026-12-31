@@ -118,7 +118,7 @@ RP is the internal accounting unit; every user-facing amount, ceiling and spend 
 Keep every authorization matrix row pinned, including field absence rather than display-only hiding. Update routing, faces, tabs, row links, redirects, en/zh-CN keys and parsers with payload changes. Preserve `include=repos` at both scopes, era gating, and the distribution grid when no repository filter is supplied; keep the identity-only face's field absence pinned and the install-state slice's member visibility pinned. A new amount field enters through the shared RP domain, never through a local guard.
 
 Decision history:
-- [remove global insights](../../../.agents/adr/implemented/feature/2026-09-18-per-app-insights-only.md).
+- [remove global insights](../../../.agents/adr/archived/feature/2026-09-18-per-app-insights-only.md).
 - [GitHub App / Review Bot split](../../../.agents/adr/implemented/architecture/2026-11-25-github-app-review-bot-split.md) — the two entities, their list origins and the bot detail page.
 - [App installed face and bot navigation](../../../.agents/adr/implemented/architecture/2026-11-27-app-installed-face-and-bot-navigation.md) — this section's two faces, the three creator tabs, the `/bots` directory, Credits and the archive state; the authority for every restatement above.
 - [Installation fact and repository authorization](../../../.agents/adr/implemented/feature/2026-12-10-install-claim-separation.md) — installation-only App surfaces and the removal of claim candidates and setup URLs from them.

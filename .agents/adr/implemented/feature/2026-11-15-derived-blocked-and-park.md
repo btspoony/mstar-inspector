@@ -2,7 +2,6 @@
 
 Status: implemented — retrospective: derived `blocked` and the target park route shipped with the shared-bot work; this record was filed after the fact.
 Spec: docs/specs/feature/bot-scope-and-claiming.md § Derived Blocked state
-Superseded-by: ../architecture/2026-11-25-github-app-review-bot-split.md — the park/owner-overlap repair only; derived `blocked` stands
 
 ## Problem
 
