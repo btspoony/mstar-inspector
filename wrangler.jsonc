@@ -11,7 +11,7 @@
   "kv_namespaces": [
     {
       "binding": "IDEMPOTENCY_KV",
-      "id": "554c5cd446e4401fa878570ac66bbba4"
+      "id": "__STAGING_KV_ID__"
     }
   ],
   "queues": {
@@ -91,7 +91,7 @@
     {
       "binding": "DB",
       "database_name": "mstar-inspector-db",
-      "database_id": "7a737173-e202-430f-8b47-e087d5e885c4"
+      "database_id": "__STAGING_D1_ID__"
     }
   ],
   // The FULL prepared review input (a multi-megabyte JSON document). D1 keeps
@@ -277,7 +277,7 @@
     "REVIEW_INPUT_ACCOUNT_ID": "",
     "REVIEW_INPUT_BUCKET_NAME": "mstar-inspector-review-input"
   },
-  // Production: one release-gated Worker served at inspector.mstar.page, built
+  // Production: one release-gated Worker served at __PROD_ROUTE_HOST__, built
   // only by the non-prerelease release workflow; the top-level Worker above
   // stays the staging instance on every main push. A named environment does
   // NOT inherit resource keys — only name/main/compatibility_* flow down — so
@@ -293,7 +293,7 @@
       "kv_namespaces": [
         {
           "binding": "IDEMPOTENCY_KV",
-          "id": "7bd2996bf0a44704950371ed75a35ecc"
+          "id": "__PROD_KV_ID__"
         }
       ],
       "queues": {
@@ -334,7 +334,7 @@
         {
           "binding": "DB",
           "database_name": "mstar-inspector-prod-db",
-          "database_id": "7c06fce1-6126-49e9-aeac-e92d527ff1c4"
+          "database_id": "__PROD_D1_ID__"
         }
       ],
       // Same binding under prod-only resources (see the binding-duplication
@@ -460,71 +460,71 @@
         ]
       },
       // Workers Routes, not a Custom Domain: the marketing Worker owns
-      // `inspector.mstar.page/*` (including bare `/`, which therefore serves
+      // `__PROD_ROUTE_HOST__/*` (including bare `/`, which therefore serves
       // the marketing page in production while staging/self-hosted `/` serves
       // the SPA root Hero). A Custom Domain would claim that whole hostname so
       // the second Worker could not exist. These
       // twelve patterns are every path this Worker answers; Cloudflare resolves
       // the longest match, so each one wins over the marketing route. The
-      // `mstar.page` zone must be active here, and a proxied DNS record for
-      // `inspector.mstar.page` must exist — `zone_name` routes never create one.
+      // `__PROD_ZONE_NAME__` zone must be active here, and a proxied DNS record for
+      // `__PROD_ROUTE_HOST__` must exist — `zone_name` routes never create one.
       "routes": [
         {
-          "pattern": "inspector.mstar.page/dashboard*",
-          "zone_name": "mstar.page"
+          "pattern": "__PROD_ROUTE_HOST__/dashboard*",
+          "zone_name": "__PROD_ZONE_NAME__"
         },
         {
           // No `/` before the `*`: the console document is served at the bare
           // `/_internal_admin` (the shell's operator link has no trailing
           // slash), and a `/x/*` pattern never matches `/x`.
-          "pattern": "inspector.mstar.page/_internal_admin*",
-          "zone_name": "mstar.page"
+          "pattern": "__PROD_ROUTE_HOST__/_internal_admin*",
+          "zone_name": "__PROD_ZONE_NAME__"
         },
         {
-          "pattern": "inspector.mstar.page/webhook/*",
-          "zone_name": "mstar.page"
+          "pattern": "__PROD_ROUTE_HOST__/webhook/*",
+          "zone_name": "__PROD_ZONE_NAME__"
         },
         {
-          "pattern": "inspector.mstar.page/api/billing/*",
-          "zone_name": "mstar.page"
+          "pattern": "__PROD_ROUTE_HOST__/api/billing/*",
+          "zone_name": "__PROD_ZONE_NAME__"
         },
         {
-          "pattern": "inspector.mstar.page/api/ops/*",
-          "zone_name": "mstar.page"
+          "pattern": "__PROD_ROUTE_HOST__/api/ops/*",
+          "zone_name": "__PROD_ZONE_NAME__"
         },
         {
-          "pattern": "inspector.mstar.page/mcp*",
-          "zone_name": "mstar.page"
+          "pattern": "__PROD_ROUTE_HOST__/mcp*",
+          "zone_name": "__PROD_ZONE_NAME__"
         },
         {
           // OAuth discovery metadata (RFC 9728 protected resource + RFC 8414
           // authorization server); outside /mcp*, so each needs its own route.
-          "pattern": "inspector.mstar.page/.well-known/oauth-protected-resource*",
-          "zone_name": "mstar.page"
+          "pattern": "__PROD_ROUTE_HOST__/.well-known/oauth-protected-resource*",
+          "zone_name": "__PROD_ZONE_NAME__"
         },
         {
-          "pattern": "inspector.mstar.page/.well-known/oauth-authorization-server",
-          "zone_name": "mstar.page"
+          "pattern": "__PROD_ROUTE_HOST__/.well-known/oauth-authorization-server",
+          "zone_name": "__PROD_ZONE_NAME__"
         },
         {
-          "pattern": "inspector.mstar.page/healthz",
-          "zone_name": "mstar.page"
+          "pattern": "__PROD_ROUTE_HOST__/healthz",
+          "zone_name": "__PROD_ZONE_NAME__"
         },
         {
-          "pattern": "inspector.mstar.page/app-assets/*",
-          "zone_name": "mstar.page"
+          "pattern": "__PROD_ROUTE_HOST__/app-assets/*",
+          "zone_name": "__PROD_ZONE_NAME__"
         },
         {
           // The SPA document at the host root, which the landing-page route
           // does not cover.
-          "pattern": "inspector.mstar.page/index.html",
-          "zone_name": "mstar.page"
+          "pattern": "__PROD_ROUTE_HOST__/index.html",
+          "zone_name": "__PROD_ZONE_NAME__"
         },
         {
           // The manifest's App-level setup URL. It sits outside `/dashboard/*`
           // (no workspace segment to classify), so it needs its own pattern.
-          "pattern": "inspector.mstar.page/setup/*",
-          "zone_name": "mstar.page"
+          "pattern": "__PROD_ROUTE_HOST__/setup/*",
+          "zone_name": "__PROD_ZONE_NAME__"
         }
       ],
       // DEPLOYMENT_MODE is the deployment shape: `self-hosted` or `saas`, with

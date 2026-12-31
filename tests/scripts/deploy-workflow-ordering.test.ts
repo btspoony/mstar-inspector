@@ -199,7 +199,7 @@ for (const { file, migrations, refIdentity, refNeedles, redNeedles, serving, dis
       expect(gate, `${file}: routing-gate step is missing`).toBeGreaterThan(-1);
       const step = steps[gate]!;
       expect(step.run, `${file}: the gate must be an idempotent wrangler d1 execute --file`).toBe(
-        `bunx wrangler d1 execute ${gateDb} --remote${file === "deploy-prod.yml" ? " --env production" : ""} --file scripts/review-route-gate.sql`,
+        `bunx wrangler d1 execute ${gateDb} --remote${file === "deploy-prod.yml" ? " --env production" : ""} --config ./wrangler.deploy.jsonc --file scripts/review-route-gate.sql`,
       );
       // The stamp must match the shape every operator write stores, so one
       // column never mixes ISO-8601 with SQLite's `YYYY-MM-DD HH:MM:SS`.
@@ -400,6 +400,109 @@ for (const { file, migrations, refIdentity, refNeedles, redNeedles, serving, dis
       const stripped = src.slice(0, lastIdx) + src.slice(lastIdx + DEPLOYMENT_VAR.length);
       expect(stripped).not.toBe(src);
       expect(() => assertServingStepBindsDeploymentMode(file, parseText(file, stripped))).toThrow();
+    });
+
+    describe(`${file} rendered wrangler config wiring`, () => {
+      const render = steps.find((s) => s.name === "Render wrangler config");
+      const renderIndex = steps.indexOf(render!);
+      const configBound = steps.filter((s) =>
+        /bunx wrangler (d1 migrations apply|d1 execute|deploy|secret bulk|deployments list)\b/.test(
+          s.run ?? "",
+        ),
+      );
+
+      test("Render wrangler config runs before the first config-bound wrangler invocation", () => {
+        expect(render, `${file}: Render wrangler config step is missing`).toBeDefined();
+        const firstConfigBound = steps.findIndex((s) =>
+          /bunx wrangler (d1 migrations apply|d1 execute|deploy|secret bulk|deployments list)\b/.test(
+            s.run ?? "",
+          ),
+        );
+        expect(firstConfigBound, `${file}: no config-bound wrangler invocation found`).toBeGreaterThan(-1);
+        expect(renderIndex, `${file}: render must precede the first config-bound wrangler call`).toBeLessThan(
+          firstConfigBound,
+        );
+        if (file === "deploy.yml") {
+          const firstWrangler = steps.findIndex((s) => /bunx wrangler\b/.test(s.run ?? ""));
+          expect(firstWrangler, `${file}: no wrangler invocation found`).toBeGreaterThan(-1);
+          expect(renderIndex, `${file}: staging render must precede the first wrangler call`).toBeLessThan(
+            firstWrangler,
+          );
+        } else {
+          const tagIdentity = steps.findIndex((s) => s.name === "Assert tag identity");
+          const validate = steps.findIndex(
+            (s) => s.name === "Validate the tag against the checked-out version surfaces",
+          );
+          expect(tagIdentity, `${file}: tag identity step missing`).toBeGreaterThan(-1);
+          expect(validate, `${file}: tag version validation step missing`).toBeGreaterThan(tagIdentity);
+          expect(renderIndex, `${file}: prod render must follow tag identity/version validation`).toBeGreaterThan(
+            validate,
+          );
+        }
+      });
+
+      test("the render step maps the expected GitHub Variables and writes ./wrangler.deploy.jsonc", () => {
+        const mode = file === "deploy.yml" ? "staging" : "production";
+        expect(render!.run).toBe(
+          `bun scripts/render-wrangler-config.ts --env ${mode} --out ./wrangler.deploy.jsonc`,
+        );
+        expect(render!.run, `${file}: run scripts never splice expressions`).not.toContain("${{");
+        expect(render!.run).not.toContain("$RUNNER_TEMP");
+        const expectedEnv: Record<string, string> =
+          file === "deploy.yml"
+            ? {
+                STAGING_KV_ID: "${{ vars.STAGING_KV_ID }}",
+                STAGING_D1_ID: "${{ vars.STAGING_D1_ID }}",
+              }
+            : {
+                PROD_KV_ID: "${{ vars.PROD_KV_ID }}",
+                PROD_D1_ID: "${{ vars.PROD_D1_ID }}",
+                PROD_ROUTE_HOST: "${{ vars.PROD_ROUTE_HOST }}",
+                PROD_ZONE_NAME: "${{ vars.PROD_ZONE_NAME }}",
+              };
+        expect(render!.env).toEqual(expectedEnv);
+      });
+
+      test("every config-bound wrangler invocation passes --config ./wrangler.deploy.jsonc", () => {
+        expect(configBound.length, `${file}: no config-bound wrangler invocation found`).toBeGreaterThan(0);
+        for (const step of configBound) {
+          const lines = (step.run ?? "").split("\n");
+          const executableWrangler = lines.filter(
+            (line) => !line.trim().startsWith("#") && /\bbunx wrangler\b/.test(line),
+          );
+          expect(executableWrangler.length, `${file}: "${step.name}" has no wrangler line`).toBeGreaterThan(0);
+          for (const line of executableWrangler) {
+            expect(
+              line,
+              `${file}: "${step.name}" wrangler invocation is missing --config ./wrangler.deploy.jsonc`,
+            ).toContain("--config ./wrangler.deploy.jsonc");
+            expect(line).not.toContain("$RUNNER_TEMP");
+          }
+        }
+      });
+
+      test("every attribution gate passes the rendered config", () => {
+        const attribution = steps.filter((s) =>
+          /bun scripts\/assert-tenant-attribution\.ts\b/.test(s.run ?? ""),
+        );
+        expect(attribution, `${file}: expected the pre- and post-deploy attribution gates`).toHaveLength(2);
+        for (const step of attribution) {
+          expect(
+            step.run,
+            `${file}: "${step.name}" attribution gate is missing --config ./wrangler.deploy.jsonc`,
+          ).toContain("--config ./wrangler.deploy.jsonc");
+        }
+      });
+
+      test("a cleanup step removes the rendered config after every outcome", () => {
+        const cleanup = steps.find((s) => s.name === "Remove rendered wrangler config");
+        expect(cleanup, `${file}: cleanup step is missing`).toBeDefined();
+        expect(cleanup!.if).toBe("always()");
+        expect(cleanup!.run).toContain("rm -f ./wrangler.deploy.jsonc");
+        expect(steps[steps.length - 1]!.name).toBe(
+          file === "deploy.yml" ? "Record deploy status" : "Record prod deploy evidence",
+        );
+      });
     });
 
     if (file === "deploy.yml") {

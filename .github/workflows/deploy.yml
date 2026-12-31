@@ -155,6 +155,15 @@ jobs:
       - name: Build SPA
         run: bun run build:spa
 
+      # Wrangler resolves paths relative to the --config file, so the rendered
+      # config stays at the repo root (never $RUNNER_TEMP) and is cleaned up at
+      # the end of the job.
+      - name: Render wrangler config
+        env:
+          STAGING_KV_ID: ${{ vars.STAGING_KV_ID }}
+          STAGING_D1_ID: ${{ vars.STAGING_D1_ID }}
+        run: bun scripts/render-wrangler-config.ts --env staging --out ./wrangler.deploy.jsonc
+
       - name: Verify Cloudflare account
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -169,7 +178,7 @@ jobs:
       - name: Apply D1 migrations (remote)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bunx wrangler d1 migrations apply mstar-inspector-db --remote
+        run: bunx wrangler d1 migrations apply mstar-inspector-db --remote --config ./wrangler.deploy.jsonc
 
       # The replay file carries ONLY the App-attribution repair (INSERT…SELECT …
       # WHERE NOT EXISTS over bot_workspaces), so replaying it heals a partially
@@ -182,7 +191,7 @@ jobs:
       - name: Re-run App attribution repair (workspace-backfill.sql, idempotent)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bunx wrangler d1 execute mstar-inspector-db --remote --file scripts/workspace-backfill.sql
+        run: bunx wrangler d1 execute mstar-inspector-db --remote --config ./wrangler.deploy.jsonc --file scripts/workspace-backfill.sql
 
       # ABORT GATE: every execution-facing App read INNER JOINs
       # `bot_workspaces`, so an unmapped App silently vanishes from the
@@ -191,7 +200,7 @@ jobs:
       - name: Assert zero orphan Apps (pre-deploy gate)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bun scripts/assert-tenant-attribution.ts --db mstar-inspector-db
+        run: bun scripts/assert-tenant-attribution.ts --db mstar-inspector-db --config ./wrangler.deploy.jsonc
 
       # ABORT GATE: the runtime validates the key lazily, so a malformed
       # DASHBOARD_ENCRYPTION_KEY deploys green and then answers 500 on every
@@ -220,7 +229,7 @@ jobs:
         run: |
           set -euo pipefail
           bucket=mstar-inspector-review-input
-          if output="$(bunx wrangler r2 bucket create "$bucket" 2>&1)"; then
+          if output="$(bunx wrangler r2 bucket create "$bucket" --config ./wrangler.deploy.jsonc 2>&1)"; then
             printf '%s\n' "$output"
             exit 0
           fi
@@ -249,7 +258,7 @@ jobs:
                   DASHBOARD_ENCRYPTION_KEY: env.DASHBOARD_ENCRYPTION_KEY,
                   R2_PRESIGN_ACCESS_KEY_ID: env.R2_PRESIGN_ACCESS_KEY_ID,
                   R2_PRESIGN_SECRET_ACCESS_KEY: env.R2_PRESIGN_SECRET_ACCESS_KEY}' \
-            | bunx wrangler secret bulk
+            | bunx wrangler secret bulk --config ./wrangler.deploy.jsonc
 
       - name: Write ALERT_WEBHOOK_URL secret (bind, or null-delete when unset)
         env:
@@ -257,9 +266,9 @@ jobs:
           ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
         run: |
           if [ -n "$ALERT_WEBHOOK_URL" ]; then
-            jq -n '{ALERT_WEBHOOK_URL: env.ALERT_WEBHOOK_URL}' | bunx wrangler secret bulk
+            jq -n '{ALERT_WEBHOOK_URL: env.ALERT_WEBHOOK_URL}' | bunx wrangler secret bulk --config ./wrangler.deploy.jsonc
           else
-            jq -n '{ALERT_WEBHOOK_URL: null}' | bunx wrangler secret bulk
+            jq -n '{ALERT_WEBHOOK_URL: null}' | bunx wrangler secret bulk --config ./wrangler.deploy.jsonc
           fi
 
       - name: Deploy Worker
@@ -277,7 +286,7 @@ jobs:
           # PLATFORM_OPERATORS is the console allowlist: unset/empty means "no
           # operators", the safe default. It must ride `--var` — the Worker
           # reads it from its own `vars`, never from this job's environment.
-          bunx wrangler deploy --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" --var "BILLING_LIVEMODE:false" 2>&1 | tee deploy.log
+          bunx wrangler deploy --config ./wrangler.deploy.jsonc --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" --var "BILLING_LIVEMODE:false" 2>&1 | tee deploy.log
           # The deploy command succeeded: this run's SHA is what it shipped.
           # The summary key is derived from this step's outcome in the
           # always-run summary step, never from the version-id capture below.
@@ -365,7 +374,7 @@ jobs:
       - name: Assert zero orphan Apps (post-deploy)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bun scripts/assert-tenant-attribution.ts --db mstar-inspector-db
+        run: bun scripts/assert-tenant-attribution.ts --db mstar-inspector-db --config ./wrangler.deploy.jsonc
       # The routing gate is deployment-owned (docs/deploy.md): a successful
       # deploy opens `review.route.workflow` so the just-shipped Workflow route
       # serves. The upsert is idempotent and runs against THIS environment's
@@ -373,7 +382,7 @@ jobs:
       - name: Open the review routing gate (idempotent)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bunx wrangler d1 execute mstar-inspector-db --remote --file scripts/review-route-gate.sql
+        run: bunx wrangler d1 execute mstar-inspector-db --remote --config ./wrangler.deploy.jsonc --file scripts/review-route-gate.sql
 
       - name: Upload deploy evidence artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -416,6 +425,10 @@ jobs:
           echo "container_digest_match=$MATCH" >> "$GITHUB_STEP_SUMMARY"
           echo "container_digest_match=$MATCH"
           echo "::notice::DOCS-01 baseline: digest=$DIGEST version=$VERSION (run summary + deploy-evidence artifact)"
+
+      - name: Remove rendered wrangler config
+        if: always()
+        run: rm -f ./wrangler.deploy.jsonc
 
       # The ONE place the summary decides status, and the decision is made by
       # scripts/deploy-status.sh (behaviour-tested): success emits

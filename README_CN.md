@@ -70,38 +70,44 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
    bun install
    ```
 
-2. **创建你自己的 Cloudflare 资源**并让配置指向它们——`wrangler.jsonc` 里提交的两个 id 是本仓库的，换成你自己的：
+2. **创建你自己的 Cloudflare 资源**并渲染本地配置——仓库里的 `wrangler.jsonc` 是公开占位模板（`__STAGING_KV_ID__`、`__STAGING_D1_ID__` 以及 production 占位符）；不要把真实 id 直接写进去，而是保存在 gitignored 的 `wrangler.local.jsonc` 中：
 
    ```bash
    wrangler queues create review-queue
    wrangler queues create review-dlq
-   wrangler kv namespace create IDEMPOTENCY_KV   # 新 id → wrangler.jsonc kv_namespaces
-   wrangler d1 create mstar-inspector-db         # 新 id → wrangler.jsonc d1_databases
+   wrangler kv namespace create IDEMPOTENCY_KV   # 新 id → STAGING_KV_ID
+   wrangler d1 create mstar-inspector-db         # 新 id → STAGING_D1_ID
    wrangler r2 bucket create mstar-inspector-review-input   # 私有 R2 bucket → wrangler.jsonc r2_buckets
+
+   export STAGING_KV_ID=<your-32-hex-kv-id>
+   export STAGING_D1_ID=<your-d1-uuid>
+   bun scripts/render-wrangler-config.ts --out wrangler.local.jsonc
    ```
+
+   本仓库自己的 CI 读取六个 GitHub Actions Variables——`STAGING_KV_ID`、`STAGING_D1_ID`、`PROD_KV_ID`、`PROD_D1_ID`、`PROD_ROUTE_HOST`、`PROD_ZONE_NAME`——并在每次部署时渲染 `./wrangler.deploy.jsonc`；详见 [`docs/deploy.md` § Wrangler config template and rendering](docs/deploy.md#wrangler-config-template-and-rendering)。
 
 3. **应用 D1 迁移**：
 
    ```bash
-   wrangler d1 migrations apply mstar-inspector-db --remote
+   wrangler d1 migrations apply mstar-inspector-db --remote --config wrangler.local.jsonc
    ```
 
-4. **设置 Worker secret 与 R2 review-input 配置**（Worker 层命名，直接设置——不经过 GitHub Secrets；两个随机值用 `openssl rand -base64 32` 生成；OAuth App 为 GitHub **OAuth App**，回调地址 `{origin}/dashboard/oauth/callback`）。审查用的 GitHub App 不是 Worker secret——后面通过 dashboard 按 App 注册。准入签名还需要第 2 步创建的私有 R2 bucket：设置下面两个 R2 presign Worker secret，并在 `wrangler.jsonc` 的 `vars` 中填好 `REVIEW_INPUT_ACCOUNT_ID` 与 `REVIEW_INPUT_BUCKET_NAME`（提交的顶层 `vars` 中 `REVIEW_INPUT_ACCOUNT_ID` 为空，`REVIEW_INPUT_BUCKET_NAME` 已指向该 bucket）——见 [`docs/deploy.md` § R2 review-input bucket prerequisite](docs/deploy.md#r2-review-input-bucket-prerequisite)：
+4. **设置 Worker secret 与 R2 review-input 配置**（Worker 层命名，直接设置——不经过 GitHub Secrets；两个随机值用 `openssl rand -base64 32` 生成；OAuth App 为 GitHub **OAuth App**，回调地址 `{origin}/dashboard/oauth/callback`）。审查用的 GitHub App 不是 Worker secret——后面通过 dashboard 按 App 注册。准入签名还需要第 2 步创建的私有 R2 bucket：设置下面两个 R2 presign Worker secret，并在渲染后的 `wrangler.local.jsonc` 中设置 `REVIEW_INPUT_ACCOUNT_ID` 与 `REVIEW_INPUT_BUCKET_NAME` 两个 `vars`（不要改受版本控制的 `wrangler.jsonc` 模板；`REVIEW_INPUT_ACCOUNT_ID` 默认为空，`REVIEW_INPUT_BUCKET_NAME` 已指向该 bucket）——见 [`docs/deploy.md` § R2 review-input bucket prerequisite](docs/deploy.md#r2-review-input-bucket-prerequisite)：
 
    ```bash
-   wrangler secret put GITHUB_OAUTH_CLIENT_ID
-   wrangler secret put GITHUB_OAUTH_CLIENT_SECRET
-   wrangler secret put DASHBOARD_SESSION_SECRET
-   wrangler secret put DASHBOARD_ENCRYPTION_KEY
-   wrangler secret put R2_PRESIGN_ACCESS_KEY_ID
-   wrangler secret put R2_PRESIGN_SECRET_ACCESS_KEY
+   wrangler secret put GITHUB_OAUTH_CLIENT_ID --config wrangler.local.jsonc
+   wrangler secret put GITHUB_OAUTH_CLIENT_SECRET --config wrangler.local.jsonc
+   wrangler secret put DASHBOARD_SESSION_SECRET --config wrangler.local.jsonc
+   wrangler secret put DASHBOARD_ENCRYPTION_KEY --config wrangler.local.jsonc
+   wrangler secret put R2_PRESIGN_ACCESS_KEY_ID --config wrangler.local.jsonc
+   wrangler secret put R2_PRESIGN_SECRET_ACCESS_KEY --config wrangler.local.jsonc
    ```
 
 5. **构建、部署、验证**——`/healthz` 会回报部署的版本，可直接确认线上跑的就是你 pin 的 tag：
 
    ```bash
    bun run build:spa        # 必需——SPA 产物不进 git
-   wrangler deploy          # 同时构建/推送 sandbox 容器镜像
+   wrangler deploy --config wrangler.local.jsonc   # 同时构建/推送 sandbox 容器镜像
    curl https://<your-worker>/healthz   # {"ok":true,"version":"vX.Y.Z"}
    ```
 
@@ -237,7 +243,7 @@ bun run typecheck
 bun test
 ```
 
-- 本地 `wrangler dev` 的 secrets 放 `.dev.vars`（gitignored）——见 `.env.example`。
+- 本地 `wrangler dev` 的 secrets 放 `.dev.vars`，渲染配置放 `wrangler.local.jsonc` / `wrangler.deploy.jsonc` / `.wrangler.env`（均已 gitignored）——见 `.env.example`。
 - 审查 runner CLI（镜像内入口）：`bun run review --level <quick|default|deep> --input <json-file>` —— 在 stdout 打印 `mstar.review/v1` envelope JSON。
 - Sandbox 冒烟：`bun run scripts/sandbox-smoke.ts`（需 `SMOKE_APP_ID` / `SMOKE_PRIVATE_KEY`；见文件头）——它铸造与 Worker 相同的仓库限定**只读** `sandbox-read` grant，返回 capability 越界即 fail-closed；完整 runbook 见 [`docs/deploy.md`](docs/deploy.md#sandbox-smoke)。
 

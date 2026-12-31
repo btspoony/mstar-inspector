@@ -35,7 +35,9 @@ function deployJobSteps(path: string): Step[] {
 }
 
 function nameOf(step: string): string {
-  return /^- name: (?:"([^"]*)"|([^#]*?))$/.exec(step.split("\n")[0] ?? "")?.[1] ?? step.split("\n")[0] ?? "";
+  const line = (step.split("\n")[0] ?? "").trim();
+  const match = /^- name: (?:"([^"]*)"|([^#]*?))$/.exec(line);
+  return match?.[1] ?? match?.[2] ?? line;
 }
 
 function bucketSteps(steps: Step[]): Step[] {
@@ -102,6 +104,37 @@ function runStep(step: Step, result: "created" | "duplicate" | "unrelated") {
   }
 }
 
+  test("both workflows render ./wrangler.deploy.jsonc before config-bound wrangler calls", () => {
+    for (const [label, path] of [
+      ["staging", STAGING],
+      ["production", PRODUCTION],
+    ] as const) {
+      const steps = deployJobSteps(path);
+      const render = steps.find((step) => step.name === "Render wrangler config");
+      expect(render, `${label}: no Render wrangler config step`).toBeDefined();
+      expect(render!.text, `${label}: render step must write ./wrangler.deploy.jsonc`).toContain(
+        "--out ./wrangler.deploy.jsonc",
+      );
+      expect(render!.text, `${label}: render step must not use $RUNNER_TEMP`).not.toContain("$RUNNER_TEMP");
+      const firstConfigWrangler = steps.findIndex((step) =>
+        /bunx wrangler (d1 migrations apply|d1 execute|deploy|secret bulk|deployments list|r2 bucket create)\b/.test(
+          commandText(step.text),
+        ),
+      );
+      expect(firstConfigWrangler, `${label}: no config-bound wrangler invocation found`).toBeGreaterThan(-1);
+      expect(steps.indexOf(render!), `${label}: render must precede config-bound wrangler calls`).toBeLessThan(
+        firstConfigWrangler,
+      );
+      if (label === "production") {
+        const names = steps.map((step) => step.name);
+        expect(steps.indexOf(render!)).toBeGreaterThan(names.indexOf("Assert tag identity"));
+        expect(steps.indexOf(render!)).toBeGreaterThan(
+          names.indexOf("Validate the tag against the checked-out version surfaces"),
+        );
+      }
+    }
+  });
+
 describe("deploy prerequisites — the private review-input bucket", () => {
   const config = JSON.parse(stripJsonComments(readFileSync(CONFIG, "utf8"))) as {
     r2_buckets?: Array<{ binding?: string; bucket_name?: string }>;
@@ -131,6 +164,7 @@ describe("deploy prerequisites — the private review-input bucket", () => {
       // The account check's token is step-scoped; a clean runner cannot create
       // (or even check) a bucket without this step's own token.
       expect(step!.text).toContain("CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}");
+      expect(step!.text).toContain("--config ./wrangler.deploy.jsonc");
     }
   });
 

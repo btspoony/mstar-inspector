@@ -328,12 +328,12 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
 
     const routes = asArray(production.routes);
     expect(routes, `wrangler.jsonc: prod Ops API route`).toContainEqual({
-      pattern: "inspector.mstar.page/api/ops/*",
-      zone_name: "mstar.page",
+      pattern: "__PROD_ROUTE_HOST__/api/ops/*",
+      zone_name: "__PROD_ZONE_NAME__",
     });
     expect(
-      routes.filter((entry) => entry.zone_name !== "mstar.page" || "custom_domain" in entry),
-      `wrangler.jsonc: prod routes are Workers Routes on the mstar.page zone — a Custom Domain ` +
+      routes.filter((entry) => entry.zone_name !== "__PROD_ZONE_NAME__" || "custom_domain" in entry),
+      `wrangler.jsonc: prod routes are Workers Routes on the __PROD_ZONE_NAME__ zone — a Custom Domain ` +
         `would claim the whole hostname the marketing Worker needs`,
     ).toEqual([]);
   });
@@ -344,7 +344,7 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
     expect(
       WORKER_ENTRY_PATHS.filter(
         (path) =>
-          !patterns.some((pattern) => routePatternMatches(pattern, `inspector.mstar.page${path}`)),
+          !patterns.some((pattern) => routePatternMatches(pattern, `__PROD_ROUTE_HOST__${path}`)),
       ),
       `wrangler.jsonc: these entry URLs match no production route, so the marketing Worker answers them`,
     ).toEqual([]);
@@ -406,6 +406,63 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
       expect(vars, `wrangler.jsonc: ${label} must not declare the billing gateway secret`).not.toHaveProperty(
         "BILLING_GATEWAY_SECRET",
       );
+    }
+  });
+});
+
+describe("public wrangler template hygiene", () => {
+  const template = readFileSync(CONFIG_PATH, "utf8");
+
+  test("carries only synthetic resource coordinates, never raw hex ids or production host literals", () => {
+    const identityValues = [
+      ...asArray(staging.kv_namespaces).map((entry) => ["staging kv id", entry.id]),
+      ...asArray(staging.d1_databases).map((entry) => ["staging d1 id", entry.database_id]),
+      ...asArray(production.kv_namespaces).map((entry) => ["production kv id", entry.id]),
+      ...asArray(production.d1_databases).map((entry) => ["production d1 id", entry.database_id]),
+      ...asArray(production.routes).flatMap((entry) => [
+        ["production route pattern", entry.pattern],
+        ["production route zone", entry.zone_name],
+      ]),
+    ];
+    expect(identityValues.length).toBeGreaterThan(0);
+    for (const [label, value] of identityValues) {
+      expect(String(value), `${label} must carry an explicit synthetic placeholder`).toMatch(
+        /^__[A-Z0-9_]+__/,
+      );
+    }
+    expect(template, "wrangler.jsonc leaks a raw 32-hex identifier").not.toMatch(/[0-9a-f]{32}/i);
+    expect(template, "wrangler.jsonc leaks a raw UUID identifier").not.toMatch(
+      /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+    );
+  });
+
+  test("declares explicit placeholders for every externally injected resource coordinate", () => {
+    for (const token of [
+      "__STAGING_KV_ID__",
+      "__STAGING_D1_ID__",
+      "__PROD_KV_ID__",
+      "__PROD_D1_ID__",
+      "__PROD_ROUTE_HOST__",
+      "__PROD_ZONE_NAME__",
+    ]) {
+      expect(template, `wrangler.jsonc is missing placeholder ${token}`).toContain(token);
+    }
+    expect(asArray(staging.kv_namespaces)[0]?.id).toBe("__STAGING_KV_ID__");
+    expect(asArray(staging.d1_databases)[0]?.database_id).toBe("__STAGING_D1_ID__");
+    expect(asArray(production.kv_namespaces)[0]?.id).toBe("__PROD_KV_ID__");
+    expect(asArray(production.d1_databases)[0]?.database_id).toBe("__PROD_D1_ID__");
+    const routes = asArray(production.routes);
+    expect(routes.length).toBe(12);
+    for (const route of routes) {
+      expect(route.zone_name).toBe("__PROD_ZONE_NAME__");
+      expect(String(route.pattern).startsWith("__PROD_ROUTE_HOST__/")).toBe(true);
+    }
+  });
+
+  test(".gitignore ignores the rendered and local wrangler config artifacts", () => {
+    const entries = readFileSync(join(REPO_ROOT, ".gitignore"), "utf8").split(/\r?\n/);
+    for (const entry of ["wrangler.local.jsonc", ".wrangler.env", "wrangler.deploy.jsonc"]) {
+      expect(entries, `.gitignore is missing ${entry}`).toContain(entry);
     }
   });
 });
