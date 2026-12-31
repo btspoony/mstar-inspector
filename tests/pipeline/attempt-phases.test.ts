@@ -12417,6 +12417,65 @@ describe("the review-attempt log · branch matrix", () => {
       ).toEqual({ n: 0 });
     });
 
+    test("a confirmed degraded publication with both reclassify and fallback failing keeps the old wording and no refund", async () => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = "not a verdict";
+      const ref = makeRef(payload);
+      const step = await prepareAttempt(deps, ref);
+      if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+      const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+      const { deps: reviewing } = await makeDeps({ db });
+      await reviewAttempt(reviewing, ref, prepared);
+      seedChargedConsume(db, ATTEMPT_ID, 25_000);
+
+      const { deps: collecting } = await makeDeps({ db });
+      const baseStore = collecting.failureStore;
+      collecting.failureStore = {
+        ...baseStore,
+        reclassify: async () => {
+          throw new Error("injected: reclassify lost");
+        },
+      } as ProcessDeps["failureStore"];
+      const baseDb = collecting.env.DB as unknown as { prepare: (sql: string) => unknown };
+      collecting.env.DB = new Proxy(baseDb as object, {
+        get(target, prop) {
+          if (prop === "prepare") {
+            return (sql: string) => {
+              if (sql.includes("UPDATE review_failures SET error_code")) {
+                throw new Error("injected: fallback update lost");
+              }
+              return (target as { prepare: (sql: string) => unknown }).prepare(sql);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }) as never;
+      const events: Promise<unknown>[] = [];
+      collecting.background = { waitUntil: (promise) => events.push(promise) };
+      expect(await collectAttempt(collecting, ref, prepared)).toEqual({
+        kind: "settled",
+        outcome: { kind: "degraded" },
+      });
+      await Promise.allSettled(events);
+
+      expect(failureRows(db)).toEqual([
+        expect.objectContaining({
+          id: `${ATTEMPT_ID}:parse`,
+          error_code: "review.output.invalid",
+          message: FAILURE_SUMMARIES["review.output.invalid"],
+        }),
+      ]);
+      expect(
+        db.raw
+          .prepare(`SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`)
+          .get(`refund:usage-attempt:${ATTEMPT_ID}`),
+      ).toEqual({ n: 0 });
+    });
+
     test("a foreign terminal failed degraded journal settles the attempt as failed without superseding it", async () => {
       const { deps, db } = await makeDeps();
       const payload = makePayload();

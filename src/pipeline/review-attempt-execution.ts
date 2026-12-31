@@ -60,6 +60,7 @@ import {
 } from "../store/review-input-store";
 import { planReviewInputManifest } from "../store/review-input-manifest";
 import {
+  reclassifyFailureStatement,
   settlementFailureRowStatement,
   type FailureStage,
   type FailureStore,
@@ -7034,21 +7035,20 @@ async function collectPhase(
           deps.log.warn(fields, `degraded row reclassify failed (falling back to the non-refund message): ${detail}`);
           emitStoreFault(deps, attemptId, "review_failures", "write", detail, progress.secretValues);
           try {
-            await (deps.env.DB as unknown as D1Like)
-              .prepare("UPDATE review_failures SET error_code = ?, message = ? WHERE id = ?")
-              .bind(
-                "review.output.degraded_published",
-                FAILURE_SUMMARIES["review.output.degraded_published"],
-                `${attemptId}:parse`,
-              )
-              .run();
+            await reclassifyFailureStatement(deps.env.DB as unknown as D1Like, {
+              id: `${attemptId}:parse`,
+              code: "review.output.degraded_published",
+              message: FAILURE_SUMMARIES["review.output.degraded_published"],
+            }).run();
           } catch (fallbackErr) {
             const fallbackDetail = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+            // One store-fault record is kept for the failure-store reclassify
+            // fault; a fallback refusal is logged here without emitting a
+            // second record for the same write.
             deps.log.warn(
               fields,
               `degraded row fallback message update failed (the row keeps its pre-publish summary): ${fallbackDetail}`,
             );
-            emitStoreFault(deps, attemptId, "review_failures", "write", fallbackDetail, progress.secretValues);
           }
         }
       }

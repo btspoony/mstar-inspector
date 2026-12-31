@@ -299,14 +299,21 @@ export function settlementFailureRowStatement(
     );
 }
 
+/** The one reclassify UPDATE, shared with callers' durable fallback path. */
+export function reclassifyFailureStatement(
+  db: Pick<D1Like, "prepare">,
+  input: { id: string; code: FailureCode; message: string },
+): D1StatementLike {
+  return db
+    .prepare("UPDATE review_failures SET error_code = ?, message = ? WHERE id = ?")
+    .bind(input.code, input.message, input.id);
+}
+
 /** Create the failure store over one D1 handle. */
 export function createFailureStore(db: D1Like): FailureStoreWithCounts {
   return {
     async reclassify(input: { id: string; code: FailureCode; message: string }): Promise<void> {
-      await db
-        .prepare("UPDATE review_failures SET error_code = ?, message = ? WHERE id = ?")
-        .bind(input.code, input.message, input.id)
-        .run();
+      await reclassifyFailureStatement(db, input).run();
     },
     async record(input: ReviewFailureInput): Promise<void> {
       if (!FAILURE_STAGES.includes(input.stage)) {
