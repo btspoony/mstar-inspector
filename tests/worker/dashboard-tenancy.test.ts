@@ -267,15 +267,15 @@ describe("the pre-workspace App face is retired", () => {
     }
   });
 
-  test("the dead workspace review-bot settings route is absent while the audit route remains", async () => {
+  test("the workspace review-bot settings route remains while the audit route serves", async () => {
     const { db } = tenancyFixture();
     const env = envFor(db);
 
-    const dead = await worker.fetch(
+    const settings = await worker.fetch(
       await authedRequest("/dashboard/acme/api/review-bots/app-acme/settings", "dana"),
       env,
     );
-    expect(dead.status).toBe(404);
+    expect(settings.status).toBe(200);
 
     const audit = await worker.fetch(
       await authedRequest("/dashboard/acme/api/audit", "dana"),
