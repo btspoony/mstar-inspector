@@ -157,10 +157,10 @@ bun scripts/render-wrangler-config.ts --env all --out wrangler.local.jsonc
 ```
 
 `--env` defaults to `staging` and `--out` defaults to `wrangler.local.jsonc`.
-`--out` must resolve inside the repository root — paths escaping it (`../…`
-or absolute paths outside the repo) are rejected — because Wrangler resolves
-`main`, `assets`, migrations and container paths relative to the `--config`
-file's directory. `--env staging` requires only `STAGING_KV_ID` +
+`--out` must be a file directly in the repository root (e.g. `wrangler.local.jsonc`
+or `./wrangler.deploy.jsonc`) — subdirectory paths and paths outside the repo
+are rejected — because Wrangler resolves `main`, `assets`, migrations and
+container paths relative to the `--config` file's directory. `--env staging` requires only `STAGING_KV_ID` +
 `STAGING_D1_ID` and omits `env.production`; `--env production` requires the
 four `PROD_*` values and drops the top-level staging
 `kv_namespaces`/`d1_databases` (both restated under `env.production`); `--env
@@ -1135,11 +1135,13 @@ Each deploy run performs, in order:
 
 ### Cloudflare resources (one-time)
 
-All bindings are declared in `wrangler.jsonc`; the backing resources must
-exist before the first deploy:
+All bindings are declared in the `wrangler.jsonc` placeholder template; the
+backing resources must exist before the first deploy, and their real
+coordinates come from the rendered `wrangler.local.jsonc` (`STAGING_KV_ID` /
+`STAGING_D1_ID`, § Wrangler config template and rendering):
 
-- KV namespace `IDEMPOTENCY_KV` (id `<staging-kv-id>`, already in
-  `wrangler.jsonc`).
+- KV namespace `IDEMPOTENCY_KV` (id `<staging-kv-id>`, supplied by
+  `STAGING_KV_ID`; the template carries `__STAGING_KV_ID__`).
 - Queues — create the pair and the review-signal queue before deploy (the
   consumer config references the DLQ by name; the optional review-signal queue
   backs the `REVIEW_SIGNAL_QUEUE` producer, and a self-hosted deployment may
@@ -1149,8 +1151,8 @@ exist before the first deploy:
   wrangler queues create review-dlq
   wrangler queues create review-signal-queue
   ```
-- D1 database `mstar-inspector-db` (id
-  `<staging-d1-id>`, already in `wrangler.jsonc`) with
+- D1 database `mstar-inspector-db` (id `<staging-d1-id>`, supplied by
+  `STAGING_D1_ID`; the template carries `__STAGING_D1_ID__`) with
   migrations applied — see below.
 - Containers: no separate setup — the `SandboxV1` DO class (NEW class + namespace +
   `v2` `new_sqlite_classes` tag; a container application cannot change scheduling policy in

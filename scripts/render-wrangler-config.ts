@@ -16,14 +16,15 @@
  * Template subset: JSON plus `//` line comments and block comments.
  * Trailing commas, single quotes and unquoted keys are NOT supported;
  * unterminated strings or block comments fail closed.
- * `--out` must resolve inside the repository root because Wrangler resolves
- * `main`, `assets`, migrations and container paths relative to the config.
+ * `--out` must resolve to a file directly in the repository root (not a
+ * subdirectory) because Wrangler resolves `main`, `assets`, migrations and
+ * container paths relative to the config file's directory.
  *
  * Fail-closed: missing/blank/whitespace/placeholder values and malformed
  * shapes abort before any file is written, and values are never printed.
  */
 import { chmodSync, readFileSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { stripJsonComments } from "./check-image-inputs";
 
@@ -149,9 +150,8 @@ function assertStrictJsonc(text: string): void {
 
 function resolveOutPath(out: string): string {
   const target = resolve(process.cwd(), out);
-  const rel = relative(REPO_ROOT, target);
-  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
-    fail("--out must resolve inside the repository root");
+  if (dirname(target) !== REPO_ROOT) {
+    fail("--out must be a file directly in the repository root, not a subdirectory or outside path");
   }
   return target;
 }

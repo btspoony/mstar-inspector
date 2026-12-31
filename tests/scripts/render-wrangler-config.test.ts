@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -47,9 +48,8 @@ function baseEnv(): Record<string, string> {
 function runRenderer(
   env: Partial<Record<(typeof ENV_KEYS)[number], string>>,
   extraArgs: string[] = [],
-): { code: number; out: string; outPath: string; dir: string } {
-  const dir = mkdtempSync(join(REPO_ROOT, ".render-wrangler-test-"));
-  const outPath = join(dir, "wrangler.rendered.jsonc");
+): { code: number; out: string; outPath: string } {
+  const outPath = join(REPO_ROOT, `.render-wrangler-test-${process.pid}-${randomUUID()}.jsonc`);
   const proc = Bun.spawnSync(["bun", SCRIPT, ...extraArgs, "--out", outPath], {
     cwd: REPO_ROOT,
     stdout: "pipe",
@@ -60,20 +60,19 @@ function runRenderer(
     code: proc.exitCode ?? -1,
     out: proc.stdout.toString() + proc.stderr.toString(),
     outPath,
-    dir,
   };
 }
 
 function withRun<T>(
   mode: "staging" | "production" | "all",
   env: Partial<Record<(typeof ENV_KEYS)[number], string>>,
-  fn: (result: { code: number; out: string; outPath: string; dir: string }) => T,
+  fn: (result: { code: number; out: string; outPath: string }) => T,
 ): T {
   const result = runRenderer(env, ["--env", mode]);
   try {
     return fn(result);
   } finally {
-    rmSync(result.dir, { recursive: true, force: true });
+    rmSync(result.outPath, { force: true });
   }
 }
 
@@ -285,7 +284,7 @@ describe("render-wrangler-config.ts", () => {
     );
     expect(proc.exitCode, proc.stderr.toString()).not.toBe(0);
     expect(proc.stdout.toString() + proc.stderr.toString()).toContain(
-      "--out must resolve inside the repository root",
+      "--out must be a file directly in the repository root",
     );
     expect(existsSync(outside)).toBe(false);
 
@@ -305,10 +304,38 @@ describe("render-wrangler-config.ts", () => {
     );
     expect(relative.exitCode, relative.stderr.toString()).not.toBe(0);
     expect(relative.stdout.toString() + relative.stderr.toString()).toContain(
-      "--out must resolve inside the repository root",
+      "--out must be a file directly in the repository root",
     );
     expect(existsSync(join(REPO_ROOT, escape))).toBe(false);
     rmSync(outside, { force: true });
     rmSync(join(REPO_ROOT, escape), { force: true });
+  });
+
+  test("rejects --out paths in a repository subdirectory and writes no file", () => {
+    const dir = join(REPO_ROOT, `.qc-render-subdir-${process.pid}`);
+    const target = join(dir, "wrangler.local.jsonc");
+    mkdirSync(dir, { recursive: true });
+    try {
+      const proc = Bun.spawnSync(
+        ["bun", SCRIPT, "--env", "staging", "--out", target],
+        {
+          cwd: REPO_ROOT,
+          stdout: "pipe",
+          stderr: "pipe",
+          env: {
+            ...baseEnv(),
+            STAGING_KV_ID: SYNTHETIC.STAGING_KV_ID,
+            STAGING_D1_ID: SYNTHETIC.STAGING_D1_ID,
+          },
+        },
+      );
+      expect(proc.exitCode, proc.stderr.toString()).not.toBe(0);
+      expect(proc.stdout.toString() + proc.stderr.toString()).toContain(
+        "--out must be a file directly in the repository root",
+      );
+      expect(existsSync(target)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
