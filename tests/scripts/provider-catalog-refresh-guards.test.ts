@@ -69,7 +69,11 @@ describe("refresh-catalog.yml step chain", () => {
     expect(runs).toContain("bun run provider:catalog");
     expect(runs).toContain("bun scripts/check-image-inputs.ts --base origin/main --write");
     expect(runs).toContain("bun run typecheck");
-    expect(runs).toContain("bun test tests");
+    expect(runs).toContain("bun test --isolate");
+    expect(runs).not.toMatch(/\bbun test tests\b/);
+    const testStep = byId.get("test");
+    expect(testStep?.run).toContain("bun test --isolate");
+    expect(testStep?.run).not.toMatch(/\bbun test tests\b/);
   });
 
   test("an unchanged tree stops before verification and before any PR step", () => {
