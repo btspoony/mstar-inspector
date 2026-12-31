@@ -1,6 +1,6 @@
 import { FAILURE_SUMMARIES, isAutoRefundFailureCode } from "../contracts/failure-codes";
 import type { ReviewJobPayload } from "../contracts/review-job";
-import { refundPlatformFaultExecution } from "../store/billing-refund";
+import { readRecordedFailureCode, refundPlatformFaultExecution } from "../store/billing-refund";
 import { settlementFailureRowStatement } from "../store/failure-store";
 import { terminalSettlementStatements, type ReviewTokenUsageWrite } from "../store/token-usage-store";
 import type { D1Like } from "../store/types";
@@ -80,8 +80,9 @@ export async function settlePreemptedAttempt(
   );
   const launchFailed = recordReviewFailureStatement(db, input.attemptId, nowMs);
   await db.batch(terminalSettlementStatements(db, { failureRow, launchFailed, usage }));
-  if (isAutoRefundFailureCode(input.code)) {
-    await refundPlatformFaultExecution(db, { attemptId: input.attemptId, failureCode: input.code });
+  const recordedCode = await readRecordedFailureCode(db, input.attemptId);
+  if (isAutoRefundFailureCode(recordedCode)) {
+    await refundPlatformFaultExecution(db, { attemptId: input.attemptId, failureCode: recordedCode });
   }
   return { kind: "settled", usageRows: usage === null ? 0 : usage.buckets.length };
 }

@@ -66,7 +66,7 @@ import {
   type ReviewFailureInput,
 } from "../store/failure-store";
 import { terminalSettlementStatements } from "../store/token-usage-store";
-import { refundPlatformFaultExecution } from "../store/billing-refund";
+import { readRecordedFailureCode, refundPlatformFaultExecution } from "../store/billing-refund";
 import {
   hasUsageEventForAttempt,
   hasUsageEventForExecutionToken,
@@ -6999,10 +6999,6 @@ async function collectPhase(
         });
         const foreign = await readPublication(deps.env.DB, degradedOutcome.foreignPublicationId).catch(() => null);
         if (foreign !== null && (foreign.phase === "failed" || foreign.phase === "superseded")) {
-          await refundPlatformFaultExecution(deps.env.DB as unknown as D1Like, {
-            attemptId,
-            failureCode: "review.internal.unclassified",
-          });
           return {
             kind: "failed",
             failure: terminalJournalFailure(headSha, foreign.id, foreign.phase),
@@ -7014,10 +7010,6 @@ async function collectPhase(
           discharge: { discharged: false, owner: "publication-recovery", reason: "recovery-held" },
         };
       }
-      await refundPlatformFaultExecution(deps.env.DB as unknown as D1Like, {
-        attemptId,
-        failureCode: "review.output.invalid",
-      });
       await check?.terminalize(null, "degraded-not-posted");
       await settleAttemptPublication(
         deps,
@@ -7025,6 +7017,7 @@ async function collectPhase(
         fields,
         degradedOutcome.publicationClosed ? ["publication"] : [],
       );
+      await refundRecordedPlatformFault(deps, attemptId);
     } else {
       await check?.terminalize(degradedOutcome.publicationId, "publication-unknown");
       if (degradedOutcome.phase === "confirmed") {
@@ -7038,8 +7031,25 @@ async function collectPhase(
           });
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
-          deps.log.warn(fields, `degraded row reclassify failed (the row keeps its pre-publish summary): ${detail}`);
+          deps.log.warn(fields, `degraded row reclassify failed (falling back to the non-refund message): ${detail}`);
           emitStoreFault(deps, attemptId, "review_failures", "write", detail, progress.secretValues);
+          try {
+            await (deps.env.DB as unknown as D1Like)
+              .prepare("UPDATE review_failures SET error_code = ?, message = ? WHERE id = ?")
+              .bind(
+                "review.output.degraded_published",
+                FAILURE_SUMMARIES["review.output.degraded_published"],
+                `${attemptId}:parse`,
+              )
+              .run();
+          } catch (fallbackErr) {
+            const fallbackDetail = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+            deps.log.warn(
+              fields,
+              `degraded row fallback message update failed (the row keeps its pre-publish summary): ${fallbackDetail}`,
+            );
+            emitStoreFault(deps, attemptId, "review_failures", "write", fallbackDetail, progress.secretValues);
+          }
         }
       }
     }
@@ -9842,22 +9852,9 @@ export type SettlementConclusion = {
 
 async function refundRecordedPlatformFault(deps: ProcessDeps, attemptId: string): Promise<void> {
   const db = deps.env.DB as unknown as D1Like;
-  const row = await db
-    .prepare(
-      `SELECT error_code FROM review_failures
-        WHERE id = ?1
-           OR (track_id = ?1 AND stage NOT IN ('recheck', 'usage', 'rate-limit'))
-        ORDER BY CASE
-                   WHEN id = ?1 THEN 0
-                   WHEN id = (?1 || ':parse') THEN 1
-                   ELSE 2
-                 END, rowid
-        LIMIT 1`,
-    )
-    .bind(attemptId)
-    .first<{ error_code: string | null }>();
-  if (row === null || !isAutoRefundFailureCode(row.error_code)) return;
-  await refundPlatformFaultExecution(db, { attemptId, failureCode: row.error_code });
+  const code = await readRecordedFailureCode(db, attemptId);
+  if (!isAutoRefundFailureCode(code)) return;
+  await refundPlatformFaultExecution(db, { attemptId, failureCode: code });
 }
 
 export async function settleAttemptFailure(
@@ -10456,7 +10453,7 @@ async function settleAttemptFailureCore(
       return done({ kind: "unknown" });
     }
     await recordUnresolvedHeadDebt(deps, ref, failure);
-    await refundPlatformFaultExecution(deps.env.DB as unknown as D1Like, { attemptId, failureCode: code });
+    await refundRecordedPlatformFault(deps, attemptId);
     await check?.terminalize(null, "budget-exhausted", undefined, budgetOutcome);
     await markSettled(["failure-row"]);
     await releaseManualRerunClaimForPayload(deps.env.DB, payload, "failed", deps.log);
@@ -10624,7 +10621,7 @@ async function settleAttemptFailureCore(
   }
   await recordUnresolvedHeadDebt(deps, ref, failure);
   if (durableOutcome) {
-    await refundPlatformFaultExecution(deps.env.DB as unknown as D1Like, { attemptId, failureCode: code });
+    await refundRecordedPlatformFault(deps, attemptId);
   }
   // The Check carries the PUBLISHABLE half — phase, stage, class, attempt —
   // never the runner-controlled message body the row keeps for the operator.

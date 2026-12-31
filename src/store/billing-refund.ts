@@ -1,6 +1,7 @@
 /**
  * Deterministic, at-most-once automatic Credit refunds for charged reviews that
- * end on a closed-set platform fault with no durable publication.
+ * end on a closed-set platform fault without a durable or still-sendable
+ * publication.
  *
  * The original `consume` entries stay in the append-only ledger. A refund is
  * one deterministic, non-expiring `comp` lot `refund:<executionToken>` plus its
@@ -14,6 +15,18 @@ import { billingProjectionStatement } from "./billing-projection";
 import type { D1Like } from "./types";
 
 const MAX_SAFE_MICROS = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * A publication row that is or may still become a deliverable: persisted proof,
+ * a confirmed/applied phase, or a still-sendable phase without a proven
+ * zero-dispatch. Terminal `failed`/`superseded` rows without proof and proven
+ * zero-dispatch rows do not block the refund.
+ */
+const DURABLE_PUBLICATION_SQL = `(
+  p.proof_json IS NOT NULL
+  OR p.phase IN ('confirmed', 'applied')
+  OR (p.phase NOT IN ('failed', 'superseded') AND p.dispatch_state <> 'zero-dispatch')
+)`;
 
 export type PlatformFaultRefundNoopReason =
   | "code-not-refundable"
@@ -44,10 +57,46 @@ export function autoRefundEntryId(executionToken: string): string {
   return `refund:${executionToken}`;
 }
 
+/** The durable failure code for an attempt, preferring the main row then its parse diagnostic. */
+export async function readRecordedFailureCode(db: D1Like, attemptId: string): Promise<string | null> {
+  if (attemptId.length === 0) return null;
+  const row = await db
+    .prepare(
+      `SELECT error_code FROM review_failures
+        WHERE id = ?1
+           OR (track_id = ?1 AND stage NOT IN ('recheck', 'usage', 'rate-limit'))
+        ORDER BY CASE
+                   WHEN id = ?1 THEN 0
+                   WHEN id = (?1 || ':parse') THEN 1
+                   ELSE 2
+                 END, rowid
+        LIMIT 1`,
+    )
+    .bind(attemptId)
+    .first<{ error_code: string | null }>();
+  return row?.error_code ?? null;
+}
+
+async function hasDurablePublication(db: D1Like, attemptId: string): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS present FROM review_publications p
+        WHERE COALESCE(json_extract(p.payload_json, '$.admittedAttemptId'),
+                       json_extract(p.payload_json, '$.attemptId')) = ?1
+          AND ${DURABLE_PUBLICATION_SQL}
+        LIMIT 1`,
+    )
+    .bind(attemptId)
+    .first<{ present: number }>();
+  return row !== null;
+}
+
 /**
  * Refund the Credits consumed by one charged execution when its failure is in
- * the closed platform-fault set and the attempt has no `review_publications`
- * row. Idempotent: a replay returns `already-refunded` and appends nothing.
+ * the closed platform-fault set and the attempt has no durable or still-sendable
+ * publication. The publication guard is re-evaluated INSIDE the refund batch,
+ * so a concurrent publication commit and the refund cannot coexist. Idempotent:
+ * a replay returns `already-refunded` and appends nothing.
  */
 export async function refundPlatformFaultExecution(
   db: D1Like,
@@ -69,21 +118,9 @@ export async function refundPlatformFaultExecution(
   // publish, and a proven `zero-dispatch` row never left the Worker — neither
   // is a deliverable. A row still in `prepared`/`sending`/`unknown` without a
   // zero-dispatch proof stays conservative: it might yet reach the PR.
-  const published = await db
-    .prepare(
-      `SELECT 1 AS present FROM review_publications p
-        WHERE COALESCE(json_extract(p.payload_json, '$.admittedAttemptId'),
-                       json_extract(p.payload_json, '$.attemptId')) = ?1
-          AND (
-            p.proof_json IS NOT NULL
-            OR p.phase IN ('confirmed', 'applied')
-            OR (p.phase NOT IN ('failed', 'superseded') AND p.dispatch_state <> 'zero-dispatch')
-          )
-        LIMIT 1`,
-    )
-    .bind(input.attemptId)
-    .first<{ present: number }>();
-  if (published !== null) return { kind: "noop", reason: "publication-exists" };
+  if (await hasDurablePublication(db, input.attemptId)) {
+    return { kind: "noop", reason: "publication-exists" };
+  }
 
   const consumed = await db
     .prepare(
@@ -124,7 +161,9 @@ export async function refundPlatformFaultExecution(
   const at = (input.now ?? new Date()).toISOString();
   const amountMicros = Number(amount);
   // The guard is evaluated inside the write and the primary keys are the final
-  // at-most-once fence: concurrent recoveries cannot mint a second lot or entry.
+  // at-most-once fence: concurrent recoveries cannot mint a second lot or entry,
+  // and a publication committed after the pre-read blocks both inserts inside
+  // the same atomic batch.
   const results = await db.batch([
     db
       .prepare(
@@ -135,9 +174,15 @@ export async function refundPlatformFaultExecution(
          SELECT ?1, ?2, 'comp', ?3, ?3, NULL,
                 (SELECT COALESCE(MAX(sequence), 0) + 1 FROM billing_credit_lots WHERE workspace_id = ?2),
                 NULL, ?4, ?5
-          WHERE NOT EXISTS (SELECT 1 FROM billing_credit_lots WHERE id = ?1)`,
+          WHERE NOT EXISTS (SELECT 1 FROM billing_credit_lots WHERE id = ?1)
+            AND NOT EXISTS (
+              SELECT 1 FROM review_publications p
+               WHERE COALESCE(json_extract(p.payload_json, '$.admittedAttemptId'),
+                              json_extract(p.payload_json, '$.attemptId')) = ?6
+                 AND ${DURABLE_PUBLICATION_SQL}
+            )`,
       )
-      .bind(lotId, charged.workspace_id, amountMicros, executionToken, at),
+      .bind(lotId, charged.workspace_id, amountMicros, executionToken, at, input.attemptId),
     db
       .prepare(
         `INSERT INTO billing_credit_entries (
@@ -146,12 +191,22 @@ export async function refundPlatformFaultExecution(
          SELECT ?1, ?2, ?3, 'grant', granted_micros, ?4, ?5
            FROM billing_credit_lots
           WHERE id = ?3 AND workspace_id = ?2
-            AND NOT EXISTS (SELECT 1 FROM billing_credit_entries WHERE id = ?1)`,
+            AND NOT EXISTS (SELECT 1 FROM billing_credit_entries WHERE id = ?1)
+            AND NOT EXISTS (
+              SELECT 1 FROM review_publications p
+               WHERE COALESCE(json_extract(p.payload_json, '$.admittedAttemptId'),
+                              json_extract(p.payload_json, '$.attemptId')) = ?6
+                 AND ${DURABLE_PUBLICATION_SQL}
+            )`,
       )
-      .bind(entryId, charged.workspace_id, lotId, executionToken, at),
+      .bind(entryId, charged.workspace_id, lotId, executionToken, at, input.attemptId),
     billingProjectionStatement(db, charged.workspace_id, at),
   ]);
-  if ((results[1]?.meta.changes ?? 0) !== 1) return { kind: "noop", reason: "already-refunded" };
+  if ((results[1]?.meta.changes ?? 0) !== 1) {
+    return (await hasDurablePublication(db, input.attemptId))
+      ? { kind: "noop", reason: "publication-exists" }
+      : { kind: "noop", reason: "already-refunded" };
+  }
   return {
     kind: "refunded",
     workspaceId: charged.workspace_id,

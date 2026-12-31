@@ -16,6 +16,7 @@ import {
 } from "../../src/store/billing-projection";
 import { authorizeReviewExecution } from "../../src/store/review-credits";
 import { chargeUsage } from "../../src/store/usage-store";
+import type { D1Like } from "../../src/store/types";
 import { createMigratedTestD1, seedBot, type TestD1 } from "./helpers";
 
 const WORKSPACE = "default";
@@ -301,6 +302,36 @@ describe("auto-refund closed set", () => {
       expect(result).toMatchObject({ kind: "refunded", amountMicros: consumedMicros });
       expect(refundRows(db, executionToken).entries).toHaveLength(1);
     }
+  });
+
+  test("a publication committed after the pre-read blocks the refund inside the write batch", async () => {
+    const { db, attemptId, executionToken, now } = await chargedAttempt({
+      attemptId: "attempt-race-publication",
+    });
+    const before = await readCreditBalance(db, WORKSPACE, now);
+    const racing: D1Like = {
+      prepare: (query) => db.prepare(query),
+      batch: async (statements) => {
+        // The publication commits between the standalone pre-read and the
+        // refund write batch; the in-batch guard must block the lot and entry.
+        seedPublication(
+          db,
+          attemptId,
+          "confirmed",
+          { admittedAttemptId: attemptId },
+          { dispatchState: "completed", proofJson: '{"publicationId":"pub-raced"}' },
+        );
+        return db.batch(statements);
+      },
+    };
+    const result = await refundPlatformFaultExecution(racing, {
+      attemptId,
+      failureCode: "review.output.invalid",
+      now,
+    });
+    expect(result).toEqual({ kind: "noop", reason: "publication-exists" });
+    expect(refundRows(db, executionToken)).toEqual({ lots: [], entries: [] });
+    expect(await readCreditBalance(db, WORKSPACE, now)).toEqual(before);
   });
 
   test("concurrent duplicate refund calls append exactly one refund", async () => {

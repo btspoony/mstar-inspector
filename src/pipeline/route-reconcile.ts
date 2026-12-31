@@ -95,7 +95,7 @@ import {
   type SettlementEffect,
 } from "../store/review-route-store";
 import type { D1Like, D1StatementLike } from "../store/types";
-import { refundPlatformFaultExecution } from "../store/billing-refund";
+import { readRecordedFailureCode, refundPlatformFaultExecution } from "../store/billing-refund";
 import { appendAttemptEvents } from "../store/attempt-log-store";
 import { EVENT_WRITE_WAIT_MS } from "../contracts/log-event";
 
@@ -349,26 +349,10 @@ async function refundSettledPlatformFault(
   attemptId: string,
   knownCode: FailureCode | string | null,
 ): Promise<void> {
-  let code = knownCode;
-  if (code === null) {
-    const row = await env.DB
-      .prepare(
-        `SELECT error_code FROM review_failures
-          WHERE id = ?1
-             OR (track_id = ?1 AND stage NOT IN ('recheck', 'usage', 'rate-limit'))
-          ORDER BY CASE
-                     WHEN id = ?1 THEN 0
-                     WHEN id = (?1 || ':parse') THEN 1
-                     ELSE 2
-                   END, rowid
-          LIMIT 1`,
-      )
-      .bind(attemptId)
-      .first<{ error_code: string | null }>();
-    code = row?.error_code ?? null;
-  }
+  const db = env.DB as unknown as D1Like;
+  const code = knownCode ?? (await readRecordedFailureCode(db, attemptId));
   if (!isAutoRefundFailureCode(code)) return;
-  await refundPlatformFaultExecution(env.DB as unknown as D1Like, { attemptId, failureCode: code });
+  await refundPlatformFaultExecution(db, { attemptId, failureCode: code });
 }
 
 async function landSettlementEffects(

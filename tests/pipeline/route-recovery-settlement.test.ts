@@ -6228,6 +6228,80 @@ describe("platform-fault settlement auto-refund", () => {
     ).toEqual({ kind: "grant", amount_micros: 25_000 });
   });
 
+  test("a settlement replay decides the refund from the stored failure code", async () => {
+    const runnerBudgetPhase = {
+      class: "budget",
+      phase: "review",
+      stage: "runner",
+      headSha: null,
+      runnerReturned: true,
+      message: "runner budget exhausted",
+      window: "runner",
+      outcome: {
+        kind: "budget-exhausted",
+        cause: "runner-deadline",
+        tier: "default",
+        budgetWindow: "runner",
+        limitedBy: "tier-ceiling",
+        budgetMs: 600_000,
+        seatsDispatched: 1,
+        seatsStopped: 1,
+        changedLines: null,
+      },
+      sendAttemptPublicationId: null,
+    } as const;
+
+    for (const scenario of [
+      { stored: "review.superseded.preempted", expectRefund: false },
+      { stored: "review.output.invalid", expectRefund: true },
+    ] as const) {
+      const db = await createSeededTestD1();
+      const payload = makePayload();
+      const ref = makeRef(payload);
+      await launchedAttempt(db);
+      const executionToken = seedChargedExecution(db, 25_000);
+      db.raw
+        .prepare(
+          `INSERT INTO review_failures (
+             id, target_id, installation_id, owner, repo, pr_number, head_sha,
+             stage, error, error_code, track_id, message
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pipeline', 'existing', ?, ?, 'existing')`,
+        )
+        .run(
+          ATTEMPT_ID,
+          payload.targetId,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          payload.head_sha,
+          scenario.stored,
+          ATTEMPT_ID,
+        );
+      const deps = await makeDeps(db);
+      const phase =
+        scenario.expectRefund
+          ? ({
+              class: "failure",
+              phase: "review",
+              stage: "pipeline",
+              headSha: null,
+              runnerReturned: true,
+              message: "replayed failure with a non-refundable code",
+              code: "review.superseded.preempted",
+              sendAttemptPublicationId: null,
+            } as const)
+          : runnerBudgetPhase;
+      await settleAttemptFailure(deps, ref, phase, null);
+      expect(countOf(db, `SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`, `refund:${executionToken}`)).toBe(
+        scenario.expectRefund ? 1 : 0,
+      );
+      expect(
+        countOf(db, `SELECT COUNT(*) AS n FROM billing_credit_entries WHERE id = ?`, `refund:${executionToken}`),
+      ).toBe(scenario.expectRefund ? 1 : 0);
+    }
+  });
+
   test("a charged failure with a durable publication is not refunded", async () => {
     const db = await createSeededTestD1();
     const ref = makeRef(makePayload());

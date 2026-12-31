@@ -12288,6 +12288,135 @@ describe("the review-attempt log · branch matrix", () => {
       ).toEqual({ n: 0 });
     });
 
+    test("a failed degraded path with no durable failure row does not refund", async () => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = "not a verdict";
+      h.commenterState.preparedDegradedError = new PreparedSendRejected(
+        "degraded target no longer shows its expected version",
+      );
+      const ref = makeRef(payload);
+      const step = await prepareAttempt(deps, ref);
+      if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+      const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+      const { deps: reviewing } = await makeDeps({ db });
+      await reviewAttempt(reviewing, ref, prepared);
+      seedChargedConsume(db, ATTEMPT_ID, 25_000);
+
+      const { deps: collecting } = await makeDeps({ db });
+      const baseStore = collecting.failureStore;
+      collecting.failureStore = {
+        ...baseStore,
+        record: async (input: { stage?: string }) => {
+          if (input.stage === "parse") throw new Error("injected: parse failure row lost");
+          return baseStore.record(input as never);
+        },
+      } as ProcessDeps["failureStore"];
+      const events: Promise<unknown>[] = [];
+      collecting.background = { waitUntil: (promise) => events.push(promise) };
+      expect(await collectAttempt(collecting, ref, prepared)).toEqual({
+        kind: "settled",
+        outcome: { kind: "degraded" },
+      });
+      await Promise.allSettled(events);
+
+      expect(failureRows(db)).toHaveLength(0);
+      expect(
+        db.raw
+          .prepare(`SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`)
+          .get(`refund:usage-attempt:${ATTEMPT_ID}`),
+      ).toEqual({ n: 0 });
+      expect(
+        db.raw
+          .prepare(`SELECT COUNT(*) AS n FROM billing_credit_entries WHERE execution_token = ? AND kind = 'grant'`)
+          .get(`usage-attempt:${ATTEMPT_ID}`),
+      ).toEqual({ n: 0 });
+    });
+
+    test("a degraded publication with an unknown outcome does not refund", async () => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = "not a verdict";
+      h.commenterState.preparedDegradedError = new PublicationAuthorityUnavailable(
+        "another lane owns the degraded send",
+      );
+      const ref = makeRef(payload);
+      const step = await prepareAttempt(deps, ref);
+      if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+      const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+      const { deps: reviewing } = await makeDeps({ db });
+      await reviewAttempt(reviewing, ref, prepared);
+      seedChargedConsume(db, ATTEMPT_ID, 25_000);
+
+      const { deps: collecting } = await makeDeps({ db });
+      const events: Promise<unknown>[] = [];
+      collecting.background = { waitUntil: (promise) => events.push(promise) };
+      expect(await collectAttempt(collecting, ref, prepared)).toEqual({
+        kind: "settled",
+        outcome: { kind: "degraded" },
+      });
+      await Promise.allSettled(events);
+
+      expect(
+        db.raw
+          .prepare(`SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`)
+          .get(`refund:usage-attempt:${ATTEMPT_ID}`),
+      ).toEqual({ n: 0 });
+      expect(
+        db.raw
+          .prepare(`SELECT COUNT(*) AS n FROM billing_credit_entries WHERE execution_token = ? AND kind = 'grant'`)
+          .get(`usage-attempt:${ATTEMPT_ID}`),
+      ).toEqual({ n: 0 });
+    });
+
+    test("a confirmed degraded publication whose reclassify fails still clears the refund promise", async () => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = "not a verdict";
+      const ref = makeRef(payload);
+      const step = await prepareAttempt(deps, ref);
+      if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+      const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+      const { deps: reviewing } = await makeDeps({ db });
+      await reviewAttempt(reviewing, ref, prepared);
+      seedChargedConsume(db, ATTEMPT_ID, 25_000);
+
+      const { deps: collecting } = await makeDeps({ db });
+      const baseStore = collecting.failureStore;
+      collecting.failureStore = {
+        ...baseStore,
+        reclassify: async () => {
+          throw new Error("injected: reclassify lost");
+        },
+      } as ProcessDeps["failureStore"];
+      const events: Promise<unknown>[] = [];
+      collecting.background = { waitUntil: (promise) => events.push(promise) };
+      expect(await collectAttempt(collecting, ref, prepared)).toEqual({
+        kind: "settled",
+        outcome: { kind: "degraded" },
+      });
+      await Promise.allSettled(events);
+
+      expect(failureRows(db)).toEqual([
+        expect.objectContaining({
+          id: `${ATTEMPT_ID}:parse`,
+          error_code: "review.output.degraded_published",
+          message: FAILURE_SUMMARIES["review.output.degraded_published"],
+        }),
+      ]);
+      expect(
+        db.raw
+          .prepare(`SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`)
+          .get(`refund:usage-attempt:${ATTEMPT_ID}`),
+      ).toEqual({ n: 0 });
+    });
+
     test("a foreign terminal failed degraded journal settles the attempt as failed without superseding it", async () => {
       const { deps, db } = await makeDeps();
       const payload = makePayload();
@@ -12360,11 +12489,34 @@ describe("the review-attempt log · branch matrix", () => {
         .get() as { phase: string; payload_json: string };
       expect(row.phase).toBe("failed");
       expect(JSON.parse(row.payload_json).body).toBe("historical degraded body");
+      const refundLotId = `refund:usage-attempt:${ATTEMPT_ID}`;
       expect(
-        db.raw.prepare(`SELECT kind, amount_micros FROM billing_credit_entries WHERE id = ?`).get(
-          `refund:usage-attempt:${ATTEMPT_ID}`,
-        ),
+        db.raw.prepare(`SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`).get(refundLotId),
+      ).toEqual({ n: 0 });
+
+      // A failed / unknown terminal settlement writes no durable failure row, so
+      // no refund may land.
+      const { deps: faulting } = await makeDeps({ db });
+      faulting.env = {
+        ...faulting.env,
+        DB: failingFailureRowBatch(faulting.env.DB as unknown as D1Like) as never,
+      };
+      const unsettled = await settleAttemptFailureResult(faulting, ref, collected.failure, prepared);
+      expect(unsettled.outcome).toEqual({ kind: "unknown" });
+      expect(
+        db.raw.prepare(`SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`).get(refundLotId),
+      ).toEqual({ n: 0 });
+
+      // Once the durable terminal failure row lands, exactly one refund lands.
+      const { deps: settling } = await makeDeps({ db });
+      const settled = await settleAttemptFailureResult(settling, ref, collected.failure, prepared);
+      expect(settled.outcome).toEqual({ kind: "ok" });
+      expect(
+        db.raw.prepare(`SELECT kind, amount_micros FROM billing_credit_entries WHERE id = ?`).get(refundLotId),
       ).toEqual({ kind: "grant", amount_micros: 25_000 });
+      expect(
+        db.raw.prepare(`SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`).get(refundLotId),
+      ).toEqual({ n: 1 });
     });
 
     test("a settlement-owned degradation stores settlement-owned", async () => {

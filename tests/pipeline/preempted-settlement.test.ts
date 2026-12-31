@@ -435,6 +435,75 @@ describe("settlePreemptedAttempt", () => {
     expect(countOf(db, `SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`, lotId)).toBe(1);
   });
 
+  test("a replay uses the stored failure code, not the incoming one", async () => {
+    function seedExistingFailure(db: TestD1, code: string): void {
+      db.raw
+        .prepare(
+          `INSERT INTO review_failures (
+             id, target_id, installation_id, owner, repo, pr_number, head_sha,
+             stage, error, error_code, track_id, message
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pipeline', 'existing', ?, ?, 'existing')`,
+        )
+        .run(
+          ATTEMPT,
+          TARGET,
+          PAYLOAD.installation_id,
+          PAYLOAD.owner,
+          PAYLOAD.repo,
+          PAYLOAD.pr_number,
+          PAYLOAD.head_sha,
+          code,
+          ATTEMPT,
+        );
+    }
+
+    const supersededDb = freshDb();
+    seedLaunch(supersededDb, "launched");
+    seedChargedExecution(supersededDb, `usage-attempt:${ATTEMPT}`, 25_000);
+    seedExistingFailure(supersededDb, "review.superseded.preempted");
+    const supersededResult = await settlePreemptedAttempt(
+      supersededDb,
+      {
+        attemptId: ATTEMPT,
+        payload: PAYLOAD,
+        workspaceId: WORKSPACE,
+        tokenUsage: null,
+        launchNonce: NONCE,
+        mode: "forced-kill",
+        code: "review.runner.unresponsive",
+      },
+      NOW_MS,
+    );
+    expect(supersededResult).toEqual({ kind: "settled", usageRows: 0 });
+    expect(countOf(supersededDb, `SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`, `refund:usage-attempt:${ATTEMPT}`)).toBe(0);
+    expect((await readCreditBalance(supersededDb, "default", new Date())).availableMicros).toBe(975_000);
+
+    const closedDb = freshDb();
+    seedLaunch(closedDb, "launched");
+    seedChargedExecution(closedDb, `usage-attempt:${ATTEMPT}`, 25_000);
+    seedExistingFailure(closedDb, "review.output.invalid");
+    const closedResult = await settlePreemptedAttempt(
+      closedDb,
+      {
+        attemptId: ATTEMPT,
+        payload: PAYLOAD,
+        workspaceId: WORKSPACE,
+        tokenUsage: null,
+        launchNonce: NONCE,
+        mode: "forced-kill",
+        code: "review.superseded.preempted",
+      },
+      NOW_MS,
+    );
+    expect(closedResult).toEqual({ kind: "settled", usageRows: 0 });
+    expect(
+      closedDb.raw
+        .query(`SELECT kind, amount_micros FROM billing_credit_entries WHERE id = ?`)
+        .get(`refund:usage-attempt:${ATTEMPT}`),
+    ).toEqual({ kind: "grant", amount_micros: 25_000 });
+    expect(countOf(closedDb, `SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`, `refund:usage-attempt:${ATTEMPT}`)).toBe(1);
+  });
+
   test("a charged supersession is not auto-refunded", async () => {
     const db = freshDb();
     seedLaunch(db, "launched");
