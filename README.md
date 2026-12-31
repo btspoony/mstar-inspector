@@ -75,20 +75,26 @@ Deploy a pinned release to your own Cloudflare account:
    bun install
    ```
 
-2. **Create your Cloudflare resources** and point the config at them — the two ids committed in `wrangler.jsonc` are this repo's, replace both with yours:
+2. **Create your Cloudflare resources** and render a local config — the tracked `wrangler.jsonc` is a public placeholder template (`__STAGING_KV_ID__`, `__STAGING_D1_ID__`, plus the production placeholders); never edit real ids into it. Keep them in a gitignored `wrangler.local.jsonc` instead:
 
    ```bash
    wrangler queues create review-queue
    wrangler queues create review-dlq
-   wrangler kv namespace create IDEMPOTENCY_KV   # new id → wrangler.jsonc kv_namespaces
-   wrangler d1 create mstar-inspector-db         # new id → wrangler.jsonc d1_databases
+   wrangler kv namespace create IDEMPOTENCY_KV   # new id → STAGING_KV_ID
+   wrangler d1 create mstar-inspector-db         # new id → STAGING_D1_ID
    wrangler r2 bucket create mstar-inspector-review-input   # private R2 bucket → wrangler.jsonc r2_buckets
+
+   export STAGING_KV_ID=<your-32-hex-kv-id>
+   export STAGING_D1_ID=<your-d1-uuid>
+   bun scripts/render-wrangler-config.ts --out wrangler.local.jsonc
    ```
+
+   This repository's own CI reads six GitHub Actions Variables — `STAGING_KV_ID`, `STAGING_D1_ID`, `PROD_KV_ID`, `PROD_D1_ID`, `PROD_ROUTE_HOST`, `PROD_ZONE_NAME` — and renders `./wrangler.deploy.jsonc` per deploy; see [`docs/deploy.md` § Wrangler config template and rendering](docs/deploy.md#wrangler-config-template-and-rendering).
 
 3. **Apply D1 migrations**:
 
    ```bash
-   wrangler d1 migrations apply mstar-inspector-db --remote
+   wrangler d1 migrations apply mstar-inspector-db --remote --config wrangler.local.jsonc
    ```
 
 4. **Set the Worker secrets and R2 review-input configuration** (Worker-level names, direct — no GitHub Secrets involved; values: two `openssl rand -base64 32`, plus a GitHub **OAuth App** whose callback is `{origin}/dashboard/oauth/callback`). The review GitHub App is NOT a Worker secret — it gets registered per-App through the dashboard later. Admission signing also requires the private R2 bucket from step 2: set the two R2 presign Worker secrets below, and fill the `REVIEW_INPUT_ACCOUNT_ID` and `REVIEW_INPUT_BUCKET_NAME` `vars` in `wrangler.jsonc` (`REVIEW_INPUT_ACCOUNT_ID` is blank in the committed top-level `vars`; `REVIEW_INPUT_BUCKET_NAME` already names the bucket) — see [`docs/deploy.md` § R2 review-input bucket prerequisite](docs/deploy.md#r2-review-input-bucket-prerequisite):
@@ -106,7 +112,7 @@ Deploy a pinned release to your own Cloudflare account:
 
    ```bash
    bun run build:spa        # required — the SPA assets are not committed
-   wrangler deploy          # also builds/pushes the sandbox container image
+   wrangler deploy --config wrangler.local.jsonc   # also builds/pushes the sandbox container image
    curl https://<your-worker>/healthz   # {"ok":true,"version":"vX.Y.Z"}
    ```
 
@@ -207,7 +213,7 @@ bun run typecheck
 bun test
 ```
 
-- Local `wrangler dev` secrets go in `.dev.vars` (gitignored) — see `.env.example`.
+- Local `wrangler dev` secrets go in `.dev.vars` and rendered configs go in `wrangler.local.jsonc` / `wrangler.deploy.jsonc` / `.wrangler.env` (all gitignored) — see `.env.example`.
 - Review runner CLI (the in-image entry): `bun run review --level <quick|default|deep> --input <json-file>` — prints the `mstar.review/v1` envelope JSON on stdout.
 - Sandbox smoke: `bun run scripts/sandbox-smoke.ts` (requires `SMOKE_APP_ID` / `SMOKE_PRIVATE_KEY`; see the file header) — it mints the same repository-scoped **read-only** `sandbox-read` grant the Worker uses and fails closed on any broader returned capability; full runbook in [`docs/deploy.md`](docs/deploy.md#sandbox-smoke).
 

@@ -35,7 +35,9 @@ function deployJobSteps(path: string): Step[] {
 }
 
 function nameOf(step: string): string {
-  return /^- name: (?:"([^"]*)"|([^#]*?))$/.exec(step.split("\n")[0] ?? "")?.[1] ?? step.split("\n")[0] ?? "";
+  const line = (step.split("\n")[0] ?? "").trim();
+  const match = /^- name: (?:"([^"]*)"|([^#]*?))$/.exec(line);
+  return match?.[1] ?? match?.[2] ?? line;
 }
 
 function bucketSteps(steps: Step[]): Step[] {
@@ -101,6 +103,26 @@ function runStep(step: Step, result: "created" | "duplicate" | "unrelated") {
     rmSync(bin, { recursive: true, force: true });
   }
 }
+
+  test("both workflows render ./wrangler.deploy.jsonc before the first wrangler call", () => {
+    for (const [label, path] of [
+      ["staging", STAGING],
+      ["production", PRODUCTION],
+    ] as const) {
+      const steps = deployJobSteps(path);
+      const render = steps.find((step) => step.name === "Render wrangler config");
+      expect(render, `${label}: no Render wrangler config step`).toBeDefined();
+      expect(render!.text, `${label}: render step must write ./wrangler.deploy.jsonc`).toContain(
+        "--out ./wrangler.deploy.jsonc",
+      );
+      expect(render!.text, `${label}: render step must not use $RUNNER_TEMP`).not.toContain("$RUNNER_TEMP");
+      const firstWrangler = steps.findIndex((step) => commandText(step.text).includes("bunx wrangler"));
+      expect(firstWrangler, `${label}: no wrangler invocation found`).toBeGreaterThan(-1);
+      expect(steps.indexOf(render!), `${label}: render must precede the first wrangler call`).toBeLessThan(
+        firstWrangler,
+      );
+    }
+  });
 
 describe("deploy prerequisites — the private review-input bucket", () => {
   const config = JSON.parse(stripJsonComments(readFileSync(CONFIG, "utf8"))) as {

@@ -216,6 +216,17 @@ jobs:
       - name: Build SPA
         run: bun run build:spa
 
+      # Wrangler resolves paths relative to the --config file, so the rendered
+      # config stays at the repo root (never $RUNNER_TEMP) and is cleaned up at
+      # the end of the job.
+      - name: Render wrangler config
+        env:
+          PROD_KV_ID: ${{ vars.PROD_KV_ID }}
+          PROD_D1_ID: ${{ vars.PROD_D1_ID }}
+          PROD_ROUTE_HOST: ${{ vars.PROD_ROUTE_HOST }}
+          PROD_ZONE_NAME: ${{ vars.PROD_ZONE_NAME }}
+        run: bun scripts/render-wrangler-config.ts --env production --out ./wrangler.deploy.jsonc
+
       - name: Verify Cloudflare account
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -281,7 +292,7 @@ jobs:
       - name: Apply prod D1 migrations (remote)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bunx wrangler d1 migrations apply mstar-inspector-prod-db --remote --env production
+        run: bunx wrangler d1 migrations apply mstar-inspector-prod-db --remote --env production --config ./wrangler.deploy.jsonc
 
       # The replay file carries ONLY the App-attribution repair (INSERT…SELECT …
       # WHERE NOT EXISTS over bot_workspaces), so replaying it heals a partially
@@ -294,7 +305,7 @@ jobs:
       - name: Re-run App attribution repair (workspace-backfill.sql, idempotent)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bunx wrangler d1 execute mstar-inspector-prod-db --remote --env production --file scripts/workspace-backfill.sql
+        run: bunx wrangler d1 execute mstar-inspector-prod-db --remote --env production --config ./wrangler.deploy.jsonc --file scripts/workspace-backfill.sql
 
       # ABORT GATE: every execution-facing App read INNER JOINs
       # `bot_workspaces`, so an unmapped App silently vanishes from the
@@ -355,7 +366,7 @@ jobs:
           # rely on `keep_vars` (see the serving deploy below).
           # PLATFORM_OPERATORS is the console allowlist; unset/empty means "no
           # operators", the safe default, and it rides `--var` the same way.
-          bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" --var "BILLING_LIVEMODE:true" 2>&1 | tee deploy.log
+          bunx wrangler deploy --env production --config ./wrangler.deploy.jsonc --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" --var "BILLING_LIVEMODE:true" 2>&1 | tee deploy.log
           # The deploy command succeeded: record the SHA it shipped before the
           # (non-fatal) version-id extraction below.
           echo "deployed_sha=$GITHUB_SHA"
@@ -406,7 +417,7 @@ jobs:
                   DASHBOARD_ENCRYPTION_KEY: env.DASHBOARD_ENCRYPTION_KEY,
                   R2_PRESIGN_ACCESS_KEY_ID: env.R2_PRESIGN_ACCESS_KEY_ID,
                   R2_PRESIGN_SECRET_ACCESS_KEY: env.R2_PRESIGN_SECRET_ACCESS_KEY}' \
-            | bunx wrangler secret bulk --env production
+            | bunx wrangler secret bulk --env production --config ./wrangler.deploy.jsonc
 
       # One step for both arms: a step-level env is NOT visible to that step's
       # own `if:`, and keeping the value job-level to test it would put the
@@ -419,9 +430,9 @@ jobs:
           ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
         run: |
           if [ -n "$ALERT_WEBHOOK_URL" ]; then
-            jq -n '{ALERT_WEBHOOK_URL: env.ALERT_WEBHOOK_URL}' | bunx wrangler secret bulk --env production
+            jq -n '{ALERT_WEBHOOK_URL: env.ALERT_WEBHOOK_URL}' | bunx wrangler secret bulk --env production --config ./wrangler.deploy.jsonc
           else
-            jq -n '{ALERT_WEBHOOK_URL: null}' | bunx wrangler secret bulk --env production
+            jq -n '{ALERT_WEBHOOK_URL: null}' | bunx wrangler secret bulk --env production --config ./wrangler.deploy.jsonc
           fi
 
       # LOAD-BEARING: the LAST version-creating step, so the version that serves
@@ -435,7 +446,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          bunx wrangler deploy --env production --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" --var "BILLING_LIVEMODE:true"
+          bunx wrangler deploy --env production --config ./wrangler.deploy.jsonc --var "DEPLOYMENT_MODE:saas" --var "PLATFORM_OPERATORS:${PLATFORM_OPERATORS:-}" --var "REVIEW_INPUT_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}" --var "BILLING_LIVEMODE:true"
 
       # Every `secret bulk` above creates AND immediately deploys a new Worker
       # version, so the id captured from the `wrangler deploy` log names a
@@ -463,7 +474,7 @@ jobs:
         run: |
           set -uo pipefail
           DEPLOY_LOG_VERSION=$(cat version_id.txt 2>/dev/null || true)
-          LIVE_VERSION=$(bunx wrangler deployments list --env production --json 2>/dev/null \
+          LIVE_VERSION=$(bunx wrangler deployments list --env production --json --config ./wrangler.deploy.jsonc 2>/dev/null \
             | jq -r 'max_by(.created_on) | ((.versions // [])[0].version_id) // empty' \
             2>/dev/null || true)
           if [ -n "$LIVE_VERSION" ] && [ "$LIVE_VERSION" != "null" ]; then
@@ -529,7 +540,7 @@ jobs:
       - name: Open the review routing gate (idempotent)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: bunx wrangler d1 execute mstar-inspector-prod-db --remote --env production --file scripts/review-route-gate.sql
+        run: bunx wrangler d1 execute mstar-inspector-prod-db --remote --env production --config ./wrangler.deploy.jsonc --file scripts/review-route-gate.sql
 
       - name: Upload deploy evidence artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -541,6 +552,10 @@ jobs:
             image_digest.txt
           if-no-files-found: error
         if: always()   # keep per-run evidence even when a later step fails
+
+      - name: Remove rendered wrangler config
+        if: always()
+        run: rm -f ./wrangler.deploy.jsonc
 
       - name: Record prod deploy evidence
         if: always()

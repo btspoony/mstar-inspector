@@ -23,13 +23,14 @@ Merging to `main` triggers the **Deploy** workflow
   (`concurrency` group, no cancel-in-progress).
 - **Sequence** — `test` job (frozen installs and typecheck) →
   [eight parallel test shards](../.github/workflows/test-shards.yml) on the same commit →
-  `deploy` job: image gate → account verification → D1 migrations (`--remote`) → orphan-App
+  `deploy` job: image gate → dependency install → `bun run build:spa` → **render
+  wrangler config** → account verification → D1 migrations (`--remote`) → orphan-App
   and encryption-key gates → **review-input bucket provisioning** (§ R2
   review-input bucket) → secrets injection (`wrangler secret
   bulk`, required + optional alert) →
-  `bun run build:spa` → `wrangler deploy` → post-deploy smoke (healthz / cron / digest) → digest
+  `wrangler deploy` → post-deploy smoke (healthz / cron / digest) → digest
   recorded in the run summary + `deploy-evidence` artifacts (§ Image pins and
-  digest record).
+  digest record). The rendered config is removed at the end of the job.
 - **Failure semantics** — any step failure turns the run red and **stops**
   (no automatic rollback): D1 migrations are forward-only, so a rollback after
   they applied would be a schema mismatch. A red run means a human intervenes
@@ -120,9 +121,65 @@ account (`<CLOUDFLARE_ACCOUNT_ID>`):
 | Queues | `review-queue` / `review-dlq`; signal `review-signal-queue` | `review-queue-prod` / `review-dlq-prod`; signal `review-signal-queue-production` |
 | Container application | `mstar-inspector-sandbox-v2` | `mstar-inspector-production-sandboxv1-sandbox` |
 
-The D1 and KV identifiers shown as placeholders above are declared in
-[`wrangler.jsonc`](../wrangler.jsonc) — top level for staging, `env.production`
-for production; that file is the source of truth for the live resource IDs.
+The tracked [`wrangler.jsonc`](../wrangler.jsonc) is a public **template**: the
+staging/production KV and D1 ids and the production route host/zone are
+synthetic placeholders (`__STAGING_KV_ID__`, `__STAGING_D1_ID__`,
+`__PROD_KV_ID__`, `__PROD_D1_ID__`, `__PROD_ROUTE_HOST__`,
+`__PROD_ZONE_NAME__`), never live Cloudflare coordinates.
+
+### Wrangler config template and rendering
+
+Real resource coordinates enter only at deploy time through
+`scripts/render-wrangler-config.ts`, which reads the template and substitutes
+the placeholders from environment variables:
+
+| Variable | Scope | Shape |
+|---|---|---|
+| `STAGING_KV_ID` | repository (or `staging` environment) variable | 32 hex characters — staging `IDEMPOTENCY_KV` id |
+| `STAGING_D1_ID` | repository (or `staging` environment) variable | D1 UUID `8-4-4-4-12` — staging `DB` database id |
+| `PROD_KV_ID` | `production` environment variable | 32 hex characters — production `IDEMPOTENCY_KV` id |
+| `PROD_D1_ID` | `production` environment variable | D1 UUID `8-4-4-4-12` — production `DB` database id |
+| `PROD_ROUTE_HOST` | `production` environment variable | bare hostname for the 12 production routes (no scheme or path) |
+| `PROD_ZONE_NAME` | `production` environment variable | bare Cloudflare zone name for those routes |
+
+The renderer validates every required value fail-closed (missing, empty,
+whitespace, placeholder, malformed KV/UUID/hostname), writes valid JSON with
+mode `0600`, leaves zero placeholder tokens in the selected output, and never
+prints injected values:
+
+```bash
+bun scripts/render-wrangler-config.ts --env staging --out wrangler.local.jsonc
+bun scripts/render-wrangler-config.ts --env production --out wrangler.local.jsonc
+bun scripts/render-wrangler-config.ts --env all --out wrangler.local.jsonc
+```
+
+`--env` defaults to `staging` and `--out` defaults to `wrangler.local.jsonc`.
+`--env staging` requires only `STAGING_KV_ID` + `STAGING_D1_ID` and omits
+`env.production`; `--env production` requires the four `PROD_*` values and
+drops the top-level staging `kv_namespaces`/`d1_databases` (both restated
+under `env.production`); `--env all` requires all six.
+
+Both deploy workflows render `./wrangler.deploy.jsonc` at the repository root
+and pass `--config ./wrangler.deploy.jsonc` to every config-bound `wrangler`
+invocation (`d1 migrations apply`, `d1 execute`, `deploy`, `secret bulk`,
+`deployments list`). The file stays at the repo root — never `$RUNNER_TEMP` —
+because Wrangler resolves `main`, `assets`, migrations, the container
+`dockerfile` and `build_context` relative to the `--config` file's directory.
+A cleanup step removes it after every run outcome.
+
+For local operator work, export your own values and point `wrangler` at the
+rendered file:
+
+```bash
+export STAGING_KV_ID=<your-32-hex-kv-id>
+export STAGING_D1_ID=<your-d1-uuid>
+bun scripts/render-wrangler-config.ts --out wrangler.local.jsonc
+wrangler d1 migrations apply mstar-inspector-db --remote --config wrangler.local.jsonc
+wrangler deploy --config wrangler.local.jsonc
+```
+
+`wrangler.local.jsonc`, `wrangler.deploy.jsonc` and `.wrangler.env` are
+gitignored; never commit a rendered config.
 
 The two Workers share **no** resource: separate D1, KV namespace, queue pair,
 Durable Object namespaces, and container application. Production D1 starts
@@ -327,7 +384,7 @@ plan, and both rejected for now in favour of the applied approval gate.
    `enam`) and Cloudflare cannot change it afterwards; this account's
    `mstar-inspector-prod-db` was created in **APAC**. A locality requirement
    (the data must sit near the Workers traffic) therefore means creating a new
-   database and re-pointing `env.production` at it — not altering this one; so
+   database and re-pointing `PROD_D1_ID` at it — not altering this one; so
    choose the location deliberately at create time (`--location apac`).
 
    Then apply the migration chain to the new D1

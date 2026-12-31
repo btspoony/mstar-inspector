@@ -10,6 +10,10 @@ lerna-debug.log*
 *.sqlite
 # wrangler local state (miniflare D1/KV dev data)
 .wrangler/
+# rendered / local wrangler configs carrying real resource coordinates
+wrangler.deploy.jsonc
+wrangler.local.jsonc
+.wrangler.env
 
 # package-json
 package-json.lock
