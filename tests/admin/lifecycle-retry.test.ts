@@ -153,15 +153,25 @@ describe("POST /_internal_admin/api/lifecycle/retry", () => {
     ).toBe("blocked");
   });
 
-  test("an association retry is refused until it has an operator audit", async () => {
+  test("an association retry without a publication is rejected as unsupported input with 400", async () => {
     const db = await fixture();
     const res = await post(db, {
       scope: SCOPE,
       associationId: "a-1",
       reason: "replay the resolution",
     });
-    expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: "retry_audit_unavailable" });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error?: unknown };
+    expect(typeof body.error).toBe("string");
+    expect(body.error).not.toBe("");
+    expect(body.error).not.toBe("retry_audit_unavailable");
+    const row = db.raw
+      .prepare(`SELECT recovery_action FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { recovery_action: string };
+    expect(row.recovery_action).toBe("blocked");
+    expect(
+      db.raw.prepare(`SELECT COUNT(*) AS n FROM review_publication_trigger_actions`).get() as { n: number },
+    ).toEqual({ n: 0 });
   });
 
   test("an unauthenticated operator sees the indistinguishable 404", async () => {

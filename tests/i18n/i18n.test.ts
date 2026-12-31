@@ -488,7 +488,6 @@ describe("the shared-bot surfaces' copy", () => {
     "admin.workspaces.officialSaved",
     "admin.workspaces.officialCleared",
     "admin.workspaces.officialSaveFailed",
-    "admin.workspaces.officialLoadFailed",
   ] as const satisfies readonly DictionaryKey[];
   const BOTS_PAGE_KEYS = [
     "admin.bots.description",

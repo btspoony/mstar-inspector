@@ -56,6 +56,8 @@ const SWEEP_OVERRIDE = {
   pullRequestRetentionDays: 30,
   pullRequestRetentionCap: 1,
   inflightPruneCap: 1,
+  attemptLogRetentionDays: 30,
+  gateSecretsRetentionCap: 500,
 };
 
 function failureDb(): TestD1 {
@@ -181,6 +183,8 @@ describe("runSweep", () => {
         pullRequestRetentionDays: 90,
         pullRequestRetentionCap: 500,
         inflightPruneCap: 100,
+        attemptLogRetentionDays: 30,
+        gateSecretsRetentionCap: 500,
       },
     });
   });
