@@ -7,6 +7,8 @@ import { spaClick } from "../spa-click";
 import { apiBase, currentOrigin } from "../workspace-base";
 
 const MAX_LABEL_LENGTH = 64;
+const WRITE_SCOPE = "mcp:write";
+const READ_SCOPE = "mcp:read";
 
 type McpToken = {
   id: string;
@@ -47,10 +49,14 @@ function isStringArray(value: unknown): value is string[] {
 }
 
 function parseScopes(record: Record<string, unknown>): string[] | null {
-  if (isStringArray(record.scopes)) return record.scopes;
-  if (typeof record.scopesJson !== "string") return null;
-  const parsed = parseJsonText(record.scopesJson);
-  return isStringArray(parsed) ? parsed : null;
+  let scopes: unknown = record.scopes;
+  if (!isStringArray(scopes)) {
+    if (typeof record.scopesJson !== "string") return null;
+    scopes = parseJsonText(record.scopesJson);
+  }
+  return isStringArray(scopes)
+    ? scopes.map((scope) => (scope === "read" ? READ_SCOPE : scope))
+    : null;
 }
 
 function parseToken(raw: unknown): McpToken | null {
@@ -136,6 +142,7 @@ export function WorkspaceMcpTokensRow({
   workspaceRef: string | null;
 }) {
   const [label, setLabel] = useState("");
+  const [scope, setScope] = useState<"read" | "write">("read");
   const [activeClient, setActiveClient] = useState<"claude-code" | "cursor" | "codex">("claude-code");
   const [minting, setMinting] = useState(false);
   const [mintError, setMintError] = useState<string | null>(null);
@@ -168,6 +175,7 @@ export function WorkspaceMcpTokensRow({
   const mintDisabled = minting || labelInvalid;
   const endpointId = "workspace-mcp-tokens-endpoint";
   const labelId = "workspace-mcp-token-label";
+  const scopeId = "workspace-mcp-token-scope";
   const connectSnippets: Array<{
     id: "claude-code" | "cursor" | "codex";
     label: string;
@@ -239,8 +247,10 @@ export function WorkspaceMcpTokensRow({
     setMinting(true);
     setMintError(null);
     try {
+      const scopes = scope === "write" ? [READ_SCOPE, WRITE_SCOPE] : [READ_SCOPE];
       const { status, body: rawText } = await postJson(`${apiBase()}/api/settings/mcp-tokens`, {
         label: trimmedLabel,
+        scopes,
       });
       if (!aliveRef.current) return;
       const body = parseJsonText(rawText);
@@ -261,6 +271,7 @@ export function WorkspaceMcpTokensRow({
       }
       setMintedSecret(secret);
       setLabel("");
+      setScope("read");
       setCopyOutcome(null);
       void loadTokens();
     } catch (err) {
@@ -479,6 +490,24 @@ export function WorkspaceMcpTokensRow({
                   }}
                   className="bg-(--surface-recessed) font-mono text-xs"
                 />
+              </div>
+              <div className="flex w-full flex-col gap-1.5 sm:max-w-40">
+                <label htmlFor={scopeId} className="text-xs font-medium text-(--text-secondary)">
+                  {t(locale, "workspace.mcpTokensScopesLabel")}
+                </label>
+                <select
+                  id={scopeId}
+                  value={scope === "write" ? WRITE_SCOPE : READ_SCOPE}
+                  disabled={minting}
+                  onChange={(event) => {
+                    setScope(event.target.value === WRITE_SCOPE ? "write" : "read");
+                    setMintError(null);
+                  }}
+                  className="h-(--control-h-md) rounded-(--radius-control) border border-(--border-default) bg-(--surface-recessed) px-2 font-mono text-xs text-(--text-primary)"
+                >
+                  <option value={READ_SCOPE}>{READ_SCOPE}</option>
+                  <option value={WRITE_SCOPE}>{WRITE_SCOPE}</option>
+                </select>
               </div>
               <Button
                 type="submit"
