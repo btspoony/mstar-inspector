@@ -87,6 +87,26 @@ describe("DELETE /_internal_admin/api/users/:login", () => {
     expect(tombstone.removed_by).toBe(OPERATOR);
     expect(tombstone.removed_at.length).toBeGreaterThan(0);
     expect(await signInDashboardUser(db, "target")).toEqual({ outcome: "deny" });
+
+    const audits = db.raw
+      .query(
+        "SELECT actor_login, action, target_type, target_id, detail_json FROM platform_audit_events ORDER BY rowid",
+      )
+      .all() as Array<{
+      actor_login: string;
+      action: string;
+      target_type: string;
+      target_id: string;
+      detail_json: string;
+    }>;
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({
+      actor_login: OPERATOR,
+      action: "user.removed",
+      target_type: "user",
+      target_id: target.id,
+    });
+    expect(JSON.parse(audits[0]!.detail_json)).toEqual({ login: "Target", role: "member" });
   });
 
   test("refuses a sole workspace owner with zero writes", async () => {
@@ -104,6 +124,7 @@ describe("DELETE /_internal_admin/api/users/:login", () => {
     expect((await getUserByLogin(db, "SoloOwner"))?.id).toBe(owner.id);
     expect(membershipCount(db, owner.id)).toBe(1);
     expect(await isLoginRemoved(db, "SoloOwner")).toBe(false);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get()).toEqual({ n: 0 });
   });
 
   test("refuses self-removal and unknown or unauthenticated callers", async () => {
@@ -120,5 +141,6 @@ describe("DELETE /_internal_admin/api/users/:login", () => {
 
     const unauthenticated = await removeUser(db, "ghost", { cookie: false });
     expect(unauthenticated.status).toBe(404);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get()).toEqual({ n: 0 });
   });
 });
