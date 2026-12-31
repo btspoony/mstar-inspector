@@ -909,13 +909,19 @@ export async function reconcileReviewChecks(
     const credentials = deps.credentials ?? productionCheckCredentials;
     const credentialCache = new Map<string, Promise<CheckCredentialResolution>>();
     const events: CheckEventContext = checkEventContext(db, deps.waitUntil);
+    // Hoisted so the claim reconcile respects the owed lane's protected floor
+    // without reading the debt queue twice. No due debt leaves the full budget.
+    const dueDebt = (await listCheckRecoveryOwed(db, now(), 1)).length > 0;
+    const claimReconcileDeadlineMs =
+      budget.deadline - (dueDebt ? checkOwedLaneReserve(settings.values).ms : 0);
 
     try {
       // Same run budget and injected clock as ordinary/owed lanes: once the
-      // deadline is spent this pass does no claim-reconcile D1 work at all.
+      // deadline is spent (including the owed lane owning the whole clock)
+      // this pass does no claim-reconcile D1 work at all.
       const reconciled = await reconcileOrphanedManualRerunClaims(db, {
         nowMs: now(),
-        deadlineMs: budget.deadline,
+        deadlineMs: claimReconcileDeadlineMs,
         clockMs: now,
       });
       if (reconciled.released > 0) {
@@ -986,7 +992,6 @@ export async function reconcileReviewChecks(
       }
     };
 
-    const dueDebt = (await listCheckRecoveryOwed(db, now(), 1)).length > 0;
     if (dueDebt && checkLanesMustRotate(settings.values)) {
       // The round cannot fund a cold row AND a debt: serve one lane per pass
       // and alternate, so neither a persistent backlog nor a steady ordinary
