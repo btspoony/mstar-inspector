@@ -17,11 +17,18 @@ afterEach(() => {
 
 function mount(url = "http://localhost/dashboard/login") {
   const { win, cleanup } = installDom(url);
-  cleanupDom = cleanup;
+  let cleaned = false;
+  const dispose = (): void => {
+    if (cleaned) return;
+    cleaned = true;
+    cleanup();
+    if (cleanupDom === dispose) cleanupDom = null;
+  };
+  cleanupDom = dispose;
   const host = win.document.createElement("div");
   win.document.body.appendChild(host);
   const root = createRoot(host as unknown as Element);
-  return { win, root };
+  return { win, root, cleanup: dispose };
 }
 
 describe("LoginPage R-LOGIN face and real auth behavior", () => {
@@ -129,8 +136,7 @@ describe("LoginPage R-LOGIN face and real auth behavior", () => {
       expect(readLoginFormReturnTo(safe.win)).toBe(deepLink);
     } finally {
       await act(async () => safe.root.unmount());
-      cleanupDom?.();
-      cleanupDom = null;
+      safe.cleanup();
     }
 
     for (const unsafe of [
@@ -148,8 +154,7 @@ describe("LoginPage R-LOGIN face and real auth behavior", () => {
         expect(readLoginFormReturnTo(bad.win), unsafe).toBeNull();
       } finally {
         await act(async () => bad.root.unmount());
-        cleanupDom?.();
-        cleanupDom = null;
+        bad.cleanup();
       }
     }
   });

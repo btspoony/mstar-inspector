@@ -4157,7 +4157,9 @@ describe("members page (workspace-scoped shell)", () => {
     const env = withSpaAssets(makeEnv());
     const get = await htmlGet("/dashboard/default/members", "", env);
     expect(get.status).toBe(302);
-    expect(get.headers.get("Location")).toBe("/dashboard/login");
+    expect(get.headers.get("Location")).toBe(
+      `/dashboard/login?return_to=${encodeURIComponent("/dashboard/default/members")}`,
+    );
   });
 
   test("the retired root members page is not a route (no legacy copy)", async () => {

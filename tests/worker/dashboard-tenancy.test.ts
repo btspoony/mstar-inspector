@@ -887,7 +887,9 @@ describe("tenant gate runs before SPA dispatch (ASSETS bound)", () => {
         env,
       );
       expect(anonymous.status, `anonymous ${path}`).toBe(302);
-      expect(anonymous.headers.get("Location"), path).toBe("/dashboard/login");
+      expect(anonymous.headers.get("Location"), path).toBe(
+        `/dashboard/login?return_to=${encodeURIComponent(path)}`,
+      );
 
       const nonSpa = await worker.fetch(
         await authedRequest(path, "bob", { accept: "application/json" }),
