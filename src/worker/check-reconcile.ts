@@ -911,7 +911,13 @@ export async function reconcileReviewChecks(
     const events: CheckEventContext = checkEventContext(db, deps.waitUntil);
 
     try {
-      const reconciled = await reconcileOrphanedManualRerunClaims(db, { nowMs: now() });
+      // Same run budget and injected clock as ordinary/owed lanes: once the
+      // deadline is spent this pass does no claim-reconcile D1 work at all.
+      const reconciled = await reconcileOrphanedManualRerunClaims(db, {
+        nowMs: now(),
+        deadlineMs: budget.deadline,
+        clockMs: now,
+      });
       if (reconciled.released > 0) {
         log.info(
           { event: "ops_check_manual_rerun_claims_reconciled", ...reconciled },
