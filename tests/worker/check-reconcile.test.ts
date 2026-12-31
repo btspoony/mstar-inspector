@@ -8726,6 +8726,38 @@ describe("orphaned manual rerun claims in the Check reconciler pass", () => {
     expect(claimReads()).toBe(1);
     expect((await findReviewRerunClaim(db, "claim-owed-reserve"))?.state).toBe("superseded");
   });
+
+  test("a debt-probe failure still runs claim reconciliation and the ordinary lane", async () => {
+    const db = seededDb();
+    await seedExpiredManualClaim(db);
+    const warnings: Array<{ event: string; detail: string }> = [];
+    const log = {
+      warn: (fields: { event: string; detail: string }) => warnings.push(fields),
+      info: () => {},
+    };
+    let ordinaryQueries = 0;
+    const failing = {
+      prepare(sql: string) {
+        if (sql.includes("FROM check_recovery_owed")) throw new Error("owed probe down");
+        if (sql.includes("SELECT * FROM review_checks") && sql.includes("ORDER BY")) {
+          ordinaryQueries += 1;
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as TestD1;
+
+    const summary = await run(failing, {
+      now: () => T0,
+      log,
+      credentials: scriptedCredentials(db),
+    });
+
+    expect(summary.errors).toBe(0);
+    expect(ordinaryQueries).toBeGreaterThan(0);
+    expect((await findReviewRerunClaim(db, "claim-owed-reserve"))?.state).toBe("superseded");
+    expect(warnings.some((warning) => warning.event === "ops_check_recovery_owed_probe_failed")).toBe(true);
+  });
 });
 
 describe("production Check credentials details_url wiring", () => {

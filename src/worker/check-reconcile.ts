@@ -911,7 +911,20 @@ export async function reconcileReviewChecks(
     const events: CheckEventContext = checkEventContext(db, deps.waitUntil);
     // Hoisted so the claim reconcile respects the owed lane's protected floor
     // without reading the debt queue twice. No due debt leaves the full budget.
-    const dueDebt = (await listCheckRecoveryOwed(db, now(), 1)).length > 0;
+    // An unreadable debt probe must never abort the pass: continue as
+    // no-known-debt and let the owed lane own its own retry/backoff.
+    let dueDebt = false;
+    try {
+      dueDebt = (await listCheckRecoveryOwed(db, now(), 1)).length > 0;
+    } catch (error) {
+      log.warn(
+        {
+          event: "ops_check_recovery_owed_probe_failed",
+          detail: error instanceof Error ? error.message : String(error),
+        },
+        "owed-Check debt probe failed — continuing without the owed reserve",
+      );
+    }
     const owedReserve = checkOwedLaneReserve(settings.values);
     const owedOwnsTheClock = owedReserve.ms >= settings.values.checkRunBudgetMs;
     let rotationFirst: CheckLane | null = null;
