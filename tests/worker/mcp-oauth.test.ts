@@ -29,7 +29,7 @@ const FREE_WS = "ws-free";
 const OTHER_WS = "ws-other";
 const REDIRECT_URI = "http://127.0.0.1:8080/cb";
 const CODE_CHALLENGE = "c".repeat(43);
-const CSRF_COOKIE = "__Host-mstar-mcp-oauth-csrf";
+const csrfCookieName = (reqId: string) => `__Host-mstar-mcp-oauth-csrf-${reqId}`;
 const CODE_VERIFIER = "verifier-value-abcdefghijklmnopqrstuvwxyz0123456789-._~";
 
 function envFor(db: TestD1, overrides: Partial<Env> = {}): Env {
@@ -134,7 +134,9 @@ async function loadPicker(
   );
   expect(res.status).toBe(200);
   const setCookie = res.headers.get("set-cookie")!;
-  const csrf = new RegExp(`^${CSRF_COOKIE}=([^;]+)`).exec(setCookie)![1]!;
+  const cookieName = csrfCookieName(reqId);
+  expect(setCookie.startsWith(`${cookieName}=`)).toBe(true);
+  const csrf = setCookie.slice(cookieName.length + 1).split(";")[0]!;
   const row = await getMcpOAuthAuthRequest(db, reqId);
   expect(row?.csrfTokenHash).toBe(await sha256Hex(csrf));
   return { csrf, setCookie, html: await res.text() };
@@ -191,7 +193,7 @@ async function issueCode(
       decision: "approve",
       workspace_id: options.workspaceId ?? PRO_WS,
     },
-    `${await sessionCookie(login)}; ${CSRF_COOKIE}=${picker.csrf}`,
+    `${await sessionCookie(login)}; ${csrfCookieName(reqId)}=${picker.csrf}`,
   );
   expect(res.status).toBe(302);
   const location = new URL(res.headers.get("location")!);
@@ -458,13 +460,13 @@ describe("MCP OAuth authorize GET", () => {
     expect(csp).toContain(`script-src 'self' 'sha256-${DASHBOARD_THEME_SCRIPT_SHA256}'`);
     expect(csp).not.toContain("nonce");
     const setCookie = res.headers.get("set-cookie")!;
-    expect(setCookie).toContain(`${CSRF_COOKIE}=`);
+    expect(setCookie).toContain(`${csrfCookieName(reqId)}=`);
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("Secure");
     expect(setCookie).toContain("SameSite=Lax");
     expect(setCookie).toContain("Path=/");
     expect(setCookie).toContain("Max-Age=600");
-    const csrf = new RegExp(`^${CSRF_COOKIE}=([^;]+)`).exec(setCookie)![1]!;
+    const csrf = setCookie.slice(csrfCookieName(reqId).length + 1).split(";")[0]!;
     const row = await getMcpOAuthAuthRequest(db, reqId);
     expect(row!.csrfTokenHash).toBe(await sha256Hex(csrf));
 
@@ -618,20 +620,21 @@ describe("MCP OAuth authorize POST", () => {
     const { reqId } = await startAuthRequest(env, client, { state: "st" });
     const picker = await loadPicker(env, db, reqId, OWNER);
     const session = await sessionCookie(OWNER);
-    const validCookie = `${session}; ${CSRF_COOKIE}=${picker.csrf}`;
+    const csrfCookie = csrfCookieName(reqId);
+    const validCookie = `${session}; ${csrfCookie}=${picker.csrf}`;
     const base = { req: reqId, csrf: picker.csrf, decision: "approve", workspace_id: PRO_WS };
 
-    const noSession = await postAuthorize(env, base, `${CSRF_COOKIE}=${picker.csrf}`);
+    const noSession = await postAuthorize(env, base, `${csrfCookie}=${picker.csrf}`);
     expect(noSession.status).toBe(403);
     const invalidSession = await postAuthorize(
       env,
       base,
-      `${SESSION_COOKIE}=bogus; ${CSRF_COOKIE}=${picker.csrf}`,
+      `${SESSION_COOKIE}=bogus; ${csrfCookie}=${picker.csrf}`,
     );
     expect(invalidSession.status).toBe(403);
     const noCsrfCookie = await postAuthorize(env, base, session);
     expect(noCsrfCookie.status).toBe(403);
-    const wrongCookie = await postAuthorize(env, base, `${session}; ${CSRF_COOKIE}=wrong`);
+    const wrongCookie = await postAuthorize(env, base, `${session}; ${csrfCookie}=wrong`);
     expect(wrongCookie.status).toBe(403);
     const missingCsrf = await postAuthorize(
       env,
@@ -642,7 +645,7 @@ describe("MCP OAuth authorize POST", () => {
     const wrongRowHash = await postAuthorize(
       env,
       { ...base, csrf: "other-token" },
-      `${session}; ${CSRF_COOKIE}=other-token`,
+      `${session}; ${csrfCookie}=other-token`,
     );
     expect(wrongRowHash.status).toBe(403);
     for (const res of [
@@ -666,6 +669,7 @@ describe("MCP OAuth authorize POST", () => {
     const { reqId } = await startAuthRequest(env, client, { state: "st-csrf-shape" });
     const picker = await loadPicker(env, db, reqId, OWNER);
     const session = await sessionCookie(OWNER);
+    const csrfCookie = csrfCookieName(reqId);
     const malformed = [
       "short",
       "a".repeat(31),
@@ -680,7 +684,7 @@ describe("MCP OAuth authorize POST", () => {
       const res = await postAuthorize(
         env,
         { req: reqId, csrf: token, decision: "approve", workspace_id: PRO_WS },
-        `${session}; ${CSRF_COOKIE}=${token}`,
+        `${session}; ${csrfCookie}=${token}`,
       );
       expect(res.status).toBe(403);
       expect(res.headers.get("content-type")).toContain("text/html");
@@ -693,7 +697,7 @@ describe("MCP OAuth authorize POST", () => {
       const res = await postAuthorize(
         env,
         { req: reqId, csrf: picker.csrf, decision: "approve", workspace_id: PRO_WS },
-        `${session}; ${CSRF_COOKIE}=${badCookie}`,
+        `${session}; ${csrfCookie}=${badCookie}`,
       );
       expect(res.status).toBe(403);
     }
@@ -703,7 +707,7 @@ describe("MCP OAuth authorize POST", () => {
     const ok = await postAuthorize(
       env,
       { req: reqId, csrf: picker.csrf, decision: "approve", workspace_id: PRO_WS },
-      `${session}; ${CSRF_COOKIE}=${picker.csrf}`,
+      `${session}; ${csrfCookie}=${picker.csrf}`,
     );
     expect(ok.status).toBe(302);
   });
@@ -715,7 +719,7 @@ describe("MCP OAuth authorize POST", () => {
 
     const { reqId } = await startAuthRequest(env, client, { state: "st-replay" });
     const picker = await loadPicker(env, db, reqId, OWNER);
-    const cookieHeader = `${session}; ${CSRF_COOKIE}=${picker.csrf}`;
+    const cookieHeader = `${session}; ${csrfCookieName(reqId)}=${picker.csrf}`;
     const deny = await postAuthorize(
       env,
       { req: reqId, csrf: picker.csrf, decision: "deny" },
@@ -738,7 +742,7 @@ describe("MCP OAuth authorize POST", () => {
     const expiredPost = await postAuthorize(
       env,
       { req: expired.reqId, csrf: expiredPicker.csrf, decision: "deny" },
-      `${session}; ${CSRF_COOKIE}=${expiredPicker.csrf}`,
+      `${session}; ${csrfCookieName(expired.reqId)}=${expiredPicker.csrf}`,
     );
     expect(expiredPost.status).toBe(400);
     const expiredGet = await worker.fetch(
@@ -752,7 +756,7 @@ describe("MCP OAuth authorize POST", () => {
     const unknown = await postAuthorize(
       env,
       { req: "mor_unknown", csrf: expiredPicker.csrf, decision: "deny" },
-      `${session}; ${CSRF_COOKIE}=${expiredPicker.csrf}`,
+      `${session}; ${csrfCookieName("mor_unknown")}=${expiredPicker.csrf}`,
     );
     expect(unknown.status).toBe(400);
     const unknownGet = await worker.fetch(
@@ -776,7 +780,7 @@ describe("MCP OAuth authorize POST", () => {
     const res = await postAuthorize(
       env,
       { req: reqId, csrf: picker.csrf, decision: "deny" },
-      `${session}; ${CSRF_COOKIE}=${picker.csrf}`,
+      `${session}; ${csrfCookieName(reqId)}=${picker.csrf}`,
     );
     expect(res.status).toBe(302);
     const location = new URL(res.headers.get("location")!);
@@ -785,7 +789,7 @@ describe("MCP OAuth authorize POST", () => {
     expect(location.searchParams.get("state")).toBe("st-deny");
     expect(location.searchParams.get("existing")).toBe("1");
     expect(location.searchParams.get("code")).toBeNull();
-    expect(res.headers.get("set-cookie")).toContain(`${CSRF_COOKIE}=;`);
+    expect(res.headers.get("set-cookie")).toContain(`${csrfCookieName(reqId)}=;`);
     expect(res.headers.get("set-cookie")).toContain("Max-Age=0");
     expect((await getMcpOAuthAuthRequest(db, reqId))!.consumedAt).not.toBeNull();
     expect(countRows(db, "mcp_oauth_codes")).toBe(0);
@@ -805,7 +809,7 @@ describe("MCP OAuth authorize POST", () => {
     const res = await postAuthorize(
       env,
       { req: reqId, csrf: picker.csrf, decision: "approve", workspace_id: PRO_WS },
-      `${session}; ${CSRF_COOKIE}=${picker.csrf}`,
+      `${session}; ${csrfCookieName(reqId)}=${picker.csrf}`,
     );
     expect(res.status).toBe(302);
     const location = new URL(res.headers.get("location")!);
@@ -841,7 +845,7 @@ describe("MCP OAuth authorize POST", () => {
     const res = await postAuthorize(
       env,
       { req: reqId, csrf: picker.csrf, decision: "approve", workspace_id: FREE_WS },
-      `${session}; ${CSRF_COOKIE}=${picker.csrf}`,
+      `${session}; ${csrfCookieName(reqId)}=${picker.csrf}`,
     );
     expect(res.status).toBe(403);
     expect(res.headers.get("content-type")).toContain("text/html");
@@ -860,7 +864,7 @@ describe("MCP OAuth authorize POST", () => {
     const memberRes = await postAuthorize(
       env,
       { req: memberReq.reqId, csrf: memberPicker.csrf, decision: "approve", workspace_id: PRO_WS },
-      `${await sessionCookie(MEMBER)}; ${CSRF_COOKIE}=${memberPicker.csrf}`,
+      `${await sessionCookie(MEMBER)}; ${csrfCookieName(memberReq.reqId)}=${memberPicker.csrf}`,
     );
     expect(memberRes.status).toBe(403);
     expect(memberRes.headers.get("location")).toBeNull();
@@ -868,7 +872,7 @@ describe("MCP OAuth authorize POST", () => {
 
     const ownerReq = await startAuthRequest(env, client);
     const ownerPicker = await loadPicker(env, db, ownerReq.reqId, OWNER);
-    const ownerCookie = `${await sessionCookie(OWNER)}; ${CSRF_COOKIE}=${ownerPicker.csrf}`;
+    const ownerCookie = `${await sessionCookie(OWNER)}; ${csrfCookieName(ownerReq.reqId)}=${ownerPicker.csrf}`;
     const foreignRes = await postAuthorize(
       env,
       { req: ownerReq.reqId, csrf: ownerPicker.csrf, decision: "approve", workspace_id: OTHER_WS },
@@ -890,7 +894,7 @@ describe("MCP OAuth authorize POST", () => {
     const client = await registerClient(db);
     const { reqId } = await startAuthRequest(env, client);
     const picker = await loadPicker(env, db, reqId, OWNER);
-    const cookieHeader = `${await sessionCookie(OWNER)}; ${CSRF_COOKIE}=${picker.csrf}`;
+    const cookieHeader = `${await sessionCookie(OWNER)}; ${csrfCookieName(reqId)}=${picker.csrf}`;
     const missing = await postAuthorize(
       env,
       { req: reqId, csrf: picker.csrf, workspace_id: PRO_WS },
@@ -907,6 +911,56 @@ describe("MCP OAuth authorize POST", () => {
     expect(invalid.headers.get("content-type")).toContain("text/html");
     expect(countRows(db, "mcp_oauth_codes")).toBe(0);
     expect((await getMcpOAuthAuthRequest(db, reqId))!.consumedAt).toBeNull();
+  });
+
+  test("concurrent picker tabs keep request-scoped CSRF cookies so each tab can submit", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const session = await sessionCookie(OWNER);
+
+    // Both tabs open before either submits: a shared cookie would have tab A
+    // reading tab B's token and failing the cookie/row comparison.
+    const tabA = await startAuthRequest(env, client, { state: "st-tab-a" });
+    const tabB = await startAuthRequest(env, client, { state: "st-tab-b" });
+    const pickerA = await loadPicker(env, db, tabA.reqId, OWNER);
+    const pickerB = await loadPicker(env, db, tabB.reqId, OWNER);
+    expect(csrfCookieName(tabA.reqId)).not.toBe(csrfCookieName(tabB.reqId));
+    expect(pickerA.csrf).not.toBe(pickerB.csrf);
+
+    // The browser holds every Set-Cookie from both tabs; each POST reads only
+    // the cookie named for its own authorization request.
+    const jar = `${session}; ${csrfCookieName(tabA.reqId)}=${pickerA.csrf}; ${csrfCookieName(tabB.reqId)}=${pickerB.csrf}`;
+    const [resA, resB] = await Promise.all([
+      postAuthorize(
+        env,
+        { req: tabA.reqId, csrf: pickerA.csrf, decision: "approve", workspace_id: PRO_WS },
+        jar,
+      ),
+      postAuthorize(
+        env,
+        { req: tabB.reqId, csrf: pickerB.csrf, decision: "approve", workspace_id: PRO_WS },
+        jar,
+      ),
+    ]);
+    expect(resA.status).toBe(302);
+    expect(resB.status).toBe(302);
+    const locationA = new URL(resA.headers.get("location")!);
+    const locationB = new URL(resB.headers.get("location")!);
+    expect(locationA.searchParams.get("code")).toMatch(/^moc_/);
+    expect(locationB.searchParams.get("code")).toMatch(/^moc_/);
+    expect(locationA.searchParams.get("state")).toBe("st-tab-a");
+    expect(locationB.searchParams.get("state")).toBe("st-tab-b");
+
+    // A form token paired with another request's cookie is still refused.
+    const tabC = await startAuthRequest(env, client, { state: "st-tab-c" });
+    const pickerC = await loadPicker(env, db, tabC.reqId, OWNER);
+    const crossTab = await postAuthorize(
+      env,
+      { req: tabC.reqId, csrf: pickerC.csrf, decision: "deny" },
+      `${session}; ${csrfCookieName(tabA.reqId)}=${pickerA.csrf}`,
+    );
+    expect(crossTab.status).toBe(403);
+    expect((await getMcpOAuthAuthRequest(db, tabC.reqId))!.consumedAt).toBeNull();
   });
 });
 
@@ -932,15 +986,18 @@ describe("MCP OAuth token exchange", () => {
     const html = await authorizeRes.text();
     const reqId = /name="req" value="([^"]+)"/.exec(html)![1]!;
     const csrf = /name="csrf" value="([^"]+)"/.exec(html)![1]!;
-    const csrfCookie = new RegExp(`^${CSRF_COOKIE}=([^;]+)`).exec(
-      authorizeRes.headers.get("set-cookie")!,
-    )![1]!;
+    const cookieName = csrfCookieName(reqId);
+    const csrfCookie = authorizeRes.headers
+      .get("set-cookie")!
+      .slice(cookieName.length + 1)
+      .split(";")[0]!;
+    expect(authorizeRes.headers.get("set-cookie")).toMatch(new RegExp(`^${cookieName}=`));
     expect(csrfCookie).toBe(csrf);
 
     const approveRes = await postAuthorize(
       env,
       { req: reqId, csrf, decision: "approve", workspace_id: PRO_WS },
-      `${session}; ${CSRF_COOKIE}=${csrfCookie}`,
+      `${session}; ${cookieName}=${csrfCookie}`,
     );
     expect(approveRes.status).toBe(302);
     const location = new URL(approveRes.headers.get("location")!);
