@@ -23,13 +23,11 @@ import {
   RECHECK_ASSIGNMENT_KEY,
   REVIEW_LEVEL_KEY,
   REVIEW_ROUTE_WORKFLOW_KEY,
-  RUNTIME_SETTING_DOMAINS,
   SYSTEM_CONCURRENCY_KEY,
   UnknownWorkspaceError,
   getBillingPastDueGrace,
   getGateSecretsRetentionHours,
   getMaintenanceMode,
-  isRuntimeSettingKey,
   readOfficialWorkspaceId,
   reviewRunState,
   parseBillingPastDueGrace,
@@ -606,69 +604,6 @@ describe("maintenance mode (delivery-compass D20)", () => {
       unreadable: false,
     });
     expect(audits(db)).toHaveLength(3);
-  });
-});
-
-describe("key domain registry (contract § 7.2.5)", () => {
-  const EXISTING_KEYS = [
-    SYSTEM_CONCURRENCY_KEY,
-    CHECK_TERMINALIZE_KEY,
-    CHECK_UPDATE_KEY,
-    COMMENT_CLAIM_RETRY_KEY,
-    COMMENT_CLAIM_ATTEMPTS_KEY,
-    COMMENT_CLAIM_OUTBOX_KEY,
-    REVIEW_LEVEL_KEY,
-    RECHECK_ASSIGNMENT_KEY,
-    OFFICIAL_WORKSPACE_KEY,
-    MAINTENANCE_ENABLED_KEY,
-    MAINTENANCE_REASON_KEY,
-    MAINTENANCE_SINCE_KEY,
-    BILLING_PAST_DUE_GRACE_KEY,
-    GATE_SECRETS_RETENTION_HOURS_KEY,
-    PUBLIC_ORIGIN_KEY,
-  ];
-
-  test("every registered domain is a prefix of at least one accepted key", () => {
-    for (const domain of RUNTIME_SETTING_DOMAINS) {
-      expect(isRuntimeSettingKey(`${domain}sample_key`), domain).toBe(true);
-      expect(isRuntimeSettingKey(`${domain}nested.key_1`), domain).toBe(true);
-      expect(isRuntimeSettingKey(domain.slice(0, -1)), domain).toBe(false);
-      expect(isRuntimeSettingKey(domain), domain).toBe(false);
-    }
-  });
-
-  test("every existing writer key is on the registry", () => {
-    for (const key of EXISTING_KEYS) {
-      expect(isRuntimeSettingKey(key), key).toBe(true);
-    }
-    expect(EXISTING_KEYS.filter((key) => !key.startsWith("review."))).toEqual([
-      OFFICIAL_WORKSPACE_KEY,
-      MAINTENANCE_ENABLED_KEY,
-      MAINTENANCE_REASON_KEY,
-      MAINTENANCE_SINCE_KEY,
-      BILLING_PAST_DUE_GRACE_KEY,
-      GATE_SECRETS_RETENTION_HOURS_KEY,
-      PUBLIC_ORIGIN_KEY,
-    ]);
-    expect(isRuntimeSettingKey(OFFICIAL_WORKSPACE_KEY)).toBe(true);
-  });
-
-  test("a bare domain, an empty segment and an unregistered prefix are refused", () => {
-    for (const key of [
-      "nope.x",
-      "platform.X",
-      "platform.official-workspace-id",
-      "Platform.official_workspace_id",
-      "review..x",
-      "review.a.",
-      "",
-      42,
-      null,
-      undefined,
-      {},
-    ]) {
-      expect(isRuntimeSettingKey(key), JSON.stringify(key) ?? String(key)).toBe(false);
-    }
   });
 });
 

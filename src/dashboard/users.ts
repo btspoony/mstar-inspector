@@ -184,18 +184,33 @@ export async function isLoginRemoved(db: DashboardD1, login: string): Promise<bo
   return row !== null;
 }
 
+/**
+ * Refused while the user is the last owner of any live workspace, carried by
+ * every statement of the removal batch so a refusal writes nothing anywhere.
+ */
+const SOLE_OWNER_GUARD = `
+  NOT EXISTS (
+    SELECT 1 FROM workspace_members m
+      JOIN workspaces w ON w.id = m.workspace_id AND w.deleted_at IS NULL
+     WHERE m.user_id = ? AND m.role = 'owner'
+       AND (SELECT COUNT(*) FROM workspace_members o
+             WHERE o.workspace_id = m.workspace_id AND o.role = 'owner') <= 1
+  )`;
+
 async function removeUser(db: DashboardD1, id: string, removedBy: string | null): Promise<boolean> {
   const results = await db.batch([
     db
       .prepare(
         `INSERT INTO removed_logins (github_login, removed_at, removed_by)
-         SELECT github_login, ?, ? FROM users WHERE id = ?
+         SELECT github_login, ?, ? FROM users WHERE id = ? AND ${SOLE_OWNER_GUARD}
          ON CONFLICT (github_login) DO UPDATE
            SET removed_at = excluded.removed_at, removed_by = excluded.removed_by`,
       )
-      .bind(new Date().toISOString(), removedBy, id),
-    db.prepare("DELETE FROM workspace_members WHERE user_id = ?").bind(id),
-    db.prepare("DELETE FROM users WHERE id = ?").bind(id),
+      .bind(new Date().toISOString(), removedBy, id, id),
+    db
+      .prepare(`DELETE FROM workspace_members WHERE user_id = ? AND ${SOLE_OWNER_GUARD}`)
+      .bind(id, id),
+    db.prepare(`DELETE FROM users WHERE id = ? AND ${SOLE_OWNER_GUARD}`).bind(id, id),
   ]);
   return results[2]!.meta.changes > 0;
 }
@@ -203,7 +218,8 @@ async function removeUser(db: DashboardD1, id: string, removedBy: string | null)
 /**
  * Remove by row id (row id avoids login case ambiguity). The removal is
  * recorded, so a later sign-in ({@link signInDashboardUser}) denies the login
- * until a deliberate re-admission clears the record.
+ * until a deliberate re-admission clears the record. Refused (false, zero
+ * writes) when the user is the sole owner of any live workspace.
  */
 export async function deleteUser(
   db: DashboardD1,

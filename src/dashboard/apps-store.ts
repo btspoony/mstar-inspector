@@ -4978,15 +4978,6 @@ async function platformAppRow(db: AppsStoreD1): Promise<GithubAppRow | null> {
 }
 
 /**
- * The platform App, or NULL when the official workspace or its shared default
- * is missing. The public face of {@link platformAppRow}.
- */
-export async function resolvePlatformApp(db: AppsStoreD1): Promise<PlatformApp | null> {
-  const row = await platformAppRow(db);
-  return row === null ? null : platformAppOf(row);
-}
-
-/**
  * The App a workspace starts with. The plan decides first: Free always reviews
  * through the platform App and IGNORES any stored id (a stored one survives a
  * downgrade without effect); Pro/Unlimited honour the stored id only while it
