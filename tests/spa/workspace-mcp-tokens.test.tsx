@@ -376,13 +376,14 @@ describe("workspace MCP tokens row", () => {
       await typeInput(page.win, page.labelInput(), "  Laptop CLI  ");
       await submit(page.win, page.labelInput()?.closest("form") ?? null);
 
-      expect(fetchStub.calls.filter((call) => call.method === "POST")).toEqual([
-        {
-          url: "/dashboard/ws_acme/api/settings/mcp-tokens",
-          method: "POST",
-          body: JSON.stringify({ label: "Laptop CLI" }),
-        },
-      ]);
+      const postCalls = fetchStub.calls.filter((call) => call.method === "POST");
+      expect(postCalls).toHaveLength(1);
+      expect(postCalls[0]?.url).toBe("/dashboard/ws_acme/api/settings/mcp-tokens");
+      const postedBody: unknown = JSON.parse(postCalls[0]?.body ?? "{}");
+      if (postedBody === null || typeof postedBody !== "object") {
+        throw new Error("unexpected mint POST body");
+      }
+      expect(postedBody).toMatchObject({ label: "Laptop CLI", scopes: ["mcp:read"] });
       const secretBox = page.row()?.querySelector('[data-slot="mcp-token-secret"]');
       expect(secretBox?.className).toContain("bg-(--surface-inset)");
       expect(secretBox?.className).not.toContain("bg-(--surface-card)");
@@ -399,6 +400,76 @@ describe("workspace MCP tokens row", () => {
       await click(page.win, findButton(secretBox, t("en", "workspace.mcpTokensDismissSecret")));
       expect(page.row()?.querySelector('[data-slot="mcp-token-secret"]')).toBeNull();
       expect(page.row()?.textContent).not.toContain(secret);
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("renders an explicit scope selector and posts the chosen mcp:write scope", async () => {
+    const fetchStub = stubFetch((call) =>
+      call.method === "POST" && call.url.endsWith("/api/settings/mcp-tokens")
+        ? json({ token: { ...ACTIVE_TOKEN, scopesJson: '["mcp:read","mcp:write"]' }, secret: "msm_w" }, 201)
+        : undefined,
+    );
+    const page = await mountConfig();
+    try {
+      const form = page.labelInput()?.closest("form") ?? null;
+      expect(form).not.toBeNull();
+      const writeControl = [
+        ...(form?.querySelectorAll(
+          'option, input, [data-scope], [role="radio"], [role="checkbox"]',
+        ) ?? []),
+      ].find((node) => {
+        const values = [
+          node.getAttribute("value"),
+          node.getAttribute("data-scope"),
+          node.textContent,
+        ];
+        return values.some((value) => value !== null && value.includes("mcp:write"));
+      });
+      expect(writeControl).toBeDefined();
+      expect(
+        form?.querySelectorAll('select, input[type="checkbox"], input[type="radio"]').length,
+      ).toBeGreaterThan(0);
+
+      if (writeControl?.tagName === "OPTION") {
+        const select = writeControl.closest("select") as unknown as HTMLSelectElement;
+        const setValue = Object.getOwnPropertyDescriptor(
+          page.win.HTMLSelectElement.prototype,
+          "value",
+        )?.set;
+        await act(async () => {
+          setValue?.call(select, writeControl.getAttribute("value"));
+          select.dispatchEvent(new page.win.Event("input", { bubbles: true }) as unknown as Event);
+          select.dispatchEvent(new page.win.Event("change", { bubbles: true }) as unknown as Event);
+        });
+        await flush();
+      } else if (writeControl !== undefined && writeControl.tagName !== "SELECT") {
+        await click(page.win, writeControl);
+        await act(async () => {
+          writeControl.dispatchEvent(new page.win.Event("change", { bubbles: true }) as unknown as Event);
+        });
+        await flush();
+      }
+
+      await typeInput(page.win, page.labelInput(), "Writer token");
+      await submit(page.win, page.labelInput()?.closest("form") ?? null);
+      const postCalls = fetchStub.calls.filter((call) => call.method === "POST");
+      expect(postCalls).toHaveLength(1);
+      const postedBody: unknown = JSON.parse(postCalls[0]?.body ?? "{}");
+      if (
+        postedBody === null ||
+        typeof postedBody !== "object" ||
+        !("scopes" in postedBody) ||
+        !Array.isArray(postedBody.scopes)
+      ) {
+        throw new Error("mint POST body did not carry a scopes array");
+      }
+      expect(postedBody.scopes).toContain("mcp:write");
+      for (const scope of postedBody.scopes) {
+        expect(["mcp:read", "mcp:write"]).toContain(scope);
+      }
     } finally {
       await page.close();
       fetchStub.restore();

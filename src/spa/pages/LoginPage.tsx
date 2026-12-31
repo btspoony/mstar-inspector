@@ -17,6 +17,45 @@ export function GitHubMark({ className }: { className?: string }) {
   );
 }
 
+const RETURN_PATH_BASE = "https://placeholder.invalid";
+
+/**
+ * Accepts only a same-origin `/dashboard/...` path (optional query) with no
+ * authority, backslash, or dot segments — mirrors the server's safeReturnPath
+ * so the login POST cannot be turned into an open redirect.
+ */
+function safeLoginReturnTo(search: string): string | null {
+  const raw = new URLSearchParams(search).get("return_to");
+  if (raw === null || raw.length === 0 || raw.length > 512) return null;
+  if (raw.includes("//") || raw.includes("\\")) return null;
+  const queryAt = raw.indexOf("?");
+  const rawPath = queryAt === -1 ? raw : raw.slice(0, queryAt);
+  if (rawPath === "/dashboard/logout" || rawPath.startsWith("/dashboard/logout/")) return null;
+  if (rawPath !== "/dashboard" && !rawPath.startsWith("/dashboard/")) return null;
+  for (const segment of rawPath.split("/")) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (decoded === "." || decoded === ".." || decoded.includes("\\") || decoded.includes("/")) {
+      return null;
+    }
+  }
+  let url: URL;
+  try {
+    url = new URL(raw, RETURN_PATH_BASE);
+  } catch {
+    return null;
+  }
+  if (url.origin !== RETURN_PATH_BASE) return null;
+  if (url.username !== "" || url.password !== "") return null;
+  if (url.pathname !== rawPath) return null;
+  if (url.pathname !== "/dashboard" && !url.pathname.startsWith("/dashboard/")) return null;
+  return `${url.pathname}${url.search}`;
+}
+
 /**
  * Login landing face (p1 `.lgn`): borderless centered Dawn Brass Hero, 40px
  * brand lockup, gold-dot trust strip and bordered top-right tool buttons.
@@ -26,10 +65,14 @@ export function GitHubMark({ className }: { className?: string }) {
 export function LoginPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
   const [theme, setTheme] = useState<Theme>(() => effectiveTheme());
+  const returnTo =
+    typeof window === "undefined" ? null : safeLoginReturnTo(window.location.search);
+  const loginAction =
+    returnTo === null ? "/dashboard/login" : `/dashboard/login?return_to=${encodeURIComponent(returnTo)}`;
 
   useEffect(() => {
-    if (boot.login) window.location.replace("/dashboard");
-  }, [boot.login]);
+    if (boot.login) window.location.replace(returnTo ?? "/dashboard");
+  }, [boot.login, returnTo]);
 
   function toggleTheme(): void {
     const next: Theme = theme === "dark" ? "light" : "dark";
@@ -84,7 +127,7 @@ export function LoginPage({ boot }: { boot: SpaBoot }) {
           {t(locale, "login.title")}
         </h1>
         <p className="mb-6 text-sm text-(--text-muted)">{t(locale, "login.description")}</p>
-        <form className="w-full max-w-64" method="post" action="/dashboard/login">
+        <form className="w-full max-w-64" method="post" action={loginAction}>
           <Button type="submit" size="lg" className="w-full [&_svg]:size-4">
             <GitHubMark />
             {t(locale, "login.signIn")}

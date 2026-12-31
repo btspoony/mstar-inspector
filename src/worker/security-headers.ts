@@ -9,8 +9,30 @@ export const CSP_STATIC =
 
 const CSP_NONCE_PATTERN = /^[A-Za-z0-9+/=_-]+$/;
 const CSP_HASH_PATTERN = /^[A-Za-z0-9+/=_-]+$/;
+const CSP_HOSTNAME_PATTERN = /^[a-z0-9.-]+$/i;
+const CSP_FORM_ORIGIN_FORBIDDEN = /[\s'"`;,\\*]/;
 
-export type CspOptions = { nonce?: string; scriptHashes?: readonly string[] };
+export type CspOptions = {
+  nonce?: string;
+  scriptHashes?: readonly string[];
+  formActionOrigins?: readonly string[];
+};
+
+function formActionOrigin(value: string): string | null {
+  if (typeof value !== "string" || value.length === 0) return null;
+  if (value !== value.trim()) return null;
+  if (CSP_FORM_ORIGIN_FORBIDDEN.test(value)) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  if (url.username !== "" || url.password !== "") return null;
+  if (!CSP_HOSTNAME_PATTERN.test(url.hostname)) return null;
+  return url.origin;
+}
 
 /**
  * Strict CSP. `script-src` is `'self'` plus optional `'nonce-...'` and/or
@@ -20,13 +42,26 @@ export type CspOptions = { nonce?: string; scriptHashes?: readonly string[] };
 export function contentSecurityPolicy(opts?: string | CspOptions): string {
   const nonce = typeof opts === "string" ? opts : opts?.nonce;
   const hashes = typeof opts === "string" ? undefined : opts?.scriptHashes;
+  const origins: string[] = [];
+  for (const raw of (typeof opts === "string" ? undefined : opts?.formActionOrigins) ?? []) {
+    const origin = formActionOrigin(raw);
+    if (origin !== null && !origins.includes(origin)) origins.push(origin);
+  }
   const sources = ["'self'"];
   if (nonce !== undefined && CSP_NONCE_PATTERN.test(nonce)) sources.push(`'nonce-${nonce}'`);
   for (const hash of hashes ?? []) {
     if (CSP_HASH_PATTERN.test(hash)) sources.push(`'sha256-${hash}'`);
   }
-  if (sources.length === 1) return CSP_STATIC;
-  return CSP_STATIC.replace("script-src 'self'", `script-src ${sources.join(" ")}`);
+  if (sources.length === 1 && origins.length === 0) return CSP_STATIC;
+  let csp = CSP_STATIC;
+  if (origins.length > 0) {
+    csp = csp.replace(
+      "form-action 'self' https://github.com",
+      `form-action 'self' https://github.com ${origins.join(" ")}`,
+    );
+  }
+  if (sources.length > 1) csp = csp.replace("script-src 'self'", `script-src ${sources.join(" ")}`);
+  return csp;
 }
 
 export function generateCspNonce(): string {

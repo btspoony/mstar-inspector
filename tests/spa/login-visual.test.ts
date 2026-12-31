@@ -9,8 +9,14 @@ const pagesCss = readFileSync(join(spaRoot, "pages.module.css"), "utf8");
 
 describe("login SPA face (A3)", () => {
   test("behavior face is unchanged: signed-in redirect + GitHub form POST", () => {
-    expect(loginPage).toContain('if (boot.login) window.location.replace("/dashboard")');
-    expect(loginPage).toContain('method="post" action="/dashboard/login"');
+    expect(loginPage).toContain('if (boot.login) window.location.replace(returnTo ?? "/dashboard")');
+    expect(loginPage).toContain("function safeLoginReturnTo(search: string): string | null");
+    expect(loginPage).toContain("safeLoginReturnTo(window.location.search)");
+    expect(loginPage).toContain(
+      'returnTo === null ? "/dashboard/login" : `/dashboard/login?return_to=${encodeURIComponent(returnTo)}`',
+    );
+    expect(loginPage).toContain('method="post" action={loginAction}');
+    expect(loginPage).not.toContain('method="post" action="/dashboard/login"');
     expect(loginPage).toContain("<GitHubMark />");
     expect(loginPage).toContain('{t(locale, "login.signIn")}');
     expect(loginPage).toContain('{t(locale, "login.title")}');

@@ -585,7 +585,7 @@ describe("SPA dispatch", () => {
   });
 
 
-  test("unauthenticated deep link HTML GET → 302 login, no ASSETS call", async () => {
+  test("unauthenticated deep link HTML GET → 302 login with encoded return_to, no ASSETS call", async () => {
     const deepLinks = [
       "/dashboard/acme/apps",
       "/dashboard/acme/members",
@@ -598,9 +598,30 @@ describe("SPA dispatch", () => {
       const { env, calls } = makeEnv();
       const res = await worker.fetch(htmlGetRequest(path), env);
       expect(res.status, path).toBe(302);
-      expect(res.headers.get("Location"), path).toBe("/dashboard/login");
+      const location = res.headers.get("Location") ?? "";
+      expect(location.startsWith("/dashboard/login?return_to="), path).toBe(true);
+      const target = new URL(location, "https://worker.local");
+      expect(target.pathname, path).toBe("/dashboard/login");
+      expect(target.searchParams.get("return_to"), path).toBe(path);
       expect(calls, path).toEqual([]);
     }
+  });
+
+  test("an unauthenticated deep link keeps its query string inside the encoded return_to", async () => {
+    const { env, calls } = makeEnv();
+    const deepLink = "/dashboard/acme/pull-requests?pr=o/r/1&rerun=1";
+    const res = await worker.fetch(htmlGetRequest(deepLink), env);
+    expect(res.status).toBe(302);
+    const location = res.headers.get("Location") ?? "";
+    expect(location.startsWith("/dashboard/login?return_to=")).toBe(true);
+    const target = new URL(location, "https://worker.local");
+    expect(target.pathname).toBe("/dashboard/login");
+    expect(target.searchParams.get("return_to")).toBe(deepLink);
+    expect(calls).toEqual([]);
+
+    const root = await worker.fetch(htmlGetRequest("/dashboard"), env);
+    expect(root.status).toBe(302);
+    expect(root.headers.get("Location")).toBe("/dashboard/login");
   });
 
   test("unauthenticated /dashboard 302s to login for every Accept variant", async () => {

@@ -8,6 +8,7 @@ import {
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, seedBot, seedTarget, syncSplitPair, type TestD1 } from "../store/helpers";
 import { withSpaAssets } from "../helpers/spa";
+import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
 
 const MASTER_KEY = btoa("0123456789abcdef0123456789abcdef");
 const EXPECTED_WWW_AUTHENTICATE = 'Bearer resource_metadata="https://worker.local/.well-known/oauth-protected-resource/mcp"';
@@ -442,19 +443,77 @@ function fixture(): TestD1 {
       fingerprintHint: null,
     },
   });
+  db.raw
+    .prepare(
+      "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('review.route.workflow', 'on', datetime('now'))",
+    )
+    .run();
   return db;
 }
 
-async function mintToken(db: TestD1, workspaceId: string, label = "test-token"): Promise<{ id: string; secret: string }> {
+async function mintToken(
+  db: TestD1,
+  workspaceId: string,
+  label = "test-token",
+  scopes?: readonly string[],
+): Promise<{ id: string; secret: string }> {
   const minted = await mintWorkspaceMcpToken(db, {
     workspaceId,
     label,
     createdBy: "owner",
     now: new Date().toISOString(),
     masterKey: MASTER_KEY,
+    ...(scopes === undefined ? {} : { scopes }),
   });
   if (minted.kind !== "ok") throw new Error(`mint failed: ${minted.kind}`);
   return { id: minted.token.id, secret: minted.secret };
+}
+
+function countOf(db: TestD1, table: string): number {
+  const row: unknown = db.raw.query(`SELECT COUNT(*) AS count FROM ${table}`).get();
+  if (row === null || typeof row !== "object" || !("count" in row) || typeof row.count !== "number") {
+    throw new Error(`unexpected count row for ${table}`);
+  }
+  return row.count;
+}
+
+function tokenLastUsedAt(db: TestD1, id: string): string | null {
+  const row: unknown = db.raw
+    .query("SELECT last_used_at FROM workspace_mcp_tokens WHERE id = ?")
+    .get(id);
+  if (row === null || typeof row !== "object" || !("last_used_at" in row)) return null;
+  return typeof row.last_used_at === "string" ? row.last_used_at : null;
+}
+
+function seedRerunInstallation(
+  db: TestD1,
+  appId: string,
+  workspaceId: string,
+  installationId: number,
+  accountLogin = "acme",
+): void {
+  db.raw
+    .prepare(
+      "INSERT OR IGNORE INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, datetime('now'))",
+    )
+    .run(appId, workspaceId);
+  db.raw
+    .prepare(
+      "INSERT OR IGNORE INTO app_install_bots (github_app_id, workspace_id, position, bot_id) VALUES (?, ?, 1, ?)",
+    )
+    .run(appId, workspaceId, appId);
+  db.raw
+    .prepare(
+      `INSERT OR IGNORE INTO github_app_installations
+         (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+       VALUES (?, ?, ?, ?, datetime('now'), ?, NULL)`,
+    )
+    .run(`inst-${appId}-${installationId}`, appId, installationId, accountLogin, workspaceId);
+  db.raw
+    .prepare(
+      "INSERT OR IGNORE INTO workspace_installations (app_id, installation_id, workspace_id, installed_at) VALUES (?, ?, ?, datetime('now'))",
+    )
+    .run(appId, installationId, workspaceId);
 }
 
 async function postMcp(
@@ -1343,7 +1402,7 @@ describe("/mcp SaaS plan gating", () => {
   test("self-hosted workspace with a free subscription is exempt", async () => {
     const db = fixture();
     seedSubscription(db, WORKSPACE_A, "free");
-    const token = await mintToken(db, WORKSPACE_A);
+    const token = await mintToken(db, WORKSPACE_A, "write-token", ["mcp:read", "mcp:write"]);
 
     const res = await postMcp(db, token.secret, { jsonrpc: "2.0", id: 1, method: "ping" });
     expect(res.status).toBe(200);
@@ -1434,5 +1493,177 @@ describe("/mcp SaaS plan gating", () => {
     expect(rowCount(db, "pull_requests")).toBe(pullRequestsBefore);
     expect(lastUsedAtOf(db, token.id)).toBe(staleAt);
     expect(sends).toHaveLength(0);
+  });
+});
+
+describe("/mcp token scopes (mcp:read / mcp:write)", () => {
+  async function scopeDenied(db: TestD1, secret: string, name: string, args: unknown): Promise<string> {
+    const { res, body } = await rpc(db, secret, "tools/call", { name, arguments: args });
+    expect(res.status, name).toBe(200);
+    const result = body.result as ToolCallBody | undefined;
+    if (result === undefined) throw new Error(`${name}: missing result (${JSON.stringify(body)})`);
+    expect(result.isError, name).toBe(true);
+    return result.content[0]?.text ?? "";
+  }
+
+  test("mcp:read and legacy ['read'] tokens read successfully and fail closed on write tools", async () => {
+    for (const kind of ["mcp:read", "legacy-read"] as const) {
+      const db = fixture();
+      const token =
+        kind === "mcp:read"
+          ? await mintToken(db, WORKSPACE_A, "read-token", ["mcp:read"])
+          : await mintToken(db, WORKSPACE_A, "legacy-token");
+      if (kind === "legacy-read") {
+        db.raw
+          .prepare("UPDATE workspace_mcp_tokens SET scopes_json = ? WHERE id = ?")
+          .run('["read"]', token.id);
+      }
+
+      const listed = await callTool<{ repositories: Array<{ repo: string | null }> }>(
+        db,
+        token.secret,
+        "list_repositories",
+      );
+      expect(listed.result.isError, kind).toBeUndefined();
+      expect(listed.payload.repositories.map((repo) => repo.repo).sort(), kind).toEqual([
+        "portal",
+        "widgets",
+      ]);
+
+      const feedbackBefore = countOf(db, "finding_feedback");
+      const feedbackText = await scopeDenied(db, token.secret, "record_finding_feedback", {
+        reviewFindingId: "rf-a1",
+        signal: "false_positive",
+      });
+      expect(feedbackText, kind).toMatch(/mcp:write|scope|write|forbidden|permission/i);
+      expect(countOf(db, "finding_feedback"), kind).toBe(feedbackBefore);
+
+      const rerunText = await scopeDenied(db, token.secret, "trigger_rerun", {
+        owner: "acme",
+        repo: "widgets",
+        prNumber: 1,
+      });
+      expect(rerunText, kind).toMatch(/mcp:write|scope|write|forbidden|permission/i);
+      expect(countOf(db, "review_rerun_claims"), kind).toBe(0);
+    }
+  });
+
+  test("a token with mcp:write succeeds on record_finding_feedback and trigger_rerun", async () => {
+    const db = fixture();
+    const token = await mintToken(db, WORKSPACE_A, "write-token", ["mcp:read", "mcp:write"]);
+
+    const feedbackBefore = countOf(db, "finding_feedback");
+    const feedback = await callTool<Record<string, unknown>>(db, token.secret, "record_finding_feedback", {
+      reviewFindingId: "rf-a1",
+      signal: "false_positive",
+    });
+    expect(feedback.result.isError).toBeUndefined();
+    expect(countOf(db, "finding_feedback")).toBe(feedbackBefore + 1);
+
+    const rerun = await callTool<{ ok: boolean; reason?: string; status?: string }>(
+      db,
+      token.secret,
+      "trigger_rerun",
+      { owner: "acme", repo: "widgets", prNumber: 1 },
+    );
+    expect(rerun.result.isError).toBeUndefined();
+    expect(rerun.payload.ok).toBe(false);
+    expect(rerun.payload.reason).toBe("no_installation");
+  });
+});
+
+describe("/mcp maintenance and rerun gates (M3)", () => {
+  test("an active maintenance window refuses /mcp with 503 before token or tool work", async () => {
+    const db = fixture();
+    const token = await mintToken(db, WORKSPACE_A, "maintenance-token", ["mcp:read", "mcp:write"]);
+    const staleAt = "2026-12-22T10:00:00.000Z";
+    db.raw.prepare("UPDATE workspace_mcp_tokens SET last_used_at = ? WHERE id = ?").run(staleAt, token.id);
+    await setMaintenanceMode(
+      db,
+      { enabled: true, reason: "backfill", actor: "operator" },
+      new Date().toISOString(),
+    );
+
+    const feedbackBefore = countOf(db, "finding_feedback");
+    for (const [label, secret] of [
+      ["authenticated", token.secret],
+      ["anonymous", null],
+    ] as const) {
+      const res = await postMcp(db, secret, { jsonrpc: "2.0", id: 1, method: "ping" });
+      expect(res.status, label).toBe(503);
+      const raw = await res.text();
+      expect(raw, label).toMatch(/maintenance/i);
+      const body: unknown = JSON.parse(raw);
+      if (body === null || typeof body !== "object") throw new Error(`${label}: body is not an object`);
+      expect(body, label).not.toHaveProperty("result");
+      expect(body, label).not.toHaveProperty("jsonrpc");
+    }
+
+    const writeCall = await postMcp(db, token.secret, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "record_finding_feedback",
+        arguments: { reviewFindingId: "rf-a1", signal: "false_positive" },
+      },
+    });
+    expect(writeCall.status).toBe(503);
+    expect(await writeCall.text()).toMatch(/maintenance/i);
+    expect(countOf(db, "finding_feedback")).toBe(feedbackBefore);
+    expect(tokenLastUsedAt(db, token.id)).toBe(staleAt);
+  });
+
+  test("trigger_rerun refuses when the review.route.workflow gate is closed", async () => {
+    const db = fixture();
+    seedRerunInstallation(db, "bot-a", WORKSPACE_A, 9101);
+    const token = await mintToken(db, WORKSPACE_A, "write-token", ["mcp:read", "mcp:write"]);
+    db.raw
+      .prepare("UPDATE review_runtime_settings SET value = 'off' WHERE key = 'review.route.workflow'")
+      .run();
+
+    const sends: unknown[] = [];
+    const res = await postMcp(
+      db,
+      token.secret,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "trigger_rerun",
+          arguments: { owner: "acme", repo: "widgets", prNumber: 1 },
+        },
+      },
+      {
+        env: {
+          REVIEW_QUEUE: {
+            send: async (message: unknown) => {
+              sends.push(message);
+            },
+          } as unknown as Env["REVIEW_QUEUE"],
+        },
+      },
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as RpcBody;
+    expect(body.error).toBeUndefined();
+    const result = body.result as ToolCallBody;
+    expect(result.isError).toBeUndefined();
+    const text = result.content[0]?.text ?? "null";
+    const payload: unknown = JSON.parse(text);
+    if (
+      payload === null ||
+      typeof payload !== "object" ||
+      !("ok" in payload) ||
+      payload.ok !== false ||
+      !("reason" in payload) ||
+      typeof payload.reason !== "string"
+    ) {
+      throw new Error(`unexpected trigger_rerun payload: ${text}`);
+    }
+    expect(payload.reason).toMatch(/gate|workflow|route/i);
+    expect(sends).toHaveLength(0);
+    expect(countOf(db, "review_rerun_claims")).toBe(0);
   });
 });

@@ -60,7 +60,10 @@ import {
   PublicationAuthorityUnavailable,
   PublicationDispatchDrift,
 } from "../../src/pipeline/comment";
-import { syncSplitPair, createMigratedTestD1, seedTarget, type TestD1, syncReviewBotColumn } from "../store/helpers";
+import { syncSplitPair, createMigratedTestD1, seedBot, seedTarget, type TestD1, syncReviewBotColumn } from "../store/helpers";
+import { refundPlatformFaultExecution } from "../../src/store/billing-refund";
+import { authorizeReviewExecution } from "../../src/store/review-credits";
+import { chargeUsage } from "../../src/store/usage-store";
 import { readAttemptHandoff, reserveAttemptHandoff } from "../../src/store/review-route-store";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { testAppPem } from "../helpers/rsa-key";
@@ -2714,6 +2717,181 @@ describe("definitive pre-send rejection → durable failed phase (spec §7.7, P6
     expect(pubRow(db, "pub-1").phase).toBe("unknown");
     expect(summary.unknown).toBe(1);
     expect(summary.errors).toBe(1);
+  });
+});
+
+describe("terminal publication failure auto-refunds a charged execution exactly once (M1)", () => {
+  const ATTEMPT = "attempt-m1-refund-1";
+  const EXECUTION_TOKEN = `usage-attempt:${ATTEMPT}`;
+  const REFUNDABLE_CODE = "review.output.invalid";
+
+  function seedQuotaProfile(db: TestD1, now: Date): void {
+    const effective = new Date(now.getTime() - 1_000).toISOString();
+    db.raw
+      .prepare(
+        `INSERT INTO quota_profiles (
+           id, version, effective_from, base_quick, base_standard, base_deep,
+           rp_per_credit, byok_rate_bps, notes, created_at, created_by
+         ) VALUES (
+           'quota-m1', (SELECT COALESCE(MAX(version), 0) + 1 FROM quota_profiles),
+           ?, 10, 20, 60, 20, 500, 'fixture', ?, 'test')`,
+      )
+      .run(effective, now.toISOString());
+    db.raw
+      .prepare(
+        `INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES
+           ('quota-m1', 'free', 2000), ('quota-m1', 'pro', 20000)`,
+      )
+      .run();
+  }
+
+  function refundRows(db: TestD1): { lots: Array<Record<string, unknown>>; entries: Array<Record<string, unknown>> } {
+    const lots = db.raw
+      .query(`SELECT * FROM billing_credit_lots WHERE id = ?`)
+      .all(`refund:${EXECUTION_TOKEN}`) as Array<Record<string, unknown>>;
+    const entries = db.raw
+      .query(`SELECT * FROM billing_credit_entries WHERE execution_token = ? AND kind = 'grant'`)
+      .all(EXECUTION_TOKEN) as Array<Record<string, unknown>>;
+    return { lots, entries };
+  }
+
+  test("PreparedSendRejected terminal publication refunds once and replay does not double-refund", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    const now = new Date();
+    seedBot(db, "bot-m1-refund", 9901);
+    seedQuotaProfile(db, now);
+
+    const reviewId = `review-${ATTEMPT}`;
+    const authorization = await authorizeReviewExecution(db, {
+      mode: "saas",
+      workspaceId: "default",
+      reviewId,
+      executionToken: EXECUTION_TOKEN,
+      level: "quick",
+      source: "byok",
+      multiplier: 1,
+      now,
+    });
+    expect(authorization.kind).toBe("authorized");
+    if (authorization.kind !== "authorized") throw new Error("expected an authorized charge");
+    const charged = await chargeUsage(db, {
+      reviewId,
+      executionToken: EXECUTION_TOKEN,
+      workspaceId: "default",
+      occurredAt: now.toISOString(),
+      month: now.toISOString().slice(0, 7),
+      level: "quick",
+      multiplier: 1,
+      source: "byok",
+      botId: "bot-m1-refund",
+      creditAuthorization: authorization,
+    });
+    expect(charged).toEqual({ charged: true });
+    const consumedRow: unknown = db.raw
+      .query(
+        `SELECT CAST(COALESCE(SUM(-amount_micros), 0) AS INTEGER) AS consumed
+           FROM billing_credit_entries
+          WHERE execution_token = ? AND kind = 'consume'`,
+      )
+      .get(EXECUTION_TOKEN);
+    if (
+      consumedRow === null ||
+      typeof consumedRow !== "object" ||
+      !("consumed" in consumedRow) ||
+      typeof consumedRow.consumed !== "number"
+    ) {
+      throw new Error("unexpected consumed amount row");
+    }
+    const consumed = consumedRow.consumed;
+    expect(consumed).toBeGreaterThan(0);
+
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures (
+           id, target_id, installation_id, owner, repo, pr_number, head_sha,
+           stage, error, error_code, track_id, message
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pipeline', 'runner stalled', ?, ?, 'terminal failure')`,
+      )
+      .run(
+        `failure-${ATTEMPT}`,
+        `target-${APP}`,
+        SCOPE.installationId,
+        SCOPE.owner,
+        SCOPE.repo,
+        SCOPE.prNumber,
+        SHA,
+        REFUNDABLE_CODE,
+        ATTEMPT,
+      );
+
+    await stagePublication(db, {
+      id: "pub-m1-refund",
+      payload: degradedPayload(SCOPE, { admittedAttemptId: ATTEMPT, round: 2 }),
+      nowMs: T0 - 120_000,
+    });
+    db.raw
+      .prepare(
+        `INSERT OR IGNORE INTO review_launches (attempt_id, state, claimed_at_ms) VALUES (?, 'provisioned', ?)`,
+      )
+      .run(ATTEMPT, T0 - 120_000);
+
+    // While the publication is still prepared it blocks the refund.
+    expect(
+      await refundPlatformFaultExecution(db, {
+        attemptId: ATTEMPT,
+        failureCode: REFUNDABLE_CODE,
+        now,
+      }),
+    ).toEqual({ kind: "noop", reason: "publication-exists" });
+    expect(refundRows(db)).toEqual({ lots: [], entries: [] });
+
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        planReviewUpsert: async (): Promise<UpsertPlan> => ({ action: "update", commentId: 7, round: 2 }),
+        postPreparedDegraded: async () => {
+          throw new PreparedSendRejected(
+            "a bot degraded marker appeared after the pre-staging plan — refusing to create a second publication",
+          );
+        },
+      }),
+    });
+
+    expect(summary.errors).toBe(1);
+    expect(pubRow(db, "pub-m1-refund").phase).toBe("failed");
+
+    const afterFailure = refundRows(db);
+    expect(afterFailure.lots).toHaveLength(1);
+    expect(afterFailure.entries).toHaveLength(1);
+    expect(afterFailure.lots[0]).toMatchObject({
+      id: `refund:${EXECUTION_TOKEN}`,
+      workspace_id: "default",
+      source: "comp",
+      granted_micros: consumed,
+      remaining_micros: consumed,
+      expires_at: null,
+      source_ref: EXECUTION_TOKEN,
+    });
+    expect(afterFailure.entries[0]).toMatchObject({
+      id: `refund:${EXECUTION_TOKEN}`,
+      workspace_id: "default",
+      lot_id: `refund:${EXECUTION_TOKEN}`,
+      kind: "grant",
+      amount_micros: consumed,
+      execution_token: EXECUTION_TOKEN,
+    });
+
+    // Replay: a second reconciliation pass and a direct refund call add nothing.
+    await reconcile(db, { now: () => T0 + 600_000, reviewer: okReviewer() });
+    expect(
+      await refundPlatformFaultExecution(db, {
+        attemptId: ATTEMPT,
+        failureCode: REFUNDABLE_CODE,
+        now,
+      }),
+    ).toEqual({ kind: "noop", reason: "already-refunded" });
+    expect(refundRows(db)).toEqual(afterFailure);
   });
 });
 

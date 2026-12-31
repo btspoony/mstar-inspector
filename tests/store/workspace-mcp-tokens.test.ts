@@ -89,7 +89,7 @@ function mint(
   workspaceId: string,
   label: string,
   now: string,
-  options: { createdBy?: string; masterKey?: string } = {},
+  options: { createdBy?: string; masterKey?: string; scopes?: readonly string[] } = {},
 ) {
   return mintWorkspaceMcpToken(db, {
     workspaceId,
@@ -97,6 +97,7 @@ function mint(
     createdBy: options.createdBy ?? "alice",
     now,
     masterKey: options.masterKey ?? MASTER_KEY,
+    ...(options.scopes === undefined ? {} : { scopes: options.scopes }),
   });
 }
 
@@ -242,7 +243,7 @@ describe("workspace MCP token mint", () => {
     expect(trimmed.token.lastUsedAt).toBeNull();
     expect(trimmed.token.revokedAt).toBeNull();
     expect(trimmed.token.revokedBy).toBeNull();
-    expect(trimmed.token.scopesJson).toBe('["read"]');
+    expect(trimmed.token.scopesJson).toBe('["mcp:read"]');
 
     const edge = await mint(db, "default", "x".repeat(64), LATER);
     expect(edge.kind).toBe("ok");
@@ -279,7 +280,7 @@ describe("workspace MCP token mint", () => {
     expect(row.token_hash).toBe(secretHash);
     expect(row.token_hash).toHaveLength(64);
     expect(row.fingerprint).toBe(token.fingerprint);
-    expect(row.scopes_json).toBe('["read"]');
+    expect(row.scopes_json).toBe('["mcp:read"]');
     expect(row.secret_enc.startsWith("v1.primary.")).toBe(true);
     expect(row.secret_enc).not.toContain(secret);
     expect(row.secret_enc).not.toContain(secret.slice("msm_".length));
@@ -345,6 +346,60 @@ describe("workspace MCP token mint", () => {
     await revokeWorkspaceMcpToken(db, { workspaceId: "default", id: active[0]!.id, revokedBy: "bob", now: LATER });
     expect((await mint(db, "default", "eleventh", "2026-12-22T10:10:00.000Z")).kind).toBe("ok");
     expect(tokenRows(db).filter((row) => row.workspace_id === "default")).toHaveLength(11);
+  });
+
+  test("mint persists explicit mcp:read / mcp:write scopes on the token and row", async () => {
+    const db = createMigratedTestD1();
+    const readOnly = await mint(db, "default", "read-only", NOW, { scopes: ["mcp:read"] });
+    const writable = await mint(db, "default", "writable", LATER, {
+      scopes: ["mcp:read", "mcp:write"],
+    });
+    if (readOnly.kind !== "ok" || writable.kind !== "ok") throw new Error("expected ok");
+    expect(readOnly.token.scopesJson).toBe('["mcp:read"]');
+    expect(writable.token.scopesJson).toBe('["mcp:read","mcp:write"]');
+
+    const rows = tokenRows(db);
+    expect(rows.map((row) => row.scopes_json)).toEqual([
+      '["mcp:read"]',
+      '["mcp:read","mcp:write"]',
+    ]);
+
+    const readAuth = await authenticateWorkspaceMcpToken(db, {
+      token: readOnly.secret,
+      masterKey: MASTER_KEY,
+      now: LATER,
+    });
+    expect(readAuth.kind).toBe("ok");
+    if (readAuth.kind !== "ok") throw new Error("expected ok");
+    expect([...readAuth.scopes].sort()).toEqual(["mcp:read"]);
+
+    const writeAuth = await authenticateWorkspaceMcpToken(db, {
+      token: writable.secret,
+      masterKey: MASTER_KEY,
+      now: LATER,
+    });
+    expect(writeAuth.kind).toBe("ok");
+    if (writeAuth.kind !== "ok") throw new Error("expected ok");
+    expect([...writeAuth.scopes].sort()).toEqual(["mcp:read", "mcp:write"]);
+  });
+
+  test("legacy stored ['read'] scopes authenticate as read-only mcp:read", async () => {
+    const db = createMigratedTestD1();
+    const minted = await mint(db, "default", "legacy", NOW);
+    if (minted.kind !== "ok") throw new Error("expected ok");
+    db.raw
+      .prepare("UPDATE workspace_mcp_tokens SET scopes_json = ? WHERE id = ?")
+      .run('["read"]', minted.token.id);
+
+    const auth = await authenticateWorkspaceMcpToken(db, {
+      token: minted.secret,
+      masterKey: MASTER_KEY,
+      now: LATER,
+    });
+    expect(auth.kind).toBe("ok");
+    if (auth.kind !== "ok") throw new Error("expected ok");
+    expect(auth.scopes).toEqual(["mcp:read"]);
+    expect(auth.scopes).not.toContain("mcp:write");
   });
 
   test("concurrent mint attempts never exceed the active cap", async () => {
@@ -479,7 +534,7 @@ describe("workspace MCP token revocation", () => {
       id: minted.token.id,
       label: "primary",
       fingerprint: minted.token.fingerprint,
-      scopesJson: '["read"]',
+      scopesJson: '["mcp:read"]',
       createdBy: "alice",
       createdAt: NOW,
       revokedAt: LATER,
@@ -547,7 +602,7 @@ describe("workspace MCP token authentication", () => {
     if (auth.kind !== "ok") throw new Error("expected ok");
     expect(auth.tokenId).toBe(minted.token.id);
     expect(auth.workspaceId).toBe("default");
-    expect(auth.scopes).toEqual(["read"]);
+    expect(auth.scopes).toEqual(["mcp:read"]);
     expect(auth.lastUsedAt).toBe(NOW);
     expect(Object.keys(auth).sort()).toEqual(["kind", "lastUsedAt", "scopes", "tokenId", "workspaceId"]);
   });

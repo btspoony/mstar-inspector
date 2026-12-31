@@ -594,6 +594,7 @@ export async function handleOAuthToken(c: McpOAuthContext): Promise<Response> {
     createdBy: issued.actor,
     now,
     masterKey: c.env.DASHBOARD_ENCRYPTION_KEY,
+    scopes: issued.scope.split(/\s+/).filter((scope) => scope.length > 0),
   });
   if (minted.kind === "limit_reached") {
     return tokenJsonResponse(

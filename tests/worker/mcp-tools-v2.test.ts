@@ -396,6 +396,11 @@ function fixture(): TestD1 {
       category: "bug",
     },
   });
+  db.raw
+    .prepare(
+      "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('review.route.workflow', 'on', datetime('now'))",
+    )
+    .run();
   return db;
 }
 
@@ -454,6 +459,7 @@ async function mintToken(db: TestD1, workspaceId: string, label = "test-token"):
     createdBy: "owner",
     now: new Date().toISOString(),
     masterKey: MASTER_KEY,
+    scopes: ["mcp:read", "mcp:write"],
   });
   if (minted.kind !== "ok") throw new Error(`mint failed: ${minted.kind}`);
   return { id: minted.token.id, secret: minted.secret };

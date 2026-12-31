@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { en, type Dictionary, type WorkspaceDictionary } from "../../src/i18n/en";
 import { zhCN } from "../../src/i18n/zh-CN";
 import { LOCALE_COOKIE, LOCALES, resolveLocale, serializeLocaleCookie, type Locale } from "../../src/i18n/resolve";
@@ -49,6 +51,60 @@ describe("dictionary parity", () => {
 
   test("dictionaries record covers exactly the two locales", () => {
     expect(Object.keys(dictionaries).sort()).toEqual([...LOCALES].sort());
+  });
+
+  test("en and zh-CN expose the identical leaf key set with no empty values", () => {
+    const enKeys = collectKeys(en).sort();
+    const zhKeys = collectKeys(zhCN).sort();
+    expect(zhKeys).toEqual(enKeys);
+    for (const [locale, dict] of [
+      ["en", en],
+      ["zh_CN", zhCN],
+    ] as const) {
+      for (const key of collectKeys(dict)) {
+        expect(t(locale, key as DictionaryKey).trim().length, `${locale} ${key}`).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  test("no main i18n key is dead: every key is referenced by tracked source or tests", () => {
+    const roots = ["src", "tests", "scripts", "packages"];
+    const files: string[] = [];
+    const walk = (dir: string): void => {
+      let entries: string[];
+      try {
+        entries = readdirSync(dir);
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const path = join(dir, entry);
+        const stat = statSync(path);
+        if (stat.isDirectory()) walk(path);
+        else if (/\.(ts|tsx|html)$/.test(path)) files.push(path);
+      }
+    };
+    for (const root of roots) walk(root);
+
+    const dictionaries = ["src/i18n/en.ts", "src/i18n/zh-CN.ts"];
+    const sources = files
+      .filter((file) => !dictionaries.includes(file))
+      .map((file) => readFileSync(file, "utf8"));
+    const corpus = sources.join("\n");
+    const templatePrefixes: string[] = [];
+    for (const source of sources) {
+      for (const match of source.matchAll(/`([A-Za-z0-9_.]+)\.\$\{/g)) {
+        templatePrefixes.push(`${match[1]}.`);
+      }
+    }
+
+    const dead = collectKeys(en).filter((key) => {
+      if (corpus.includes(`"${key}"`)) return false;
+      if (corpus.includes(`'${key}'`)) return false;
+      if (corpus.includes(`\`${key}\``)) return false;
+      return !templatePrefixes.some((prefix) => key.startsWith(prefix));
+    });
+    expect(dead).toEqual([]);
   });
 });
 

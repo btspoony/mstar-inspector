@@ -317,7 +317,26 @@ export function safeReturnPath(value: string | null | undefined): string | null 
   if (value.includes("//") || value.includes("\\")) return null;
   const queryAt = value.indexOf("?");
   const rawPath = queryAt === -1 ? value : value.slice(0, queryAt);
-  if (!rawPath.startsWith("/setup/") && rawPath !== "/mcp/oauth/authorize") return null;
+  if (rawPath === "/dashboard/logout" || rawPath.startsWith("/dashboard/logout/")) return null;
+  if (
+    !rawPath.startsWith("/setup/") &&
+    rawPath !== "/mcp/oauth/authorize" &&
+    rawPath !== "/dashboard" &&
+    !rawPath.startsWith("/dashboard/")
+  ) {
+    return null;
+  }
+  for (const segment of rawPath.split("/")) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (decoded === "." || decoded === ".." || decoded.includes("\\") || decoded.includes("/")) {
+      return null;
+    }
+  }
   let url: URL;
   try {
     url = new URL(value, RETURN_PATH_BASE);
@@ -327,7 +346,14 @@ export function safeReturnPath(value: string | null | undefined): string | null 
   if (url.origin !== RETURN_PATH_BASE) return null;
   if (url.username !== "" || url.password !== "") return null;
   if (url.pathname !== rawPath) return null;
-  if (!url.pathname.startsWith("/setup/") && url.pathname !== "/mcp/oauth/authorize") return null;
+  if (
+    !url.pathname.startsWith("/setup/") &&
+    url.pathname !== "/mcp/oauth/authorize" &&
+    url.pathname !== "/dashboard" &&
+    !url.pathname.startsWith("/dashboard/")
+  ) {
+    return null;
+  }
   if (url.pathname.includes("//") || url.pathname.includes("\\")) return null;
   return `${url.pathname}${url.search}`;
 }

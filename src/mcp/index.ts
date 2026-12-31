@@ -4,6 +4,8 @@ import { authenticateWorkspaceMcpToken, touchWorkspaceMcpTokenLastUsed } from ".
 import type { D1Like } from "../store/types";
 import { isMcpAllowedForPlan, resolveWorkspacePlan } from "../dashboard/entitlement";
 import type { WorkspaceStoreD1 } from "../dashboard/workspace-store";
+import type { DashboardD1 } from "../dashboard/users";
+import { getMaintenanceMode, maintenanceClosed } from "../dashboard/runtime-config-store";
 import { APP_VERSION } from "../version";
 import { deploymentModeOf, type Env } from "../worker/env";
 import { MCP_TOOLS, type McpToolContext } from "./tools";
@@ -72,10 +74,22 @@ function toolErrorMessage(err: unknown): string {
 }
 
 async function handleMcpRequest(c: McpContext): Promise<Response> {
-  const token = parseBearerToken(c.req.header("authorization") ?? null);
-  if (token === null) return unauthorizedResponse(c);
   const db = c.env.DB;
   if (db === undefined) return jsonResponse({ error: "mcp_unconfigured" }, 503);
+  const maintenance = await getMaintenanceMode(db as unknown as DashboardD1);
+  if (maintenanceClosed(maintenance)) {
+    return jsonResponse(
+      {
+        error: "maintenance",
+        reason: maintenance.reason,
+        since: maintenance.since,
+        message: "maintenance in progress",
+      },
+      503,
+    );
+  }
+  const token = parseBearerToken(c.req.header("authorization") ?? null);
+  if (token === null) return unauthorizedResponse(c);
   const d1 = db as unknown as D1Like;
   const now = new Date().toISOString();
   const auth = await authenticateWorkspaceMcpToken(d1, {
@@ -143,6 +157,17 @@ async function handleMcpRequest(c: McpContext): Promise<Response> {
       }
       const tool = MCP_TOOLS.find((candidate) => candidate.name === params.name);
       if (tool === undefined) return rpcError(id, -32602, `Unknown tool: ${params.name}`);
+      if (tool.annotations.readOnlyHint !== true && !auth.scopes.includes("mcp:write")) {
+        return rpcResult(id, {
+          content: [
+            {
+              type: "text",
+              text: "Forbidden: this tool requires the mcp:write scope.",
+            },
+          ],
+          isError: true,
+        });
+      }
       const toolArgs = params.arguments ?? {};
       if (!isPlainObject(toolArgs)) {
         return rpcResult(id, {

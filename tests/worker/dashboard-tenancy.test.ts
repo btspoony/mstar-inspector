@@ -267,6 +267,28 @@ describe("the pre-workspace App face is retired", () => {
     }
   });
 
+  test("the workspace review-bot settings route remains while the audit route serves", async () => {
+    const { db } = tenancyFixture();
+    const env = envFor(db);
+
+    const settings = await worker.fetch(
+      await authedRequest("/dashboard/acme/api/review-bots/app-acme/settings", "dana"),
+      env,
+    );
+    expect(settings.status).toBe(200);
+
+    const audit = await worker.fetch(
+      await authedRequest("/dashboard/acme/api/audit", "dana"),
+      env,
+    );
+    expect(audit.status).toBe(200);
+    const body: unknown = await audit.json();
+    if (body === null || typeof body !== "object" || !("events" in body)) {
+      throw new Error("audit response has no events field");
+    }
+    expect(Array.isArray(body.events)).toBe(true);
+  });
+
   test("no session on a workspace path still redirects into the OAuth flow", async () => {
     const { db } = tenancyFixture();
     const res = await worker.fetch(
@@ -865,7 +887,9 @@ describe("tenant gate runs before SPA dispatch (ASSETS bound)", () => {
         env,
       );
       expect(anonymous.status, `anonymous ${path}`).toBe(302);
-      expect(anonymous.headers.get("Location"), path).toBe("/dashboard/login");
+      expect(anonymous.headers.get("Location"), path).toBe(
+        `/dashboard/login?return_to=${encodeURIComponent(path)}`,
+      );
 
       const nonSpa = await worker.fetch(
         await authedRequest(path, "bob", { accept: "application/json" }),

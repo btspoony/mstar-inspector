@@ -172,7 +172,9 @@ describe("the Apps page shell (workspace-scoped SPA route)", () => {
     const db = await seededWorld();
     const res = await get("/dashboard/apps", "", withSpaAssets(makeEnv(db)));
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe("/dashboard/login");
+    expect(res.headers.get("Location")).toBe(
+      `/dashboard/login?return_to=${encodeURIComponent("/dashboard/apps")}`,
+    );
   });
 
   test("GET /dashboard with a member session → the sole workspace's repository overview", async () => {

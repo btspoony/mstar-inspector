@@ -1083,7 +1083,15 @@ dashboardApp.use("*", async (c, next) => {
   const session = await readSessionValue(getCookie(c, SESSION_COOKIE), sessionSecret);
   if (!session) {
     if (c.req.path === "/dashboard/locale") return next();
-    return c.redirect("/dashboard/login", 302);
+    const url = new URL(c.req.url);
+    const target =
+      wantsHtml(c.req.header("Accept") ?? null) && url.pathname.startsWith("/dashboard/")
+        ? safeReturnPath(`${url.pathname}${url.search}`)
+        : null;
+    return c.redirect(
+      target === null ? "/dashboard/login" : `/dashboard/login?return_to=${encodeURIComponent(target)}`,
+      302,
+    );
   }
   if (c.req.path === "/dashboard/logout" || c.req.path === "/dashboard/locale") return next();
   const db = dashboardD1(c.env);
@@ -2550,12 +2558,26 @@ const mcpTokenCreateRoute = async (c: DashboardContext) => {
   if (label.length === 0 || label.length > MCP_TOKEN_LABEL_MAX_LENGTH) {
     return c.json({ error: "invalid_label" }, 400);
   }
+  let scopes: string[] | undefined;
+  if (typeof raw === "object" && raw !== null && "scopes" in raw && raw.scopes !== undefined) {
+    const rawScopes = raw.scopes;
+    if (
+      !Array.isArray(rawScopes) ||
+      rawScopes.length === 0 ||
+      !rawScopes.every((scope) => scope === "mcp:read" || scope === "mcp:write") ||
+      new Set(rawScopes).size !== rawScopes.length
+    ) {
+      return c.json({ error: "invalid_scopes" }, 400);
+    }
+    scopes = rawScopes as string[];
+  }
   const outcome = await mintWorkspaceMcpToken(member.db, {
     workspaceId: member.scope.workspaceId,
     label,
     createdBy: member.user.github_login,
     now: new Date().toISOString(),
     masterKey: c.env.DASHBOARD_ENCRYPTION_KEY,
+    ...(scopes === undefined ? {} : { scopes }),
   });
   if (outcome.kind === "limit_reached") {
     return c.json({ error: "mcp_token_limit_reached" }, 409);
@@ -2738,6 +2760,8 @@ async function handleRerunRequest(
         return c.json({ error: "unknown app" }, 404);
       case "no_installation":
         return c.json({ error: "no_installation" }, 409);
+      case "maintenance":
+        return maintenanceResponse(c, await getMaintenanceMode(member.db));
       default:
         return c.json({ status: "refused", reason: prepared.reason }, 409);
     }

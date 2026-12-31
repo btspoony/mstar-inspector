@@ -170,6 +170,27 @@ async function seedLegacyToken(
   return { id: minted.token.id, secret: minted.secret };
 }
 
+function rowScopesJson(db: TestD1, id: string): string | null {
+  const row: unknown = db.raw
+    .query("SELECT scopes_json FROM workspace_mcp_tokens WHERE id = ?")
+    .get(id);
+  if (row === null || typeof row !== "object" || !("scopes_json" in row)) return null;
+  return typeof row.scopes_json === "string" ? row.scopes_json : null;
+}
+
+function scopesOfToken(token: Record<string, unknown>): string[] {
+  if (Array.isArray(token.scopes)) {
+    return token.scopes.filter((value): value is string => typeof value === "string");
+  }
+  if (typeof token.scopesJson === "string") {
+    const parsed: unknown = JSON.parse(token.scopesJson);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((value): value is string => typeof value === "string");
+    }
+  }
+  return [];
+}
+
 async function mcpPing(db: TestD1, secret: string): Promise<Response> {
   return worker.fetch(
     new Request("https://worker.local/mcp", {
@@ -463,6 +484,78 @@ describe("workspace settings MCP token routes", () => {
 
     const listed = await listTokens(db, "acme", "owner-user", saas);
     expect(listed.status).toBe(200);
+    expect(await listed.json()).toEqual({ tokens: [], mcp_allowed: true, plan_id: "unlimited" });
+  });
+
+  test("create accepts validated scopes and defaults to read-only mcp:read", async () => {
+    const { db } = fixture();
+
+    const created = await createToken(
+      db,
+      "acme",
+      "owner-user",
+      JSON.stringify({ label: "writer", scopes: ["mcp:read", "mcp:write"] }),
+    );
+    expect(created.status).toBe(201);
+    const createdBody: unknown = await created.json();
+    if (createdBody === null || typeof createdBody !== "object" || !("token" in createdBody) || typeof createdBody.token !== "object" || createdBody.token === null) {
+      throw new Error("unexpected create response");
+    }
+    const createdToken = createdBody.token as Record<string, unknown>;
+    expect(scopesOfToken(createdToken).sort()).toEqual(["mcp:read", "mcp:write"]);
+    const createdId = createdToken.id;
+    if (typeof createdId !== "string") throw new Error("missing token id");
+    expect(rowScopesJson(db, createdId)).toBe(JSON.stringify(["mcp:read", "mcp:write"]));
+
+    const defaulted = await createToken(
+      db,
+      "acme",
+      "owner-user",
+      JSON.stringify({ label: "reader" }),
+    );
+    expect(defaulted.status).toBe(201);
+    const defaultedBody: unknown = await defaulted.json();
+    if (defaultedBody === null || typeof defaultedBody !== "object" || !("token" in defaultedBody) || typeof defaultedBody.token !== "object" || defaultedBody.token === null) {
+      throw new Error("unexpected default create response");
+    }
+    const defaultedToken = defaultedBody.token as Record<string, unknown>;
+    expect(scopesOfToken(defaultedToken)).toEqual(["mcp:read"]);
+    const defaultedId = defaultedToken.id;
+    if (typeof defaultedId !== "string") throw new Error("missing default token id");
+    expect(rowScopesJson(db, defaultedId)).toBe(JSON.stringify(["mcp:read"]));
+
+    const listed = await listTokens(db, "acme", "owner-user");
+    expect(listed.status).toBe(200);
+    const listedBody: unknown = await listed.json();
+    if (listedBody === null || typeof listedBody !== "object" || !("tokens" in listedBody) || !Array.isArray(listedBody.tokens)) {
+      throw new Error("unexpected list response");
+    }
+    const byId = new Map<string, string[]>();
+    for (const token of listedBody.tokens) {
+      if (token === null || typeof token !== "object" || !("id" in token) || typeof token.id !== "string") {
+        throw new Error("unexpected listed token");
+      }
+      byId.set(token.id, scopesOfToken(token as Record<string, unknown>).sort());
+    }
+    expect(byId.get(createdId)).toEqual(["mcp:read", "mcp:write"]);
+    expect(byId.get(defaultedId)).toEqual(["mcp:read"]);
+  });
+
+  test("create rejects invalid scopes with 400 and mints no row", async () => {
+    const { db } = fixture();
+    const bodies = [
+      { label: "bad-scope", scopes: ["mcp:admin"] },
+      { label: "legacy-scope", scopes: ["read"] },
+      { label: "wildcard", scopes: ["mcp:read", "*"] },
+      { label: "non-string", scopes: [42] },
+      { label: "not-array", scopes: "mcp:write" },
+      { label: "duplicate-garbage", scopes: ["mcp:write", "write"] },
+    ];
+    for (const body of bodies) {
+      const res = await createToken(db, "acme", "owner-user", JSON.stringify(body));
+      expect(res.status, body.label).toBe(400);
+    }
+    const listed = await listTokens(db, "acme", "owner-user");
     expect(await listed.json()).toEqual({ tokens: [], mcp_allowed: true, plan_id: "unlimited" });
   });
 });
