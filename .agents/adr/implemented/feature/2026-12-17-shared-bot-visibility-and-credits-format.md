@@ -1,8 +1,8 @@
 # ADR: Enforce shared-bot visibility by plan and unify the Bots list Credits format
 
 Status: implemented — `resolveWorkspacePlan(...).sharedBotAllowed` gates shared-bot list, setup, detail and chain routes; the SPA keeps zero non-owned shared-bot rows on Free and explains the Pro boundary in place instead of hiding the shared BotsPage surface (Addendum of 2026-12-22 below); the Bots list renders its Credits column under a `本月已用 (Credits)` / `Used this month (Credits)` header with pure `used / ceiling` or `used / ∞` cells and accessible labels.
-Date: 2026-12-17
 Spec: docs/specs/architecture/entitlement-and-deployment-modes.md § 5. Shared-bot capability, docs/specs/feature/app-detail-visibility.md § Units
+Superseded-by: 2026-12-24-free-shared-bot-eligibility-and-setup-admit.md — the shared-bot visibility and plan-gating half only; the Bots list Credits format stands
 
 ## Problem
 

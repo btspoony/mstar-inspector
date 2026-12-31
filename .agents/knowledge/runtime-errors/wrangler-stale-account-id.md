@@ -26,7 +26,7 @@ tags:
 
 ## Problem
 
-`npx wrangler d1 execute DB --remote …` (and any account-scoped wrangler call) fails with:
+`npx wrangler d1 execute DB --remote --config wrangler.local.jsonc …` (and any account-scoped wrangler call) fails with:
 
 ```
 APIError 7403 — "The given account is not valid or is not authorized to access this service"
@@ -51,7 +51,7 @@ The token is fine; the operation succeeds from other machines.
 Drop the stale env override so wrangler resolves the account from the API token's default:
 
 ```bash
-env -u CLOUDFLARE_ACCOUNT_ID npx wrangler d1 execute DB --remote --command "SELECT …"
+env -u CLOUDFLARE_ACCOUNT_ID npx wrangler d1 execute DB --remote --config wrangler.local.jsonc --command "SELECT …"
 # or: unset CLOUDFLARE_ACCOUNT_ID
 ```
 

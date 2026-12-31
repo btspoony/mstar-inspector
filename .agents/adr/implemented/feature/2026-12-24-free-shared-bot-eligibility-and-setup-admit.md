@@ -2,6 +2,7 @@
 
 Status: implemented — two operator-tuned runtime keys drive Free shared-bot eligibility through one pure evaluator across dashboard and webhook boundaries; Free catalog capability changes append immutable `billing_catalog_versions` rows; `review_estimates` is a pure Credits projection; Quick Setup accepts only materializable providers and creates a ready Bot atomically; the single-OAuth attach callback signs a bounded `__Host-mstar-setup-admit` ticket that `setup/admit-state` and `setup/complete` verify without a second OAuth round trip.
 Spec: docs/specs/feature/bot-onboarding-backend.md § Free shared-bot eligibility, docs/specs/architecture/entitlement-and-deployment-modes.md § 5. Shared-bot capability, docs/specs/architecture/billing-and-credits.md § Immutable catalog snapshots, docs/specs/architecture/operator-admin-surface.md § 3.13 Free shared-bot runtime settings
+Supersedes: 2026-12-17-shared-bot-visibility-and-credits-format.md — the shared-bot visibility and plan-gating half only; the Bots list Credits format stands
 
 ## Problem
 
@@ -23,36 +24,36 @@ required a second OAuth round trip after the App was attached.
 `platform.free_shared_bot_allowed` (boolean, stored `"1"` / `"0"`, default
 `true`) and `platform.free_shared_bot_min_github_age_days` (integer `0..3650`,
 default `30`, `0` disables the age check) live in `review_runtime_settings`
-(`src/dashboard/runtime-config-store.ts:2537`, `src/dashboard/runtime-config-store.ts:2627`).
-Their parsers degrade unreadable or malformed rows to the documented default
-with `degraded: true`. Their writers validate before writing (non-boolean /
-out-of-range `RuntimeConfigError("invalid_value", ...)`) and write the setting
-and one `platform_audit_events` row in the same batch (`runtime.free_shared_bot_allowed.set`
-at `src/dashboard/runtime-config-store.ts:2599`; 
-`runtime.free_shared_bot_min_github_age_days.set` at
-`src/dashboard/runtime-config-store.ts:2709`). The Operator Admin runtime API
-exposes both fields on `GET /_internal_admin/api/runtime` and accepts either
-single-setting body on `PATCH /_internal_admin/api/runtime`
-(`src/admin/index.ts:446`, `src/admin/index.ts:1104`,
-`src/admin/index.ts:1117`); the Runtime console renders a toggle card and a
-bounded integer card with refusal feedback and degraded-read retry
-(`src/spa/admin/RuntimePage.tsx:1150`, `src/spa/admin/RuntimePage.tsx:1916`,
-`src/spa/admin/RuntimePage.tsx:1988`). `resolveWorkspacePlans` and
-`workspacePlanStatement` read the switch as the live `sharedBotAllowed` for a
-`free` plan only; `Pro` and `unlimited` keep their catalogue row and
-`self-hosted` returns `UNLIMITED_LIMITS` before any read
-(`src/dashboard/entitlement.ts:394`, `src/dashboard/entitlement.ts:319`).
+(`FREE_SHARED_BOT_ALLOWED_KEY`, `FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY`,
+`parseFreeSharedBotAllowed`, `parseFreeSharedBotMinGithubAgeDays`,
+`getFreeSharedBotAllowed`, `setFreeSharedBotAllowed`,
+`getFreeSharedBotMinGithubAgeDays` and `setFreeSharedBotMinGithubAgeDays` in
+`src/dashboard/runtime-config-store.ts`). Their parsers degrade unreadable or
+malformed rows to the documented default with `degraded: true`. Their writers
+validate before writing (non-boolean / out-of-range
+`RuntimeConfigError("invalid_value", ...)`) and write the setting and one
+`platform_audit_events` row in the same batch
+(`runtime.free_shared_bot_allowed.set` / `runtime.free_shared_bot_min_github_age_days.set`).
+The Operator Admin runtime API exposes both fields on
+`GET /_internal_admin/api/runtime` and accepts either single-setting body on
+`PATCH /_internal_admin/api/runtime` (`src/admin/index.ts`); the Runtime
+console renders a toggle card and a bounded integer card with refusal feedback
+and degraded-read retry (`src/spa/admin/RuntimePage.tsx`).
+`resolveWorkspacePlans` and `workspacePlanStatement` read the switch as the
+live `sharedBotAllowed` for a `free` plan only; `Pro` and `unlimited` keep
+their catalogue row and `self-hosted` returns `UNLIMITED_LIMITS` before any
+read (`src/dashboard/entitlement.ts`).
 
 **One eligibility evaluator, one owner-age source.** Migration
-`migrations/0176_user_github_created_at.sql:9` adds nullable
+`migrations/0176_user_github_created_at.sql` adds nullable
 `users.github_created_at`. `fetchGitHubUser` reads the existing `GET /user`
 response and normalizes `created_at` to a UTC RFC3339 instant or `null`
-without a new scope (`src/dashboard/oauth.ts:132`, `src/dashboard/oauth.ts:158`);
+without a new scope (`src/dashboard/oauth.ts`);
 `updateUserGithubCreatedAt` persists it with `COALESCE(?, github_created_at)`
 so a later missing value never clears an earlier capture
-(`src/dashboard/users.ts:298`), called from both login and App-user callbacks.
+(`src/dashboard/users.ts`), called from both login and App-user callbacks.
 `resolveFreeSharedBotEligibility` is the pure verdict table
-(`src/dashboard/entitlement.ts:145`): `self-hosted` always answers
+(`src/dashboard/entitlement.ts`): `self-hosted` always answers
 `{ allowed: true, reason: "not_in_plan", minGithubAgeDays: 0,
 currentAccountAgeDays: null, remainingDays: null }`; non-`free` plans answer
 `eligible` / `not_in_plan` from the resolved capability (the loader supplies
@@ -65,52 +66,50 @@ Existing Free owners whose `users.github_created_at` is `NULL` are
 `account_age_unverified` (fail-closed) until their next OAuth sign-in; no
 backfill is shipped. `resolveSharedBotEligibilityForPlan` reads the minimum-age
 setting and the earliest owner row
-(`WORKSPACE_OWNER_GITHUB_CREATED_AT_SQL`, `src/dashboard/entitlement.ts:232`)
-only for SaaS `Free` (`src/dashboard/entitlement.ts:271`). Dashboard responses
-carry `shared_bot_eligibility` and `shared_bot_allowed` from that verdict
-(`usableBotsRead`, `appInstallationSetupRoute`, `appBotRoute`, `appChainRoute`
-and `setupCompleteRoute` in `src/dashboard/index.ts:2961`,
-`src/dashboard/index.ts:2568`, `src/dashboard/index.ts:4223`,
-`src/dashboard/index.ts:6785`, `src/dashboard/index.ts:6905`);
-`reviewUsageReadRoute` also returns `shared_bot_eligibility` and
-`sharedBot: "not-in-plan"` when gated (`src/dashboard/index.ts:2338`). List and
-setup responses keep shared Bot rows for gated Free owners with per-row
-`eligible: false` (own bots `eligible: true`) and setup returns the legacy
-always-empty `retained_bots` (`src/dashboard/index.ts:2961`,
-`src/dashboard/index.ts:2568`). `ReplaceInstallChainInput.sharedBotEligibility`
-is required with no fail-open default (`src/dashboard/apps-store.ts:232`);
+(`WORKSPACE_OWNER_GITHUB_CREATED_AT_SQL`, `src/dashboard/entitlement.ts`)
+only for SaaS `Free`. Dashboard responses carry `shared_bot_eligibility` and
+`shared_bot_allowed` from that verdict (`usableBotsRead`,
+`appInstallationSetupRoute`, `appBotRoute`, `appChainRoute` and
+`setupCompleteRoute` in `src/dashboard/index.ts`); `reviewUsageReadRoute` also
+returns `shared_bot_eligibility` and `sharedBot: "not-in-plan"` when gated.
+List and setup responses keep shared Bot rows for gated Free owners with
+per-row `eligible: false` (own bots `eligible: true`) and setup returns the
+legacy always-empty `retained_bots`. `ReplaceInstallChainInput.sharedBotEligibility`
+is required with no fail-open default (`src/dashboard/apps-store.ts`);
 `replaceInstallChain` refuses a new non-owned shared mount while keeping
-already-mounted shared bots admitted (`src/dashboard/apps-store.ts:2957`,
-`src/dashboard/apps-store.ts:2971`). `selectReviewBot` applies the same
-evaluator after `plan.sharedBotAllowed` and reuses the existing
-`shared-bot-not-included` refusal; own bots and `self-hosted` short-circuit
-before any commercial read (`src/worker/select-review-bot.ts:235`,
-`src/worker/select-review-bot.ts:270`).
+already-mounted shared bots admitted. `selectReviewBot` applies the same
+evaluator after `plan.sharedBotAllowed`: an ineligible Free verdict returns
+`shared-bot-ineligible` with its `SharedBotIneligibleReason`
+(`disabled_by_platform` / `account_age_unverified` / `account_too_new`) and
+records `review.delivery.shared_bot_platform_disabled` or
+`review.delivery.shared_bot_account_age`; a plan that lacks the capability
+keeps `shared-bot-not-included`. Own bots and `self-hosted` short-circuit
+before any commercial read (`src/worker/select-review-bot.ts`).
 
 **Catalog changes append; historical rows never update.** When the live Free
 switch differs from the covering `billing_catalog_versions` row,
 `materializeFreeSharedBotAllowed` appends one immutable row copying every
 commercial term from the covering row and substituting only
 `shared_bot_allowed`, anchored at `now` or covering + 1 ms when the clock
-equals the covering instant (`src/store/billing-catalog.ts:520`).
-`billingCatalogRoute` runs it before quoting and reports the live switch for
-`free` (`src/dashboard/billing-routes.ts:536`). No path updates `plans` or a
-historical `billing_catalog_versions` row; `GET /api/billing` stays zero-write.
+equals the covering instant (`materializeFreeSharedBotAllowed`,
+`src/store/billing-catalog.ts`). `billingCatalogRoute` runs it before quoting
+and reports the live switch for `free` (`src/dashboard/billing-routes.ts`). No
+path updates `plans` or a historical `billing_catalog_versions` row;
+`GET /api/billing` stays zero-write.
 
 **`review_estimates` is a pure Credits projection.** `buildReviewEstimates`
 computes each tier from the live quota profile weights, covering catalog
 `rp_per_credit` / `byok_rate_bps`, Bot multiplier and spendable Credits using
-the shared `creditPriceMicros` BigInt arithmetic
-(`src/store/review-credits.ts:119`); `readReviewEstimateBasis` /
-`reviewEstimatesFor` supply the live basis and `botStandardCostMicros` prices
-one row (`src/dashboard/quota-faces.ts:101`, `src/dashboard/quota-faces.ts:134`,
-`src/dashboard/quota-faces.ts:139`). When no covering `billing_catalog_versions`
-row exists, `readReviewEstimateBasis` derives the read-only planned snapshot
-terms through `planBillingCatalogSnapshot` without writing
-(`src/dashboard/quota-faces.ts:113`, `src/store/billing-catalog.ts:671`); when
-quota or catalog derivation cannot price the plan it fails soft to `null` with
-a `dashboard_settings` failure at stage `api_review_estimates`
-(`src/dashboard/quota-faces.ts:128`). `Unlimited` and `self-hosted` return
+the shared `creditPriceMicros` BigInt arithmetic (`src/store/review-credits.ts`);
+`readReviewEstimateBasis` / `reviewEstimatesFor` supply the live basis and
+`botStandardCostMicros` prices one row (`src/dashboard/quota-faces.ts`). When
+no covering `billing_catalog_versions` row exists, `readReviewEstimateBasis`
+derives the read-only planned snapshot terms through
+`planBillingCatalogSnapshot` without writing (`src/dashboard/quota-faces.ts`,
+`src/store/billing-catalog.ts`); when quota or catalog derivation cannot price
+the plan it fails soft to `null` with a `dashboard_settings` failure at stage
+`api_review_estimates` (`src/dashboard/quota-faces.ts`). `Unlimited` and
+`self-hosted` return
 `null`; a SaaS plan without a covering snapshot uses planned terms instead.
 The projection is mounted on `GET /api/review-bots` (plus per-row
 `standardCostMicros`), `GET /api/apps/:appId/installation-setup`,
@@ -119,59 +118,51 @@ The projection is mounted on `GET /api/review-bots` (plus per-row
 RP key.
 
 **Quick Setup accepts only materializable providers and writes atomically.**
-One gate (`quickSetupGate`, `src/dashboard/index.ts:4887`) admits builtin
+One gate (`quickSetupGate`, `src/dashboard/index.ts`) admits builtin
 `opencode`, a catalog template with `catalogOnly !== true`, or a custom
 declaration using `openai-completions` / `anthropic-messages` with a valid
 HTTPS base URL; explicitly `catalogOnly` entries are refused with a keyed
 `400` (`settings.error.catalogOnlyUnsupported`, params `{ provider }`) before
-any provider traffic. Both manager-only routes
-(`src/dashboard/index.ts:5042`, `src/dashboard/index.ts:5059`) verify through
-`verifyQuickSetupProviderKey` (`src/dashboard/provider-verify.ts:666`, GET
+any provider traffic. Both manager-only routes (`src/dashboard/index.ts`) verify
+through `verifyQuickSetupProviderKey` (`src/dashboard/provider-verify.ts`, GET
 only for builtin/template via `verifyProviderKey` and custom via
-`fetchDeclaredProviderModels` at `src/dashboard/provider-verify.ts:577`).
-Verify picks `defaultModel` and create picks the default `modelId` as the first
-model id not matching `/image|embed|audio|tts|whisper|moderation|realtime|search/i`
-(falling back to `models[0]`).
-Create stores the encrypted key, creates a `sandbox_image_id = 'omp'` owned
-Bot, writes the `default` model chain, reads `readBotSetupReadiness` and
-deletes every row on failure (`deleteQuickSetupBot` in
-`src/dashboard/apps-store.ts:4608`). Readiness classifies a materialized
-declaration before retired builtin ids
-(`src/dashboard/bot-setup-readiness.ts:40`).
+`fetchDeclaredProviderModels`). Verify picks `defaultModel` and create picks
+the default `modelId` as the first model id not matching
+`/image|embed|audio|tts|whisper|moderation|realtime|search/i` (falling back to
+`models[0]`). Create stores the encrypted key, creates a
+`sandbox_image_id = 'omp'` owned Bot, writes the `default` model chain, reads
+`readBotSetupReadiness` and deletes every row on failure (`deleteQuickSetupBot`
+in `src/dashboard/apps-store.ts`). Readiness classifies a materialized
+declaration before retired builtin ids (`src/dashboard/bot-setup-readiness.ts`).
 
 **One OAuth issues a signed admit ticket.** The attach branch of
 `appUserOAuthCallback` uses the in-memory user token once for
-`fetchUserInstallationRepositories` (`src/dashboard/index.ts:8233`), filters to
+`fetchUserInstallationRepositories` (`src/dashboard/index.ts`), filters to
 `admin === true`, excludes repositories occupied by another live workspace (via
-`listRepoOccupancy`, `src/dashboard/apps-store.ts:2693`), marks `alreadyAdded`,
-and drops the token without persisting or logging it. An unlistable
-installation after the attachment persists degrades to a compact
-`fallbackRequired: true` ticket with empty `adminRepoIds` / `repositories`,
-preserved identity and expiry, and zero exclusion counts, then still answers
-the `302` onboarding redirect — never the 413/502 "nothing was attached" error
-page (`src/dashboard/index.ts:8262`). It signs the ticket with `signValue` into
-`__Host-mstar-setup-admit` (`HttpOnly; Secure; SameSite=Lax; Path=/;
-Max-Age=300`, `SETUP_ADMIT_MAX_COOKIE_BYTES = 4096`; over-limit payloads or a
-failed listing become a compact `fallbackRequired: true` marker, never a
-truncated repository list) (`src/dashboard/index.ts:6441`,
-`src/dashboard/index.ts:6444`, `src/dashboard/index.ts:6491`,
-`src/dashboard/index.ts:6502`, `src/dashboard/index.ts:6517`,
-`src/dashboard/index.ts:8281`) and redirects `302` to
+`listRepoOccupancy`, `src/dashboard/apps-store.ts`), marks `alreadyAdded`, and
+drops the token without persisting or logging it. An unlistable installation
+after the attachment persists degrades to a compact `fallbackRequired: true`
+ticket with empty `adminRepoIds` / `repositories`, preserved identity and
+expiry, and zero exclusion counts, then still answers the `302` onboarding
+redirect — never the 413/502 "nothing was attached" error page. It signs the
+ticket with `signValue` into `__Host-mstar-setup-admit` (`HttpOnly; Secure;
+SameSite=Lax; Path=/; Max-Age=300`, `SETUP_ADMIT_MAX_COOKIE_BYTES = 4096`;
+over-limit payloads or a failed listing become a compact
+`fallbackRequired: true` marker, never a truncated repository list) and
+redirects `302` to
 `/dashboard/<workspaceRef>/onboarding?app=<githubAppId>&installation=<installationId>`.
 `onboarding` joins the SPA pages and the Worker route-family gate
-(`src/spa/routes.ts:13`, `src/spa/routes.ts:65`, `src/spa/routes.ts:104`,
-`src/spa/routes.ts:196`). `GET /api/setup/admit-state`
-(`src/dashboard/index.ts:6862`) reports `ready` / `expired` /
-`fallback_required` and counts from the verified cookie alone plus the
-claimable App lookup; `POST /api/setup/complete` (`src/dashboard/index.ts:6905`)
-rejects an empty `repoIds` with `400 invalid_request` and zero writes, rejects
-any `repoId` outside the signed `adminRepoIds` with zero writes, creates
-targets sequentially with `createAdmittedTarget({ repositoryProven: true })`
-(`src/dashboard/index.ts:6988`) and, once the target loop completes without a
-thrown error, runs `replaceInstallChain({ confirmInstallation: true })` with the
-eligibility verdict (`src/dashboard/index.ts:7027`); non-created/refused target
-outcomes are reported in `refused` and do not block the chain call, returning
-the created/duplicate/refused lists and expiring the ticket on success.
+(`src/spa/routes.ts`). `GET /api/setup/admit-state` reports `ready` / `expired`
+/ `fallback_required` and counts from the verified cookie alone plus the
+claimable App lookup; `POST /api/setup/complete` rejects an empty `repoIds`
+with `400 invalid_request` and zero writes, rejects any `repoId` outside the
+signed `adminRepoIds` with zero writes, creates targets sequentially with
+`createAdmittedTarget({ repositoryProven: true })` (`src/dashboard/index.ts`)
+and, once the target loop completes without a thrown error, runs
+`replaceInstallChain({ confirmInstallation: true })` with the eligibility
+verdict; non-created/refused target outcomes are reported in `refused` and do
+not block the chain call, returning the created/duplicate/refused lists and
+expiring the ticket on success.
 Failures before chain confirmation keep the ticket cookie and leave the chain
 unconfirmed; a readback failure after confirmation keeps the ticket and may
 leave the chain confirmed. Retrying converges because already-created
@@ -198,10 +189,12 @@ rewrite identical rows.
 - **Keep target creation and the webhook on separate eligibility logic.**
   Duplicating the rule lets the two boundaries drift; the dashboard boundaries
   and `selectReviewBot` share `resolveFreeSharedBotEligibility` and the loader.
-- **Emit a new age-specific webhook refusal kind.** Reusing
-  `shared-bot-not-included` keeps the relay's existing settlement path and
-  operator messaging; the refusal is still caused by the shared-bot
-  entitlement, and no new delivery protocol is invented.
+- **Emit a new age-specific webhook refusal kind or reuse
+  `shared-bot-not-included`.** The relay uses one `shared-bot-ineligible` kind
+  carrying `SharedBotIneligibleReason` and records
+  `review.delivery.shared_bot_platform_disabled` or
+  `review.delivery.shared_bot_account_age`; the existing settlement path and
+  operator messaging stand, and no new delivery protocol is invented.
 - **Hardcode review prices or probe with an inference call.** Prices must
   follow live quota profiles, covering catalog rates, Bot multiplier and
   spendable Credits; a hardcoded count drifts and an inference call would
@@ -226,7 +219,9 @@ rewrite identical rows.
   unverified or platform-disabled workspaces see their own bots and shared bots
   marked per-row `eligible: false` on list and installation setup, get
   `unknown app` for a non-owned shared bot detail, are refused
-  `shared-bot-not-included` by the webhook, and cannot mount a new non-owned
+  `shared-bot-ineligible` with their `SharedBotIneligibleReason` by the
+  webhook (recording `review.delivery.shared_bot_platform_disabled` or
+  `review.delivery.shared_bot_account_age`), and cannot mount a new non-owned
   shared bot through chain save or `setup/complete`. `Pro`, `Unlimited`,
   `self-hosted` and own bots keep their previous access.
 - Existing Free owners whose `users.github_created_at` is `NULL` are

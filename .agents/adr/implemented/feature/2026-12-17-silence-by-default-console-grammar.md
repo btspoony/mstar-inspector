@@ -1,7 +1,6 @@
 # ADR: Silence-by-default tenant console grammar and static UX gate
 
 Status: implemented — DESIGN.md Default-Omit grammar, `TableGroupRow`, unit-headed pure-value Credits cells, list-page `MetricBand` removal and four pure `ux-rules.ts` scanners wired into `scripts/design-system-check.ts`; the integrated tree reports 0 findings.
-Date: 2026-12-17
 Spec: docs/specs/feature/app-detail-visibility.md § Units
 
 ## Problem

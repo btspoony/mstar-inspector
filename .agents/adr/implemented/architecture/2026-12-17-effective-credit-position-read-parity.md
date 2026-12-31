@@ -1,7 +1,6 @@
 # ADR: Read-only effective Credit position matches review preflight
 
 Status: implemented — `GET /api/billing` derives the same effective Credit position preflight authorizes through `resolveEffectiveCreditPosition` and `planFreeMonthlyGrant`, without writing on read, and the low-balance warning threshold is a platform runtime setting
-Date: 2026-12-17
 Spec: docs/specs/architecture/billing-and-credits.md § Tenant API, docs/specs/architecture/billing-and-credits.md § Billing projection, docs/specs/architecture/billing-and-credits.md § Invariants, docs/specs/architecture/operator-admin-surface.md § 3.8 Billing settings and Credits grants, docs/specs/architecture/entitlement-and-deployment-modes.md § RP metering and the monthly ceiling
 
 ## Problem
@@ -153,7 +152,7 @@ too.
 - Verification anchors: `tests/store/billing-credits.test.ts`,
   `tests/dashboard/billing-effective-credits.test.ts`,
   `tests/store/review-credits.test.ts`,
-  `tests/dashboard/runtime-config-routes.test.ts`,
+  `src/dashboard/runtime-config-routes.test.ts`,
   `tests/admin/runtime-answer.test.ts`,
   `tests/spa/pages-data.test.ts`,
   `tests/spa/workspace-plan-usage-model.test.ts`,

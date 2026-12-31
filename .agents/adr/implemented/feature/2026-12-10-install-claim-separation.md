@@ -1,8 +1,10 @@
 # ADR: Separate App installation from repository claiming
 
-Status: implemented — `workspace_installations` records installation as a workspace fact, the live target is the sole runtime repository ownership fact, add-repository authorizes the explicit add, and detach retains history for revival
-Date: 2026-12-10
-Scope: installation attachment, repository authorization, target detach and revival, and the App surfaces that no longer expose repository claims
+Status: implemented — `workspace_installations` records installation as a workspace fact, the live target is the sole runtime repository ownership fact, add-repository authorizes the explicit add, and detach retains history for revival; scope: installation attachment, repository authorization, target detach and revival, and the App surfaces that no longer expose repository claims
+Spec: docs/specs/feature/bot-scope-and-claiming.md § Installation binding, docs/specs/feature/repository-surface.md § Repository detail
+Supersedes: 2026-11-20-retire-install-claim.md — the installation attachment model only; the retired claim premise stands
+Supersedes: ../architecture/2026-12-01-standalone-task-page-shell.md — the repository-claim faces and receipt only; the standalone task-page shell stands
+Supersedes: ../architecture/2026-12-03-app-installation-confirmation.md — the pending-installation projection only; the confirmation stamp and continuation stand
 
 ## Problem
 

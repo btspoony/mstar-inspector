@@ -49,7 +49,7 @@ The store, the declaration pool and the append action were all intact; the produ
 
 ## Fix
 
-- The verify route drops the id whitelist and splits on tier: a builtin keeps its harness precheck + catalog-endpoint verify + app_provider_keys; any other id is read from the App's stored declaration, verified against THAT base URL/protocol/model ids, and appended with addCustomProviderKey; an undeclared id is a keyed 400 with zero writes.
+- The verify route drops the id whitelist and splits on tier: a builtin keeps its harness precheck + catalog-endpoint verify + bot_provider_keys; any other id is read from the App's stored declaration, verified against THAT base URL/protocol/model ids, and appended with addCustomProviderKey; an undeclared id is a keyed 400 with zero writes.
 - The verify-and-append body is shared with op=add-custom-provider-key, so the two entry points cannot drift again.
 - The model-details editor and the catalog's duplicate labels (one row per protocol, identical label) were fixed in the same change; the label rule now appends the protocol for multi-record providers.
 

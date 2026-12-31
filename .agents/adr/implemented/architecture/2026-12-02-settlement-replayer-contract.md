@@ -1,6 +1,5 @@
 # ADR: Bound the settlement replayer with an effect allowlist, Check proof and a named dead letter
 Status: implemented — migrations `0132_settlement_dead_letter.sql` and `0133_settlement_abandonment.sql`, `deadLetterSettlement`, the launch-less lane and the in-statement Check proof ship with the cases cited below
-Date: 2026-12-02
 Spec: docs/specs/architecture/review-budget.md § Deployment gate — the review route
 Decision source: the shipped behavior recorded below, under the spec's § Deployment gate — the review route, "What replays an incomplete settlement"; the original defect report I-000665
 

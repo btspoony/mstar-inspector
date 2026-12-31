@@ -22,7 +22,7 @@ Protocol limits, wire-format sizes, enum values, hard platform caps, and the roo
 
 ## Evidence
 
-- `AGENTS.md` § Configuration surfaces.
-- `SECURITY_MODEL.md` § Assets and Existing controls.
-- `.agents/adr/implemented/architecture/2026-12-21-signed-ops-control-plane.md` § Decision and Consequences.
-- `docs/specs/architecture/operator-admin-surface.md` § 3.10–3.11.
+- `AGENTS.md` § Configuration surfaces (hard rule).
+- `SECURITY_MODEL.md` § Existing controls (from code).
+- `.agents/adr/implemented/architecture/2026-12-21-signed-ops-control-plane.md` § Decision and § Consequences.
+- `docs/specs/architecture/operator-admin-surface.md` § 3.10 Signed Ops commercial control plane and § 3.11 Ops control plane credentials.

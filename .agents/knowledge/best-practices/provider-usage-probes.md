@@ -105,7 +105,7 @@ The `reason` string is diagnostic only and is never rendered verbatim. `absent` 
 
 ### Keys come from two pools, each with its own AAD
 
-`getProviderKeyPlaintext(appId, provider, keyId)` in `src/dashboard/app-config-store.ts` reads the built-in pool (`app_provider_keys`) and then the declaration pool (`app_custom_provider_keys`), decrypting each row with **its own** AAD, and returns `{ plainKey, custom }` or `null`. A `null` deliberately cannot distinguish "another App's id" from "a deleted id".
+`getProviderKeyPlaintext(appId, provider, keyId)` in `src/dashboard/app-config-store.ts` reads the built-in pool (`bot_provider_keys`) and then the declaration pool (`bot_custom_provider_keys`), decrypting each row with **its own** AAD, and returns `{ plainKey, custom }` or `null`. A `null` deliberately cannot distinguish "another App's id" from "a deleted id".
 
 Every covered template provider — `commandcode`, `opencode-go`, `zai-coding-plan`, `zhipuai`, `zhipuai-coding-plan`, `minimax-coding-plan`, `minimax-cn-coding-plan`, `cline-pass`, `synthetic`, `hyper`, `kimi-for-coding` — stores its keys only in the declaration pool, because template providers materialize through the custom-provider machinery; only `zai`, `umans` and `cursor` are builtin-tier rows. A lookup that reads the built-in table alone answers `unknown_key` for exactly the reported providers while looking perfectly implemented.
 

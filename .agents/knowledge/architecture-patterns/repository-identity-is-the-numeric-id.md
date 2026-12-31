@@ -45,7 +45,7 @@ A review target is per-repository configuration: trigger mode, depth and Check g
 3. **Resolution order:** `(bot_id, repo_id)` → legacy `(bot_id, repo_owner, repo_name) WHERE repo_id IS NULL` with an in-request claim → a bot's single all-NULL placeholder row (migration residue) → no target, delivery ignored.
 4. **Collation is one decision.** Compare owner/name with `COLLATE NOCASE` *and* index them `COLLATE NOCASE`; otherwise the comparison bypasses the index and attribution disagrees with the gate reads.
 5. **Historical rows carry NULL identity until a claim or a data upgrade fills it.** Zero-ledger legacy rows cannot be attributed to a repository; either soft-delete them or leave them claimable by the single-placeholder rule.
-6. **App-level claims, not target-level.** A claim records "this user intends to install this app in this workspace"; the bind writes `bot_installations` only.
+6. **App-level claims, not target-level.** A claim records "this user intends to install this app in this workspace"; the bind writes `github_app_installations` only.
 
 ## Why
 

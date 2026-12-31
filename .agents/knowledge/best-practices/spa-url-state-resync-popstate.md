@@ -54,7 +54,7 @@ On tabbed settings surfaces, non-canonical query handling and eager tab mounting
 
 - Any `src/spa/pages/*` component that reads `location.search`/`location.hash` into state.
 - Any future page added to `pages.tsx`: if it parses the query at mount, it needs the popstate re-derive.
-- When reviewing: check for the listener + cleanup + shared-derivation trio, and for pins covering **both** the same-route-click path (synthetic popstate) and the history path (native popstate) — see `tests/spa/insights-page.test.ts` (3 pins: two paths + no-loop guard).
+- When reviewing: check for the listener + cleanup + shared-derivation trio, and for pins covering **both** the same-route-click path (synthetic popstate) and the history path (native popstate) — see `tests/spa/repository-insights-url.test.tsx` (deep link, selection, reload and popstate parity) and `tests/spa/workspace-settings-tabs.test.tsx` (same-route synthetic and native popstate).
 - Any tabbed page whose allowed tab set depends on workspace plan, role or deployment mode: also pin invalid-tab fallback with canonical URL rewrite, missing-`tab` preservation, valid deep-link no-op, hidden-tab non-mount/no-fetch, plan-change canonicalization and workspace-switch query stripping.
 
 ## Examples

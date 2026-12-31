@@ -201,11 +201,12 @@ Owner modules: `src/pipeline/ci-status.ts`,
 `packages/runner/src/report.ts`, `packages/runner/src/finding-grounding.ts`,
 `packages/shared/src/runtime.ts`, `src/pipeline/comment.ts`.
 
-- **Engine pin:** `@mstar-harness/engine` is pinned to `7.0.0-rc.7` in the
-  Worker and runner manifests, and the sandbox image clones the matching
-  `mstar-harness` ref `f6328026d9052135f645d5e53da5908c141dbc29` (the image
-  input fingerprint is the `# image-inputs:` line in `sandbox-image/Dockerfile`;
-  the version/`harnessRef` pins in `src/contracts/sandbox-images.ts` move with it).
+- **Engine pin:** the harness version and ref are pinned in
+  `src/contracts/sandbox-images.ts` (`HARNESS_VERSION`, `harnessRef`) and
+  mirrored by the sandbox image's `# image-inputs:` line in
+  `sandbox-image/Dockerfile`; the Worker and runner manifests depend on
+  `@mstar-harness/engine` matching that pin. A bump moves those declarations
+  together, never a copied version literal in prose or tests.
 - **Non-self `ciStatus`:** collected Worker-side during `prepare` through the
   existing `review-write` installation grant (`ReviewCommenter.getCiStatus` →
   `fetchCiStatus`) with zero new sandbox steps. Only Inspector's own review

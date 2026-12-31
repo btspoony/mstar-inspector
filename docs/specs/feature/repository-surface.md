@@ -2,7 +2,7 @@
 
 ## Scope
 
-The workspace repository surface: the sidebar entry and its route family, the repository list and its fixed 所有仓库 row, the add-repository dialog and the API behind it, the four-tab repository detail (pull requests, insights, review settings and repository configuration), review settings as two tiers with per-setting inheritance, the application detail's two-tab split, and the boundary states and refusal vocabulary those surfaces answer with.
+The workspace repository surface: the sidebar entry and its route family, the repository list and its fixed 所有仓库 row, the add-repository dialog and the API behind it, the four-tab repository detail (pull requests, insights, review settings and repository configuration), review settings as two tiers with per-setting inheritance, the application detail's installed mount and three creator tabs, and the boundary states and refusal vocabulary those surfaces answer with.
 
 Data and execution contracts — target identity, schema, webhook resolution, effective settings, repository admission, application-settings gates — live in the repository target model page. The operator maintenance window and the historical repository backfill live in the operator data-upgrade page.
 
@@ -14,8 +14,8 @@ Out of scope: review pipeline behaviour, billing and quota faces, cross-workspac
 
 | ID | Contract |
 |----|----------|
-| N1 | The sidebar carries five entries in the order 仓库 (Repositories) → 应用 (Apps) → 机器人 (Bots) → 成员 (Members) → 设置 (Settings). The repository entry uses the `FolderGit2` icon and is current on every `/dashboard/<workspaceRef>/repos…` path. |
-| N2 | The family carries the `repos` route segment: the list is `/dashboard/<workspaceRef>/repos` — the dashboard default, where `/dashboard` and the retired `/dashboard/apps` spelling both redirect — the fixed default entry is `/dashboard/<workspaceRef>/repos/all`, one repository is `/dashboard/<workspaceRef>/repos/<targetId>` carrying the target UUID. 仓库 / Repositories is a display name, never a path segment. |
+| N1 | The sidebar carries six entries in two groups (`NAV_ITEMS` / `NAV_GROUPS`): Review — PR queue (`prs`) and workspace insights (`insights`); Configure — 仓库 (Repositories, `repos`), 机器人 (Bots, `bots`), 应用 (Apps, `apps`) and 设置 (Settings, `settings`). The repository entry uses the `FolderGit2` icon and is current on every `/dashboard/<workspaceRef>/repos…` path; there is no separate 成员 entry. |
+| N2 | The family carries the `repos` route segment: the list is `/dashboard/<workspaceRef>/repos`; `/dashboard` and `/dashboard/apps` are `DASHBOARD_ROOT_PATHS` redirect spellings (never pages), and `signedInLanding` routes signed-in managers (`canManageRole`) to `/dashboard/<id>/prs` and plain members to `/dashboard/<id>/repos`; the fixed default entry is `/dashboard/<workspaceRef>/repos/all`, one repository is `/dashboard/<workspaceRef>/repos/<targetId>` carrying the target UUID. 仓库 / Repositories is a display name, never a path segment. |
 | N3 | The workspace page segments are `repos`, `apps`, `bots`, `members`, `settings`. There is no deployment-level copy of the repository surface: the two dashboard roots refuse to render it (they redirect), and a workspace-less `/dashboard/<segment>/…` path is the family's 404 before SPA dispatch. |
 
 ### Repository list
@@ -72,9 +72,9 @@ Out of scope: review pipeline behaviour, billing and quota faces, cross-workspac
 
 | ID | Contract |
 |----|----------|
-| P1 | The application detail carries exactly two tabs: 应用设置 and 已安装. 应用设置 holds the GitHub App identity card (name, App ID, webhook URL, refresh), 运维 (暂停审查 / 停用（可恢复）/ 删除), model and provider configuration (model, provider, fallback chain, seats), and keys and sandbox. 已安装 holds the installation roster, the workspace's installed accounts and delivery health. Neither tab carries a repository claim candidate, claim table, claim CTA or claim setup URL: an installation panel states install, attach and bots only. |
-| P2 | 洞察, 拉取请求, 评审触发, 审查深度, 审查门禁 and 允许名单 have no control on the page and no application-level route serves them: no insights or pull-request panel, no review-policy section, no allowlist control. The settings family serves the application-scoped operations only — identity refresh, pause/disable/delete, providers, chains, seats, keys and sandbox. |
-| P3 | The retired spellings `/apps/:appId/settings` and `/apps/:appId/bot` each answer one redirect to the canonical address `/apps/:appId?tab=settings` and never render a page; the tab set is query-derived (`?tab=settings\|installations`). |
+| P1 | The application detail's creator face carries exactly three tabs: 应用设置 (`?tab=settings`), 投递状态 (`?tab=delivery`) and 已安装 (`?tab=installations`); an installed-only App opens the tab-bar-less installed mount face instead. 应用设置 holds the GitHub App identity card (name, App ID, webhook URL, refresh), 运维 (暂停审查 / 停用（可恢复）/ 删除), model and provider configuration (model, provider, fallback chain, seats), keys and sandbox, and the share switch. 投递状态 holds the paged, filtered delivery log (`GET …/api/apps/:appId/deliveries`). 已安装 holds the installation roster and the workspace's installed accounts. No tab carries a repository claim candidate, claim table, claim CTA or claim setup URL: an installation panel states install, attach and bots only. |
+| P2 | 洞察, 拉取请求, 评审触发, 审查深度, 审查门禁 and 允许名单 have no control on the page and no application-level route serves them: no insights or pull-request panel, no review-policy section, no allowlist control (the 投递状态 tab is a read-only delivery log, not a policy surface). The settings family serves the application-scoped operations only — identity refresh, pause/disable/delete, providers, chains, seats, keys and sandbox. |
+| P3 | The retired spellings `/apps/:appId/settings` and `/apps/:appId/bot` each answer one redirect to the canonical address `/apps/:appId?tab=settings` and never render a page; the creator tab set is query-derived (`?tab=settings\|delivery\|installations`, with `?tab=bots` resolving to 应用设置). |
 | P4 | OD-001: the collapsed installed-chain rows (`InstalledChainSection` in `src/spa/pages/AppDetailPage.tsx`, rendered on the installed face) show position, bot identity, origin, default model chain, multiplier, and spend/ceiling, but never a Sandbox Runtime label or `settings.runtimeHarness` / `settings.runtimeHarnessValue` row, even though `AppChainEntry.runtime` and `parseBotSettings` `app.sandbox_image_id` are still parsed in `data.ts`. |
 
 ### Onboarding complete page
@@ -128,7 +128,7 @@ Out of scope: review pipeline behaviour, billing and quota faces, cross-workspac
 | `POST …/dashboard/:workspaceRef/api/targets/:targetId/remove` | 403 | 200 `{ removed: true }`; 404 unknown/foreign/removed |
 | `GET …/api/targets/:targetId/insights/summary`, `GET …/api/targets/:targetId/pull-requests` | 403 | 200 |
 | `GET …/api/insights/summary`, `GET …/api/pull-requests` (workspace scope) | 403 | 200 |
-| Application detail tabs (应用设置 / 已安装), `POST …/api/apps/:appId/bind-installation` | tabs absent — identity card only; 403 | visible |
+| Application detail creator tabs (应用设置 / 投递状态 / 已安装) and installed mount, `POST …/api/apps/:appId/bind-installation` | tabs absent — identity card only; 403 | visible |
 
 ## Invariants
 
@@ -151,7 +151,7 @@ Out of scope: review pipeline behaviour, billing and quota faces, cross-workspac
 - `src/dashboard/index.ts` — `targetListRoute`, `targetCreateRoute`, `targetRemoveRoute`, `appInstallationRepositoriesRoute`, `appUserOAuthCallback`, `addRepositories`, `targetSettingsReadRoute`, `targetSettingsWriteRoute`, `workspaceDefaultsReadRoute`, `workspaceDefaultsWriteRoute`, `workspaceInsightsRoute`, `workspacePullRequestsRoute`; the add dialog's `default_app` block comes from the Apps list route (`defaultAppPayload`)
 - `src/dashboard/apps-store.ts` (`resolveDefaultApp`, `resolveAddRepositoryApp`), `src/dashboard/targets-store.ts` (`listLiveWithApp`, `countLiveStatement`, `getInWorkspace`, `readEffectiveTargetSettings`)
 - `migrations/0128_workspace_default_app.sql` (`workspaces.default_app_id`)
-- `tests/spa/targets-page.test.tsx`, `tests/spa/add-repository-prototype.test.tsx`, `tests/spa/repository-review-config-prototype.test.tsx`, `tests/spa/app-detail.test.tsx`, `tests/spa/shell.test.ts`, `tests/dashboard/targets-store.test.ts`, `tests/worker/app-permission-matrix.test.ts`
+- `tests/spa/targets-page.test.tsx`, `tests/spa/add-repository-prototype.test.tsx`, `tests/spa/repository-review-config-prototype.test.tsx`, `tests/spa/app-detail.test.tsx`, `tests/spa/shell.test.tsx`, `tests/dashboard/targets-store.test.ts`, `tests/worker/app-permission-matrix.test.ts`
 
 ## Change obligations
 

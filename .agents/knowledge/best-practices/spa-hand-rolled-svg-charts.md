@@ -46,7 +46,7 @@ Any new dashboard chart need with small static data shapes. Reach for a chart li
 
 ## Examples
 
-`src/spa/components/charts/` (layout/BarChart/TrendChart), `tests/spa/charts.test.ts` (component suite), `tests/spa/insights-page.test.ts` (page wiring + superseded earlier-generation pins).
+`src/spa/components/charts/` (`TrendChart`, `StackedBarChart`, `chartSlots`/`chartMetrics`); tests: `tests/spa/charts.test.ts` (component suite) and `tests/spa/charts-recharts.test.tsx` (current recharts chart face).
 
 
 ## AD-601 recalibration governance (2026-09-10)

@@ -1,8 +1,9 @@
 # ADR: Retire the install claim — GitHub's setup redirect never reaches this app
 
 Status: implemented — the claim table, both callback routes and the claim UI are gone; an installation is recorded by the `installation.created` webhook alone
-Date: 2026-11-20
-Supersedes: `.agents/adr/implemented/feature/2026-11-15-shared-bot-scope-and-claiming.md` — the claim half only; that record's scope and official-workspace designation stand unchanged
+Spec: docs/specs/feature/bot-scope-and-claiming.md § Installation binding
+Supersedes: 2026-11-15-shared-bot-scope-and-claiming.md — the claim half only; that record's scope and official-workspace designation stand unchanged
+Superseded-by: 2026-12-10-install-claim-separation.md — the installation attachment model only; the retired claim premise stands
 
 ## Problem
 

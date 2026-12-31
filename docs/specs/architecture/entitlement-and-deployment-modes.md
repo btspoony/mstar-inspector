@@ -151,11 +151,18 @@ switch. Invalid or unset values throw — do not add a default.
 | `GET /api/members` `plan` field | present | still present in the payload (single data model), never rendered on Members; the top-bar `WorkspaceSwitcher` owns the plan pill |
 
 Workspace settings tabs. `WorkspaceSettingsPage` (`src/spa/pages/WorkspaceSettingsPage.tsx`)
-owns one tab set, `WorkspaceSettingsTab = "plan-usage" | "billing" | "configuration"`.
+owns one tab set, `WorkspaceSettingsTab = "plan-usage" | "billing" | "review-policy" | "mcp" | "members" | "configuration"`.
 The allowed set follows the live membership, never the plan display name or a
-usage payload: `billing` is allowed exactly when the deployment is not
+usage payload: `plan-usage`, `review-policy`, `members` and `configuration` are
+always allowed; `billing` is allowed exactly when the deployment is not
 `self-hosted`, the addressed membership resolves and its `planId` is not
-`unlimited`; otherwise the set is `plan-usage` and `configuration`. The active
+`unlimited`; `mcp` is allowed when `isMcpAllowedForPlan(membership.planId, deploymentMode)`.
+`WorkspaceReviewPolicyPanel` mounts on `?tab=review-policy` (workspace defaults
+plus the Bot-PR policy and rerun-badge rows), `WorkspaceMcpTokensRow` mounts on
+`?tab=mcp` inside the `canManage` gate, `members` renders the embedded
+`MembersPage` (visible to every role, read-only for plain members), and
+`?tab=configuration` holds only the workspace name and delete cards for
+owner/admin. The active
 tab lives in the URL: `parseWorkspaceSettingsTab` reads `?tab=` on mount and on
 every `popstate`, accepts only a value inside the allowed set and falls back to
 `plan-usage` otherwise. Selecting a tab rewrites `?tab=` with
@@ -289,8 +296,16 @@ settings. Every boundary applies the same verdict: gated read responses and
 verdict), capability-carrying responses also carry `shared_bot_allowed`
 (`eligibility.allowed`), and `reviewUsageReadRoute` reports
 `sharedBot: "not-in-plan"` when gated. The webhook enqueue gate applies the
-same verdict after the capability and returns the existing
-`shared-bot-not-included` refusal when either fails.
+same verdict after the capability: a plan without the capability returns
+`shared-bot-not-included`, while a denied Free eligibility verdict returns
+`{ kind: "refused", refusal: { kind: "shared-bot-ineligible", reason } }` with
+`SharedBotIneligibleReason` = `disabled_by_platform` | `account_too_new` |
+`account_age_unverified` (`src/worker/select-review-bot.ts`). The delivery
+refusal maps to the closed failure codes
+`review.delivery.shared_bot_platform_disabled` (`disabled_by_platform`) and
+`review.delivery.shared_bot_account_age` (`account_too_new` /
+`account_age_unverified`), each with its own Check skip reason, while
+`shared-bot-not-included` stays `review.delivery.deferred`.
 
 The same resolved capability and Free eligibility verdict gate the dashboard's
 shared-bot reads and mounts, with no second plan check:
@@ -318,23 +333,25 @@ shared-bot reads and mounts, with no second plan check:
   already-mounted shared bot (mounted before a downgrade or before the age gate)
   stays admitted in both, so the chain can still be read, kept or reduced to
   remove it; owned bots keep their existing rules.
-- **SPA.** `BotsPage` reads `shared_bot_allowed` and hides the shared group when
-  it is false, so the shared section holds zero rendered non-owned rows and the
-  owned section stays; the App detail add-bot dialog and the installation flow
-  also read `shared_bot_allowed` for their Free notes. The server list/setup
-  endpoints keep shared rows marked `eligible: false` for a gated Free owner
-  while chain save, bot detail and the webhook stay fail-closed. The boundary is
-  explained, not hidden. `BotsPage` always renders the shared section header
-  (count `0` on Free) and renders one full-width notice row (`shared-free-notice`) in it;
-  the installation flow's Bots step renders a `role="note"` callout
-  (`install-free-callout`) above the step body; the App detail add-bot dialog
-  renders a footer note (`add-bot-free-note`). Each states that Free excludes
-  platform-provided shared bots while own BYOK bots stay usable and the
-  installation can finish without upgrading. A workspace manager gets an
-  in-place `Upgrade to Pro` link to the addressed workspace's
-  `settings?tab=plan-usage`; a member gets the hint that an owner or admin
-  upgrades the plan. None of the three blocks Bot selection, creation or
-  install confirmation. The record and its amendment live in
+- **SPA.** The server list/setup endpoints keep shared rows visible and marked
+  `eligible: false` for a gated Free owner; `BotsPage` renders that shared
+  section whenever the payload carries `shared_bot_allowed` or the
+  `shared_bot_eligibility` verdict (self-hosted omits the shared group
+  entirely). Each ineligible non-owned row stays listed but is non-navigable and
+  shows `sharedLockBadge` — `lockedTooNew` / `lockedReverify` / `lockedPaused` /
+  `lockedGeneric` keyed from `shared_bot_eligibility.reason` or the row's
+  `eligible: false` — while own bots stay `eligible: true` and navigable. Only a
+  legacy payload without the eligibility verdict hides shared rows behind the
+  zero-row section notice (`shared-free-notice`). The installation flow's Bots
+  step renders a `role="note"` callout (`install-free-callout`) above the step
+  body and the App detail add-bot dialog renders a footer note
+  (`add-bot-free-note`); each states that Free excludes platform-provided shared
+  bots while own BYOK bots stay usable and the installation can finish without
+  upgrading. A workspace manager gets an in-place `Upgrade to Pro` link to the
+  addressed workspace's `settings?tab=plan-usage`; a member gets the hint that
+  an owner or admin upgrades the plan. None of the three blocks Bot selection,
+  creation or install confirmation, and chain save, bot detail and the webhook
+  stay fail-closed. The record and its amendment live in
   `.agents/adr/implemented/feature/2026-12-17-shared-bot-visibility-and-credits-format.md`.
 - **Platform Apps stay independent.** `github_apps.scope = 'shared'` platform
   Apps are not review bots and are never filtered or hidden by this gate: a Free

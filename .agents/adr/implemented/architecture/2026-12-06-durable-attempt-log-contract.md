@@ -18,7 +18,7 @@ Reconstructing one review attempt meant joining roughly six tables across two co
 
 `migrations/0140_review_attempt_events.sql` creates `review_attempt_events` on the existing `DB` binding; no binding is added. `migrations/0141_review_attempt_events_delivery_index.sql` replaces the partial delivery index with the full `idx_review_attempt_events_delivery` on `(delivery_key, ts_ms, id)`, because SQLite cannot use a partial index for the unrestricted `WHERE delivery_key = ?` that `readDeliveryEvents` runs.
 
-One envelope (`src/contracts/log-event.ts`, `AttemptEventName`, 49 names) and one writer (`appendAttemptEvents` in `src/store/attempt-log-store.ts`) serve every emit point. The envelope is closed: an unknown key or enum member is refused by the validator and never stored (`I7`). Container-read values are string data under `data`; nothing read from the container selects an envelope enum (`I5`).
+One envelope (`src/contracts/log-event.ts`, `AttemptEventName`, 55 names across nine `source` values) and one writer (`appendAttemptEvents` in `src/store/attempt-log-store.ts`) serve every emit point. The envelope is closed: an unknown key or enum member is refused by the validator and never stored (`I7`). Container-read values are string data under `data`; nothing read from the container selects an envelope enum (`I5`).
 
 ### Identity and ordering
 

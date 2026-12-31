@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 
 const script = join(import.meta.dir, "check-adr-anchors.ts");
 const ADR = ".agents/adr/implemented/architecture/";
+const ARCHIVED = ".agents/adr/archived/architecture/";
 const SPEC = "# Sample\n\n## Real heading\n\nbody\n";
 const SOURCE = "one\ntwo\nthree\n";
 
@@ -35,7 +36,7 @@ function run(root: string): { code: number; out: string } {
 }
 
 function record(lines: string[]): Record<string, string> {
-  return { [`${ADR}2026-01-01-record.md`]: lines.join("\n") + "\n" };
+  return { [`${ARCHIVED}2026-01-01-record.md`]: lines.join("\n") + "\n" };
 }
 
 const HEADER = ["# ADR: record", "Status: implemented"];
@@ -50,8 +51,8 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:3  docs/specs/feature/sample.md § Missing heading`);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  src/thing.ts:99`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:3  docs/specs/feature/sample.md § Missing heading`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  src/thing.ts:99`);
     } finally {
       cleanup();
     }
@@ -91,7 +92,7 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  sandbox-image/Dockerfile:999999`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  sandbox-image/Dockerfile:999999`);
       expect(out).not.toContain("sandbox-image/Dockerfile:2 ");
     } finally {
       cleanup();
@@ -107,7 +108,7 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  src/thing.ts:0`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  src/thing.ts:0`);
     } finally {
       cleanup();
     }
@@ -126,8 +127,8 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:3  docs/specs/feature/sample.md`);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  docs/specs/feature/sample.md §`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:3  docs/specs/feature/sample.md`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  docs/specs/feature/sample.md §`);
     } finally {
       cleanup();
     }
@@ -148,8 +149,8 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  Dockerfile:999999`);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  Makefile:999999`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  Dockerfile:999999`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  Makefile:999999`);
       expect(out).not.toContain("Makefile:2 ");
     } finally {
       cleanup();
@@ -188,7 +189,7 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  GUIDELINES.md:12`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  GUIDELINES.md:12`);
     } finally {
       cleanup();
     }
@@ -210,9 +211,9 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  AGENTS.md:999999`);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  src/thing.ts:999999`);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:6  src/thing.ts:999999`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  AGENTS.md:999999`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  src/thing.ts:999999`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:6  src/thing.ts:999999`);
     } finally {
       cleanup();
     }
@@ -233,8 +234,8 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  src/thing.ts:0,1`);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  src/thing.ts:0–1`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  src/thing.ts:0,1`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  src/thing.ts:0–1`);
       expect(out).not.toContain("src/thing.ts:1,2–3");
     } finally {
       cleanup();
@@ -249,8 +250,8 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:3  Spec:`);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  Spec:`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:3  Spec:`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  Spec:`);
     } finally {
       cleanup();
     }
@@ -278,7 +279,7 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:3  docs/specs/feature/sample.md § Removed section`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:3  docs/specs/feature/sample.md § Removed section`);
       expect(out).not.toContain("§ Real heading");
     } finally {
       cleanup();
@@ -299,7 +300,7 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:3  docs/deploy.md § Cron failure sweep`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:3  docs/deploy.md § Cron failure sweep`);
       expect(out).not.toContain("§ Real heading");
     } finally {
       cleanup();
@@ -332,7 +333,7 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  ../outside.ts:1`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  ../outside.ts:1`);
       expect(out).not.toContain("src/thing.ts:1  ");
     } finally {
       rmSync(outer, { recursive: true, force: true });
@@ -373,9 +374,9 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:3  docs/specs/feature/sample.md § Nested inside the long fence`);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  docs/specs/feature/sample.md § Bare fence section`);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:7  docs/specs/feature/sample.md § Tilde fence section`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:3  docs/specs/feature/sample.md § Nested inside the long fence`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  docs/specs/feature/sample.md § Bare fence section`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:7  docs/specs/feature/sample.md § Tilde fence section`);
     } finally {
       cleanup();
     }
@@ -395,8 +396,8 @@ describe("check-adr-anchors", () => {
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:3  docs/specs/../deploy.md § Cron failure sweep`);
-      expect(out).toContain(`${ADR}2026-01-01-record.md:5  /etc/passwd § Root`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:3  docs/specs/../deploy.md § Cron failure sweep`);
+      expect(out).toContain(`${ARCHIVED}2026-01-01-record.md:5  /etc/passwd § Root`);
     } finally {
       cleanup();
     }
@@ -408,6 +409,229 @@ describe("check-adr-anchors", () => {
       const { code, out } = run(root);
       expect(code).toBe(1);
       expect(out).toContain(".agents/adr  unreadable ADR directory");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Supersedes / Superseded-by must be reciprocal on bare relative paths", () => {
+    const successor = [
+      "# ADR: successor",
+      "Status: implemented",
+      "Spec: docs/specs/feature/sample.md § Real heading",
+      "Supersedes: 2026-11-16-predecessor.md",
+    ].join("\n");
+    const predecessor = [
+      "# ADR: predecessor",
+      "Status: implemented",
+      "Spec: docs/specs/feature/sample.md § Real heading",
+      "Superseded-by: 2026-11-16-successor.md",
+    ].join("\n");
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      [`${ADR}2026-11-16-successor.md`]: successor,
+      [`${ADR}2026-11-16-predecessor.md`]: predecessor,
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(0);
+      expect(out).toBe("");
+    } finally {
+      cleanup();
+    }
+
+    const asymmetric = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      [`${ADR}2026-11-16-successor.md`]: successor,
+      [`${ADR}2026-11-16-predecessor.md`]: [
+        "# ADR: predecessor",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+      ].join("\n"),
+    });
+    try {
+      const { code, out } = run(asymmetric.root);
+      expect(code).toBe(1);
+      expect(out).toContain(
+        `${ADR}2026-11-16-successor.md:4  Supersedes: ${ADR}2026-11-16-predecessor.md (no reciprocal Superseded-by)`,
+      );
+    } finally {
+      asymmetric.cleanup();
+    }
+
+    const reverse = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      [`${ADR}2026-11-16-predecessor.md`]: predecessor,
+      [`${ADR}2026-11-16-successor.md`]: [
+        "# ADR: successor",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+      ].join("\n"),
+    });
+    try {
+      const { code, out } = run(reverse.root);
+      expect(code).toBe(1);
+      expect(out).toContain(
+        `${ADR}2026-11-16-predecessor.md:4  Superseded-by: ${ADR}2026-11-16-successor.md (no reciprocal Supersedes)`,
+      );
+    } finally {
+      reverse.cleanup();
+    }
+  });
+
+  test("non-relative or missing supersession targets fail", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      [`${ADR}2026-11-16-target.md`]: [
+        "# ADR: target",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+      ].join("\n"),
+      [`${ADR}2026-11-16-backticked.md`]: [
+        "# ADR: backticked",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "Supersedes: `.agents/adr/implemented/architecture/2026-11-16-target.md`",
+      ].join("\n"),
+      [`${ADR}2026-11-16-repo-root.md`]: [
+        "# ADR: repo root",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "Supersedes: .agents/adr/implemented/architecture/2026-11-16-target.md",
+      ].join("\n"),
+      [`${ADR}2026-11-16-missing-target.md`]: [
+        "# ADR: missing target",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "Supersedes: 2026-11-16-nope.md",
+      ].join("\n"),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-11-16-backticked.md:4  Supersedes:`);
+      expect(out).toContain("must be a bare relative ADR path");
+      expect(out).toContain(`${ADR}2026-11-16-repo-root.md:4  Supersedes:`);
+      expect(out).toContain(`${ADR}2026-11-16-missing-target.md:4  Supersedes: ${ADR}2026-11-16-nope.md (missing ADR)`);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("records filed from 2026-11-16 need Spec:, older records do not, and Date: is forbidden", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      [`${ADR}2026-01-01-old.md`]: ["# ADR: old", "Status: implemented"].join("\n"),
+      [`${ADR}2026-11-16-needed.md`]: ["# ADR: needed", "Status: implemented"].join("\n"),
+      [`${ADR}2026-11-16-dated.md`]: [
+        "# ADR: dated",
+        "Status: implemented",
+        "Date: 2026-11-16",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+      ].join("\n"),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-11-16-needed.md  missing Spec:`);
+      expect(out).toContain(`${ADR}2026-11-16-dated.md:3  Date:`);
+      expect(out).not.toContain("2026-01-01-old.md");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("active ADRs may not cite a dropped D1 table; superseded and archived records are exempt", () => {
+    const migrations = [
+      "CREATE TABLE keep_table (id TEXT PRIMARY KEY);",
+      "CREATE TABLE old_table (id TEXT PRIMARY KEY);",
+      "CREATE TABLE temp_table (id TEXT PRIMARY KEY);",
+      "DROP TABLE old_table;",
+      "ALTER TABLE temp_table RENAME TO renamed_live;",
+      "",
+    ].join("\n");
+    const { root, cleanup } = fixture({
+      "migrations/0001_init.sql": migrations,
+      [`${ADR}2026-01-01-active.md`]: [
+        "# ADR: active",
+        "Status: implemented",
+        "",
+        "The live row is `keep_table`; the retired row was `old_table`.",
+      ].join("\n"),
+      [`${ADR}2026-01-01-predecessor.md`]: [
+        "# ADR: predecessor",
+        "Status: implemented",
+        "Superseded-by: 2026-01-02-successor.md",
+        "",
+        "It once wrote `old_table`.",
+      ].join("\n"),
+      [`${ADR}2026-01-02-successor.md`]: [
+        "# ADR: successor",
+        "Status: implemented",
+        "Supersedes: 2026-01-01-predecessor.md",
+        "",
+        "It writes `renamed_live`.",
+      ].join("\n"),
+      [`.agents/adr/archived/architecture/2026-01-01-old.md`]: [
+        "# ADR: old",
+        "Status: implemented",
+        "Archived: 2026-01-01 — retired",
+        "",
+        "It wrote `old_table`.",
+      ].join("\n"),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-active.md:4  dropped table old_table`);
+      expect(out).not.toContain("dropped table keep_table");
+      expect(out).not.toContain("dropped table renamed_live");
+      expect(out).not.toContain("2026-01-01-predecessor.md");
+      expect(out).not.toContain("archived");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("an active ADR must cite a symbol name, not a .ts/.tsx source line", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      "src/thing.ts": SOURCE,
+      "src/thing.tsx": SOURCE,
+      [`${ADR}2026-12-01-active-record.md`]: [
+        "# ADR: active",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "",
+        "The claim lives at `src/thing.ts:1` and `src/thing.tsx:2`.",
+      ].join("\n"),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain("src/thing.ts:1 (use a symbol name, not a source line)");
+      expect(out).toContain("src/thing.tsx:2 (use a symbol name, not a source line)");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a migration .sql line anchor in an active ADR still passes", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      "migrations/0001_init.sql": "CREATE TABLE keep_table (id TEXT PRIMARY KEY);\n",
+      [`${ADR}2026-12-01-active-record.md`]: [
+        "# ADR: active",
+        "Status: implemented",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "",
+        "Migration `migrations/0001_init.sql:1` creates the table.",
+      ].join("\n"),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(0);
+      expect(out).toBe("");
     } finally {
       cleanup();
     }

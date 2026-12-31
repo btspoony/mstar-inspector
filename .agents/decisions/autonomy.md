@@ -1,6 +1,6 @@
 ---
 kind: "autonomy"
-sync_commit: "ac32e8a78f06e130c05d64643f3fdc4eaaaf520d"
+sync_commit: "86ac0f63ea5cd0f02f039048f0f24489bb3bc6b0"
 covered_paths:
   - "AGENTS.md"
   - "SECURITY_MODEL.md"

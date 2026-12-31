@@ -2,6 +2,7 @@
 
 Status: implemented — shipped on `feat/apps-installation-flow`: `app_installations.bot_selection_confirmed_at`, the installation-setup read, the confirmation mode of the chain write, and the `?install=` continuation panel
 Spec: docs/specs/feature/bot-scope-and-claiming.md § Installation confirmation and continuation
+Superseded-by: ../feature/2026-12-10-install-claim-separation.md — the pending-installation projection only; the confirmation stamp and continuation stand
 
 ## Problem
 

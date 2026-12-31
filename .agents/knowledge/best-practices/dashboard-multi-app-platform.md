@@ -13,8 +13,8 @@ tags:
   - design-contract
 related_components:
   - github_apps
-  - app_provider_keys
-  - app_model_config
+  - bot_provider_keys
+  - bot_model_config
   - reviews
 applies_when:
   - planning B3 (per-App ops UI) or B6 (per-role models) on this platform
@@ -36,11 +36,11 @@ v0.5 turned the single-App dashboard into a platform: invite-only members, N aud
   - `github_apps(id UUID PK, webhook_path UNIQUE, github_app_id UNIQUE, private_key_enc, webhook_secret_enc, status active|disabled, deleted_at)`.
   - `app_installations(app_id, installation_id)` — upserted on per-App webhooks; legacy route writes nothing (no app row).
   - `reviews.app_id` (NULL = legacy global App); findings join via `review_id`.
-  - `app_provider_keys(app_id, provider, key_id, key_enc, PK(app_id, provider, key_id))`; `app_custom_provider_keys` (custom/template key material, same shape); `app_model_config(app_id PK, model_chain)`.
+  - `bot_provider_keys(bot_id, provider, key_id, key_enc, PK(bot_id, provider, key_id))`; `bot_custom_provider_keys` (custom/template key material, same shape); `bot_model_config(bot_id PK, model_chain)`.
 - **Crypto**: AES-256-GCM envelope via `secretbox`, master key `DASHBOARD_ENCRYPTION_KEY`, AAD rowKey = row PK (the full composite, so provider-key rows bind `<appId>:<provider>:<keyId>`) — see `d1-secretbox-credential-envelope.md`.
-- **Webhook routing**: per-App `POST /webhook/:webhookPath` is the ONLY entry (resolve the webhook path → verify with that App's secret) — the legacy bare `POST /webhook` face was retired in v0.9 (route deleted); queue messages always carry `appRef` (required — single shape since v0.9).
+- **Webhook routing**: per-App `POST /webhook/:workspaceId/:appId` is the ONLY entry (resolve the App by workspace and App id → verify with that App's secret) — the legacy bare `POST /webhook` face and the retired `:webhookPath` spelling are gone; queue messages always carry their bot/App reference.
 - **Consumer**: per-App Octokit instance cache + per-message app-row re-read; `buildRunnerEnv(appCfg, …)` takes NO env argument — keys and the model chain come exclusively from the App's per-App config (`key_source` ∈ `app|custom` only, no global fallback since v0.9 / AL-24-5), a missing/tampered key or chain fails that App's reviews closed at `assertAppConfigComplete` (F-001 channel), and each provider holding keys is transported in the runner's stdin credential payload (the runner loads it into the run's in-memory credential store — no `agent.db` on disk) — see `perapp-zero-global-fallback.md`.
-- **Manifest flow**: writes D1 (secrets-bulk retired; CLOUDFLARE_* env gone); webhook path minted at start, carried via signed state; webhook URL `{origin}/webhook/{webhookPath}`.
+- **Manifest flow**: writes D1 (secrets-bulk retired; CLOUDFLARE_* env gone); the signed state carries the workspace id and App id; webhook URL `{origin}/webhook/{workspaceId}/{appId}`.
 - **Known accepted trade-offs** (do not re-litigate without a decision): resolution-before-done-check → DLQ noise on disabled-App redelivery; secret-keyed caches without eviction (rotation = non-goal until B3+); no `reviews.app_id` index yet; one undecryptable key row fails that App's reviews closed.
 
 ## Why This Matters

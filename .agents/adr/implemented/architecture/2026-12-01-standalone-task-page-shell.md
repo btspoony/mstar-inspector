@@ -2,6 +2,7 @@
 
 Status: implemented — retrospective: shipped in PR #463 (merge `68dd9eef`); filed after the fact
 Spec: docs/specs/feature/bot-scope-and-claiming.md § Standalone task pages
+Superseded-by: ../feature/2026-12-10-install-claim-separation.md — the repository-claim faces and receipt only; the standalone task-page shell stands
 
 ## Problem
 
