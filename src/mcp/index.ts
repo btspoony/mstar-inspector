@@ -186,7 +186,6 @@ async function handleMcpRequest(c: McpContext): Promise<Response> {
         db: d1,
         workspaceId: auth.workspaceId,
         tokenId: auth.tokenId,
-        scopes: auth.scopes,
         env: c.env,
         waitUntil,
       };
