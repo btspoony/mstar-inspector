@@ -1994,6 +1994,96 @@ describe("the bounded incomplete-settlement lane", () => {
         .get(`refund:${executionToken}`),
     ).toEqual({ kind: "grant", amount_micros: 25_000 });
   });
+
+  test("the parse row outranks a random pipeline failure row in the refund lookup", async () => {
+    for (const scenario of [
+      { id: "parse-wins", includeParse: true, expectRefund: true },
+      { id: "non-refundable-only", includeParse: false, expectRefund: false },
+    ] as const) {
+      const db = await createSeededTestD1();
+      const payload = makePayload();
+      await seedIncomplete(db, FRESH, payload, '["failure-row"]');
+      const executionToken = `usage-attempt:${FRESH}`;
+      const lotId = `lot-reconcile-order-${FRESH}`;
+      const at = new Date().toISOString();
+      // Inserted BEFORE the parse row, so only the explicit ordering keeps it
+      // from shadowing the refundable parse failure.
+      db.raw
+        .prepare(
+          `INSERT INTO review_failures (
+             id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id
+           ) VALUES (?, ?, ?, ?, ?, ?, 'pipeline', 'random row', 'review.superseded.preempted', ?)`,
+        )
+        .run(
+          `random-uuid-${scenario.id}`,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          payload.head_sha,
+          FRESH,
+        );
+      if (scenario.includeParse) {
+        db.raw
+          .prepare(
+            `INSERT INTO review_failures (
+               id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id
+             ) VALUES (?, ?, ?, ?, ?, ?, 'parse', 'replay', 'review.output.invalid', ?)`,
+          )
+          .run(
+            `${FRESH}:parse`,
+            payload.installation_id,
+            payload.owner,
+            payload.repo,
+            payload.pr_number,
+            payload.head_sha,
+            FRESH,
+          );
+      }
+      db.raw
+        .prepare(
+          `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+           VALUES (?, 1, ?, 'default', ?, 10, 'shared', NULL)`,
+        )
+        .run(`review-order-${FRESH}`, `refund-fixture-usage-${FRESH}`, at);
+      db.raw
+        .prepare(
+          `INSERT INTO billing_credit_lots (
+             id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+             sequence, catalog_version_id, source_ref, created_at
+           ) VALUES (?, 'default', 'comp', 1000000, 1000000, NULL, 1, NULL, NULL, ?)`,
+        )
+        .run(lotId, at);
+      db.raw
+        .prepare(
+          `INSERT INTO billing_credit_entries (
+             id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
+             execution_token, created_at
+           ) VALUES (?, 'default', ?, 'consume', -25000, ?, 1, ?, ?)`,
+        )
+        .run(
+          `consume:${executionToken}:${lotId}`,
+          lotId,
+          `review-order-${FRESH}`,
+          executionToken,
+          at,
+        );
+      const env = await h.makeEnv({ DB: db as never });
+      const queue = { send: async () => {} };
+
+      await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+      expect(
+        db.raw
+          .prepare(`SELECT COUNT(*) AS n FROM billing_credit_lots WHERE id = ?`)
+          .get(`refund:${executionToken}`),
+      ).toEqual({ n: scenario.expectRefund ? 1 : 0 });
+      expect(
+        db.raw
+          .prepare(`SELECT COUNT(*) AS n FROM billing_credit_entries WHERE id = ?`)
+          .get(`refund:${executionToken}`),
+      ).toEqual({ n: scenario.expectRefund ? 1 : 0 });
+    }
+  });
 });
 
 describe("a rejection is not an observation", () => {
