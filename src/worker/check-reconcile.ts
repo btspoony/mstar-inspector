@@ -912,8 +912,21 @@ export async function reconcileReviewChecks(
     // Hoisted so the claim reconcile respects the owed lane's protected floor
     // without reading the debt queue twice. No due debt leaves the full budget.
     const dueDebt = (await listCheckRecoveryOwed(db, now(), 1)).length > 0;
+    const owedReserve = checkOwedLaneReserve(settings.values);
+    const owedOwnsTheClock = owedReserve.ms >= settings.values.checkRunBudgetMs;
+    let rotationFirst: CheckLane | null = null;
+    if (dueDebt && checkLanesMustRotate(settings.values)) {
+      const last = await readCheckLaneRotation(db);
+      rotationFirst = owedOwnsTheClock
+        ? last === "owed" ? "ordinary" : "owed"
+        : last === "ordinary" ? "owed" : "ordinary";
+    }
+    // A rotating ordinary-first pass owns the whole round (reservedMs = 0), so
+    // it keeps the full budget; owed-first and non-rotating due-debt passes
+    // leave the owed lane's protected floor untouched.
     const claimReconcileDeadlineMs =
-      budget.deadline - (dueDebt ? checkOwedLaneReserve(settings.values).ms : 0);
+      budget.deadline -
+      (dueDebt && rotationFirst !== "ordinary" ? owedReserve.ms : 0);
 
     try {
       // Same run budget and injected clock as ordinary/owed lanes: once the
@@ -992,18 +1005,14 @@ export async function reconcileReviewChecks(
       }
     };
 
-    if (dueDebt && checkLanesMustRotate(settings.values)) {
+    if (rotationFirst !== null) {
       // The round cannot fund a cold row AND a debt: serve one lane per pass
       // and alternate, so neither a persistent backlog nor a steady ordinary
       // stream can starve the other. When the debt's time share is the whole
       // run, the SAME rotation applies with the whole round given to the first
       // lane: a cursor of `owed` gives ordinary the entire pass (so a persistent
       // backlog cannot lock ordinary out), anything else gives owed the pass.
-      const owedOwnsTheClock = checkOwedLaneReserve(settings.values).ms >= settings.values.checkRunBudgetMs;
-      const last = await readCheckLaneRotation(db);
-      const first: CheckLane = owedOwnsTheClock
-        ? last === "owed" ? "ordinary" : "owed"
-        : last === "ordinary" ? "owed" : "ordinary";
+      const first = rotationFirst;
       if (first === "ordinary") {
         budget.reservedRequests = 0;
         budget.reservedMs = 0;
@@ -1029,7 +1038,6 @@ export async function reconcileReviewChecks(
       // ordinary batch must never leave a due debt unprocessed every pass. No
       // due debt means no share is held back, so ordinary work keeps the round.
       if (dueDebt) {
-        const owedReserve = checkOwedLaneReserve(settings.values);
         budget.reservedRequests = owedReserve.requests;
         budget.reservedMs = owedReserve.ms;
       }

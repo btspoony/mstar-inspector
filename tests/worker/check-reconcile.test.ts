@@ -8625,6 +8625,15 @@ describe("orphaned manual rerun claims in the Check reconciler pass", () => {
     }
   }
 
+  function seedRotationLane(db: TestD1, lane: "ordinary" | "owed"): void {
+    db.raw
+      .prepare(
+        `INSERT INTO check_lane_rotation (id, last_lane) VALUES (1, ?)
+         ON CONFLICT(id) DO UPDATE SET last_lane = excluded.last_lane`,
+      )
+      .run(lane);
+  }
+
   /** Slow the claim page to `advanceTo` (epoch ms) as it is prepared. */
   function claimPageClockProxy(
     db: TestD1,
@@ -8680,8 +8689,10 @@ describe("orphaned manual rerun claims in the Check reconciler pass", () => {
     const db = seededDb();
     await seedExpiredManualClaim(db);
     seedOwedDebtRow(db);
-    // reserve = min(5 * 1000, 3000) = 3000ms = the whole round.
+    // reserve = min(5 * 1000, 3000) = 3000ms = the whole round; the cursor
+    // `ordinary` makes this rotating pass owed-first.
     setCheckRound(db, { maxRequests: 100, perRequestMs: 1_000, runBudgetMs: 3_000 });
+    seedRotationLane(db, "ordinary");
     let claimReads = 0;
     const proxy = {
       prepare(sql: string) {
@@ -8697,6 +8708,23 @@ describe("orphaned manual rerun claims in the Check reconciler pass", () => {
 
     expect(claimReads).toBe(0);
     expect((await findReviewRerunClaim(db, "claim-owed-reserve"))?.state).toBe("active");
+  });
+
+  test("reconcile keeps the full budget when a rotating pass serves ordinary first", async () => {
+    const db = seededDb();
+    await seedExpiredManualClaim(db);
+    seedOwedDebtRow(db);
+    // reserve = 3000ms = the whole round, so rotation applies; the cursor `owed`
+    // makes this pass ordinary-first, which owns the whole clock (reservedMs 0).
+    setCheckRound(db, { maxRequests: 100, perRequestMs: 1_000, runBudgetMs: 3_000 });
+    seedRotationLane(db, "owed");
+    const clock = { now: T0 };
+    const { proxy, claimReads } = claimPageClockProxy(db, clock, T0 + 1_000);
+
+    await run(proxy, { now: () => clock.now, credentials: scriptedCredentials(db) });
+
+    expect(claimReads()).toBe(1);
+    expect((await findReviewRerunClaim(db, "claim-owed-reserve"))?.state).toBe("superseded");
   });
 });
 
