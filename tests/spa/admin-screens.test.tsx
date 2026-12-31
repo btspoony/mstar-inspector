@@ -265,6 +265,8 @@ const BOTS = [
     isOfficial: true,
     scope: "shared",
     sharedAt: "2026-11-15T12:03:00.000Z",
+    botScope: "shared",
+    botSharedAt: null,
     installationCount: 2,
     liveTargetCount: 5,
   },
@@ -277,6 +279,8 @@ const BOTS = [
     isOfficial: false,
     scope: "owned",
     sharedAt: null,
+    botScope: "owned",
+    botSharedAt: null,
     installationCount: 0,
     liveTargetCount: 0,
   },
@@ -289,6 +293,8 @@ const BOTS = [
     isOfficial: true,
     scope: "owned",
     sharedAt: null,
+    botScope: "owned",
+    botSharedAt: null,
     installationCount: 1,
     liveTargetCount: 2,
   },
@@ -572,6 +578,8 @@ describe("Runtime screen", () => {
     pullRequestRetentionDays: { min: 1, max: 365 },
     pullRequestRetentionCap: { min: 1, max: 500 },
     inflightPruneCap: { min: 1, max: 500 },
+    attemptLogRetentionDays: { min: 1, max: 365 },
+    gateSecretsRetentionCap: { min: 1, max: 500 },
   };
   const SWEEP_STORED = {
     failureThreshold: 7,
@@ -583,6 +591,8 @@ describe("Runtime screen", () => {
     pullRequestRetentionDays: 60,
     pullRequestRetentionCap: 250,
     inflightPruneCap: 75,
+    attemptLogRetentionDays: 30,
+    gateSecretsRetentionCap: 500,
   };
   const sweepInput = (surface: Surface, field: string) =>
     surface.container.querySelector(`#sweep-${field}`) as unknown as HTMLInputElement;
@@ -1050,16 +1060,39 @@ describe("Runtime screen", () => {
     await surface.close();
   });
 
-  test("the runtime page carries no review-depth control", async () => {
-    const surface = await runtimeScreen(() =>
-      json({
-        ...RUNTIME,
-        reviewLevel: { value: "default", levels: ["quick", "default", "deep"], degraded: false },
-      }),
+  test("the depth card shows the operator default and one save fires exactly one PATCH", async () => {
+    const surface = await runtimeScreen((request) =>
+      request.method === "PATCH"
+        ? json({ reviewLevel: { value: "deep" } })
+        : json({
+            ...RUNTIME,
+            reviewLevel: { value: "default", levels: ["quick", "default", "deep"], degraded: false },
+          }),
     );
+    expect(surface.text()).toContain("Default review depth");
+    expect(surface.text()).toContain("Applies to Apps that have not chosen their own review depth.");
+    const trigger = surface.container.querySelector("#default-review-level");
+    expect(trigger?.textContent).toContain("Standard");
+
+    await surface.openSelect(trigger);
+    await surface.pickOption("Deep — most thorough, slower");
+    await surface.click(trigger!.closest("form")!.querySelector('button[type="submit"]'));
+
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
+      {
+        url: "/_internal_admin/api/runtime",
+        method: "PATCH",
+        body: { reviewLevel: { value: "deep" } },
+      },
+    ]);
+    expect(surface.container.querySelector("#default-review-level")?.textContent).toContain("Deep");
+    expect(surface.text()).toContain("Saved.");
+    await surface.close();
+  });
+
+  test("an older server without reviewLevel hides only the depth card", async () => {
+    const surface = await runtimeScreen(() => json(RUNTIME));
     expect(surface.container.querySelector("#default-review-level")).toBeNull();
-    expect(surface.text()).not.toContain("Default review depth");
-    expect(surface.text()).not.toContain("Review depth");
     expect(surface.container.querySelector("#system-concurrency")).not.toBeNull();
     expect(surface.container.querySelector("#check-terminalize-budget")).not.toBeNull();
     await surface.close();
@@ -1538,7 +1571,7 @@ describe("Runtime screen", () => {
           { status: 400, headers: { "Content-Type": "application/json" } },
         );
       }
-      reads += 1;
+      if (request.url === "/_internal_admin/api/runtime") reads += 1;
       return json({
         ...RUNTIME,
         attemptCap: { capMs: serverCap, saved: true, min: 900_000, max: 3_600_000, degraded: false },

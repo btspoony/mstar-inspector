@@ -25,8 +25,13 @@ import { concurrencySubmitBlocked } from "../pages/data";
 import { formatRelativeTime } from "../relative-time";
 import {
   AdminWriteError,
+  readBotMultipliers,
   readDurationReport,
   readRuntime,
+  replayMaintenanceDeferred,
+  retryLifecycle,
+  saveCiStatusTimeout,
+  saveReviewLevel,
   saveSweepSettings,
   setAttemptCap,
   setBillingLowBalanceWarnPercent,
@@ -60,6 +65,7 @@ import {
   type BillingPastDueGraceConfig,
   type CheckBudgetConfig,
   type CheckProgressConfig,
+  type CiStatusTimeoutConfig,
   type CommentClaimConfig,
   type DrainCushionConfig,
   type DurationPercentiles,
@@ -80,6 +86,8 @@ import {
   type PublicOriginConfig,
   type QueueBacklog,
   type RecheckAssignmentConfig,
+  type LifecycleRetryInput,
+  type ReviewLevelConfig,
   type ReviewsRunningAnswer,
   type ReviewsRunningConfig,
   type ReviewSignalConfig,
@@ -118,6 +126,57 @@ function routeWorkflowEffective(locale: Locale, gate: RouteWorkflowConfig): stri
 }
 function sweepFieldUnreadable(sweep: SweepConfig, field: SweepField): boolean {
   return sweep.degraded && (sweep.invalid.length === 0 || sweep.invalid.includes(field));
+}
+/** The operator's label for a stored tier; an unknown id stays untranslated. */
+function levelLabel(locale: Locale, level: string): string {
+  if (level === "quick") return t(locale, "admin.runtime.reviewLevelQuick");
+  if (level === "deep") return t(locale, "admin.runtime.reviewLevelDeep");
+  if (level === "default") return t(locale, "admin.runtime.reviewLevelStandard");
+  return level;
+}
+type LifecycleDraft = {
+  appId: string;
+  installationId: string;
+  owner: string;
+  repo: string;
+  prNumber: string;
+  publicationId: string;
+  reason: string;
+};
+const EMPTY_LIFECYCLE_DRAFT: LifecycleDraft = {
+  appId: "",
+  installationId: "",
+  owner: "",
+  repo: "",
+  prNumber: "",
+  publicationId: "",
+  reason: "",
+};
+/** The retry body, or `null` while any field is missing or non-integral. */
+function lifecycleRetryInput(draft: LifecycleDraft): LifecycleRetryInput | null {
+  const scope = {
+    appId: draft.appId.trim(),
+    installationId: Number(draft.installationId.trim()),
+    owner: draft.owner.trim(),
+    repo: draft.repo.trim(),
+    prNumber: Number(draft.prNumber.trim()),
+  };
+  const publicationId = draft.publicationId.trim();
+  const reason = draft.reason.trim();
+  if (
+    scope.appId === "" ||
+    draft.installationId.trim() === "" ||
+    !Number.isSafeInteger(scope.installationId) ||
+    scope.owner === "" ||
+    scope.repo === "" ||
+    draft.prNumber.trim() === "" ||
+    !Number.isSafeInteger(scope.prNumber) ||
+    publicationId === "" ||
+    reason === ""
+  ) {
+    return null;
+  }
+  return { scope, publicationId, reason };
 }
 const REVIEWS_ANSWER_KEYS: Record<ReviewsRunningAnswer, DictionaryKey> = {
   running: "admin.runtime.reviewsAnswerRunning",
@@ -462,7 +521,10 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   // for the runtime payload, so both requests are in flight together.
   const durationRead = useMemo(() => () => readDurationReport(durationCapMs), [durationCapMs]);
   const duration = useLoaded(durationRead);
+  const multipliers = useLoaded(readBotMultipliers);
   const [draft, setDraft] = useState<string | null>(null);
+  const [levelDraft, setLevelDraft] = useState<string | null>(null);
+  const [ciTimeoutDraft, setCiTimeoutDraft] = useState<string | null>(null);
   const [workspaceConcurrencyDraft, setWorkspaceConcurrencyDraft] = useState<string | null>(null);
   const [multiPushStrategyDraft, setMultiPushStrategyDraft] = useState<MultiPushStrategy | null>(null);
   const [multiPushDebounceDraft, setMultiPushDebounceDraft] = useState<string | null>(null);
@@ -504,6 +566,8 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const [attemptCapChangedElsewhere, setAttemptCapChangedElsewhere] = useState<number | null>(null);
   const [maintenanceTarget, setMaintenanceTarget] = useState<boolean | null>(null);
   const [reasonDraft, setReasonDraft] = useState<string | null>(null);
+  const [replayFailureIdDraft, setReplayFailureIdDraft] = useState("");
+  const [lifecycleDraft, setLifecycleDraft] = useState<LifecycleDraft>(EMPTY_LIFECYCLE_DRAFT);
   const [busy, setBusy] = useState(false);
   const concurrencySignal = useSaveSignal();
   const workspaceConcurrencySignal = useSaveSignal();
@@ -531,6 +595,10 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const billingLowBalanceSignal = useSaveSignal();
   const attemptCapSignal = useSaveSignal();
   const maintenanceSignal = useSaveSignal();
+  const reviewLevelSignal = useSaveSignal();
+  const ciStatusTimeoutSignal = useSaveSignal();
+  const maintenanceReplaySignal = useSaveSignal();
+  const lifecycleRetrySignal = useSaveSignal();
   const [notice, setNotice] = useState<{
     kind: "success" | "error";
     message: string;
@@ -560,7 +628,11 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "gateSecretsRetentionHours"
       | "billingLowBalanceWarnPercent"
       | "attemptCap"
-      | "maintenance";
+      | "maintenance"
+      | "reviewLevel"
+      | "ciStatusTimeout"
+      | "maintenanceReplay"
+      | "lifecycleRetry";
   } | null>(null);
   async function onSubmit(
     event: SubmitEvent<HTMLFormElement>,
@@ -905,6 +977,142 @@ export function RuntimePage({ locale }: { locale: Locale }) {
     } finally {
       setBusy(false);
     }
+  }
+  async function onSaveLevel(event: SubmitEvent<HTMLFormElement>, stored: ReviewLevelConfig): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    const value = levelDraft ?? stored.value;
+    setBusy(true);
+    setNotice(null);
+    reviewLevelSignal.start();
+    try {
+      await saveReviewLevel(value);
+      update((data) => ({ ...data, reviewLevel: { ...stored, value, degraded: false } }));
+      setLevelDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.reviewLevelSaved"),
+        source: "reviewLevel",
+      });
+      reviewLevelSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.reviewLevelFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "reviewLevel",
+      });
+      reviewLevelSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function onSaveCiStatusTimeout(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: CiStatusTimeoutConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    if (concurrencySubmitBlocked(stored.degraded, ciTimeoutDraft)) return;
+    const value = Number((ciTimeoutDraft ?? String(stored.value)).trim());
+    if (!Number.isInteger(value) || value < stored.min || value > stored.max) return;
+    setBusy(true);
+    setNotice(null);
+    ciStatusTimeoutSignal.start();
+    try {
+      await saveCiStatusTimeout(value);
+      update((data) => ({ ...data, ciStatusTimeout: { ...stored, value, degraded: false } }));
+      setCiTimeoutDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.ciStatusTimeoutSaved"),
+        source: "ciStatusTimeout",
+      });
+      ciStatusTimeoutSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.ciStatusTimeoutFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "ciStatusTimeout",
+      });
+      ciStatusTimeoutSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function onReplayMaintenanceDeferred(event: SubmitEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    const failureId = replayFailureIdDraft.trim();
+    if (failureId === "") return;
+    setBusy(true);
+    setNotice(null);
+    maintenanceReplaySignal.start();
+    try {
+      await replayMaintenanceDeferred(failureId);
+      setReplayFailureIdDraft("");
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.maintenanceReplayRequested"),
+        source: "maintenanceReplay",
+      });
+      maintenanceReplaySignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.maintenanceReplayFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "maintenanceReplay",
+      });
+      maintenanceReplaySignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function onRetryLifecycle(event: SubmitEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    const input = lifecycleRetryInput(lifecycleDraft);
+    if (input === null) return;
+    setBusy(true);
+    setNotice(null);
+    lifecycleRetrySignal.start();
+    try {
+      await retryLifecycle(input);
+      setLifecycleDraft(EMPTY_LIFECYCLE_DRAFT);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.lifecycleRetryRequested"),
+        source: "lifecycleRetry",
+      });
+      lifecycleRetrySignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.lifecycleRetryFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "lifecycleRetry",
+      });
+      lifecycleRetrySignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
+  function setLifecycleField(field: keyof LifecycleDraft, value: string): void {
+    setLifecycleDraft((current) => ({ ...current, [field]: value }));
   }
   async function onSaveRecheck(
     event: SubmitEvent<HTMLFormElement>,
@@ -1660,6 +1868,10 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const queue = data.queue;
           const reviewsRunning = data.reviewsRunning;
           const maintenance = data.maintenance;
+          const level = data.reviewLevel;
+          const ciStatusTimeout = data.ciStatusTimeout;
+          const replayFailureId = replayFailureIdDraft.trim();
+          const lifecycleInput = lifecycleRetryInput(lifecycleDraft);
           const maintenanceOn = maintenanceTarget ?? maintenance?.enabled ?? false;
           const freeSharedBotAllowedOn =
             freeSharedBotAllowedTarget ?? freeSharedBotAllowed?.value ?? false;
@@ -3658,6 +3870,133 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                 </CardContent>
               </SectionCard>
             )}
+            {level === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.reviewLevelTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.reviewLevelDescription")}
+                </p>
+                {notice?.source === "reviewLevel" ? (
+                  <CardOutcome notice={notice} status={reviewLevelSignal.status} />
+                ) : null}
+                {level.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice kind="warn" message={t(locale, "admin.runtime.reviewLevelUnreadable")} />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveLevel(event, level)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="default-review-level">
+                      {t(locale, "admin.runtime.reviewLevelLabel")}
+                    </label>
+                    <div className="w-64">
+                      <Select
+                        value={levelDraft ?? level.value}
+                        onValueChange={setLevelDraft}
+                        disabled={busy}
+                      >
+                        <SelectTrigger id="default-review-level">
+                          <SelectValue>{levelLabel(locale, levelDraft ?? level.value)}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {level.levels.map((option) => (
+                            <SelectItem key={option} value={option}>
+                              {levelLabel(locale, option)}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={reviewLevelSignal.status === "idle" ? undefined : reviewLevelSignal.status}
+                  >
+                    {t(locale, "admin.runtime.reviewLevelSave")}
+                  </Button>
+                  <SaveInFlight show={reviewLevelSignal.status === "loading"} locale={locale} />
+                  {level.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+              </CardContent>
+            </SectionCard>
+            )}
+            {ciStatusTimeout === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.ciStatusTimeoutTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.ciStatusTimeoutDescription")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground" data-ci-status-timeout="range">
+                  {t(locale, "admin.runtime.ciStatusTimeoutRange", {
+                    min: ciStatusTimeout.min,
+                    max: ciStatusTimeout.max,
+                  })}
+                </p>
+                {notice?.source === "ciStatusTimeout" ? (
+                  <CardOutcome notice={notice} status={ciStatusTimeoutSignal.status} />
+                ) : null}
+                {ciStatusTimeout.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice kind="warn" message={t(locale, "admin.runtime.ciStatusTimeoutUnreadable")} />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveCiStatusTimeout(event, ciStatusTimeout)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="ci-status-timeout-ms">
+                      {t(locale, "admin.runtime.ciStatusTimeoutLabel")}
+                    </label>
+                    <Input
+                      id="ci-status-timeout-ms"
+                      type="number"
+                      min={ciStatusTimeout.min}
+                      max={ciStatusTimeout.max}
+                      className="w-32"
+                      autoComplete="off"
+                      required
+                      disabled={busy}
+                      value={ciTimeoutDraft ?? (ciStatusTimeout.degraded ? "" : String(ciStatusTimeout.value))}
+                      onChange={(event) => setCiTimeoutDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={ciStatusTimeoutSignal.status === "idle" ? undefined : ciStatusTimeoutSignal.status}
+                  >
+                    {t(locale, "admin.runtime.ciStatusTimeoutSave")}
+                  </Button>
+                  <SaveInFlight show={ciStatusTimeoutSignal.status === "loading"} locale={locale} />
+                  {ciStatusTimeout.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {ciStatusTimeout.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-ci-status-timeout="current">
+                    {t(locale, "admin.runtime.ciStatusTimeoutCurrent", { value: ciStatusTimeout.value })}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
             {recheck === null ? null : (
             <SectionCard tier="secondary">
               <CardHeader>
@@ -3867,6 +4206,213 @@ export function RuntimePage({ locale }: { locale: Locale }) {
               reload={duration.reload}
               onApply={setDurationCapMs}
             />
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.botMultipliersTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.botMultipliersDescription")}
+                </p>
+                {multipliers.state.status === "error" ? (
+                  <div className="mt-4 flex flex-wrap items-center gap-2">
+                    <PageNotice
+                      kind="error"
+                      message={withDetail(
+                        locale,
+                        t(locale, "admin.runtime.botMultipliersFailed"),
+                        multipliers.state.detail,
+                      )}
+                    />
+                    <Button type="button" variant="secondary" size="sm" onClick={multipliers.reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  </div>
+                ) : multipliers.state.status === "ready" ? (
+                  multipliers.state.data.groups.length === 0 ? (
+                    <p className="mt-4 text-sm text-muted-foreground">
+                      {t(locale, "admin.runtime.botMultipliersEmpty")}
+                    </p>
+                  ) : (
+                    <ul className="mt-4 flex flex-col gap-2 text-sm">
+                      {multipliers.state.data.groups.map((group) => (
+                        <li key={group.multiplier} className="flex flex-col gap-0.5">
+                          <span className="font-medium tabular-nums">
+                            {t(locale, "admin.runtime.botMultipliersGroup", {
+                              multiplier: String(group.multiplier),
+                              count: group.count,
+                            })}
+                          </span>
+                          <span className="text-muted-foreground">
+                            {group.bots.map((bot) => bot.name).join(", ")}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )
+                ) : null}
+              </CardContent>
+            </SectionCard>
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.maintenanceReplayTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.maintenanceReplayDescription")}
+                </p>
+                {notice?.source === "maintenanceReplay" ? (
+                  <CardOutcome notice={notice} status={maintenanceReplaySignal.status} />
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onReplayMaintenanceDeferred(event)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="maintenance-replay-failure-id">
+                      {t(locale, "admin.runtime.maintenanceReplayLabel")}
+                    </label>
+                    <Input
+                      id="maintenance-replay-failure-id"
+                      className="w-64"
+                      autoComplete="off"
+                      required
+                      disabled={busy}
+                      value={replayFailureIdDraft}
+                      onChange={(event) => setReplayFailureIdDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy || replayFailureId === ""}
+                    status={maintenanceReplaySignal.status === "idle" ? undefined : maintenanceReplaySignal.status}
+                  >
+                    {t(locale, "admin.runtime.maintenanceReplayAction")}
+                  </Button>
+                  <SaveInFlight show={maintenanceReplaySignal.status === "loading"} locale={locale} />
+                </form>
+              </CardContent>
+            </SectionCard>
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.lifecycleRetryTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.lifecycleRetryDescription")}
+                </p>
+                {notice?.source === "lifecycleRetry" ? (
+                  <CardOutcome notice={notice} status={lifecycleRetrySignal.status} />
+                ) : null}
+                <form className="mt-4 space-y-4" onSubmit={(event) => void onRetryLifecycle(event)}>
+                  <div className="grid max-w-3xl gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-sm font-medium" htmlFor="lifecycle-retry-app-id">
+                        {t(locale, "admin.runtime.lifecycleRetryAppIdLabel")}
+                      </label>
+                      <Input
+                        id="lifecycle-retry-app-id"
+                        autoComplete="off"
+                        required
+                        disabled={busy}
+                        value={lifecycleDraft.appId}
+                        onChange={(event) => setLifecycleField("appId", event.target.value)}
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-sm font-medium" htmlFor="lifecycle-retry-installation-id">
+                        {t(locale, "admin.runtime.lifecycleRetryInstallationIdLabel")}
+                      </label>
+                      <Input
+                        id="lifecycle-retry-installation-id"
+                        type="number"
+                        autoComplete="off"
+                        required
+                        disabled={busy}
+                        value={lifecycleDraft.installationId}
+                        onChange={(event) => setLifecycleField("installationId", event.target.value)}
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-sm font-medium" htmlFor="lifecycle-retry-owner">
+                        {t(locale, "admin.runtime.lifecycleRetryOwnerLabel")}
+                      </label>
+                      <Input
+                        id="lifecycle-retry-owner"
+                        autoComplete="off"
+                        required
+                        disabled={busy}
+                        value={lifecycleDraft.owner}
+                        onChange={(event) => setLifecycleField("owner", event.target.value)}
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-sm font-medium" htmlFor="lifecycle-retry-repo">
+                        {t(locale, "admin.runtime.lifecycleRetryRepoLabel")}
+                      </label>
+                      <Input
+                        id="lifecycle-retry-repo"
+                        autoComplete="off"
+                        required
+                        disabled={busy}
+                        value={lifecycleDraft.repo}
+                        onChange={(event) => setLifecycleField("repo", event.target.value)}
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-sm font-medium" htmlFor="lifecycle-retry-pr-number">
+                        {t(locale, "admin.runtime.lifecycleRetryPrNumberLabel")}
+                      </label>
+                      <Input
+                        id="lifecycle-retry-pr-number"
+                        type="number"
+                        autoComplete="off"
+                        required
+                        disabled={busy}
+                        value={lifecycleDraft.prNumber}
+                        onChange={(event) => setLifecycleField("prNumber", event.target.value)}
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-sm font-medium" htmlFor="lifecycle-retry-publication-id">
+                        {t(locale, "admin.runtime.lifecycleRetryPublicationIdLabel")}
+                      </label>
+                      <Input
+                        id="lifecycle-retry-publication-id"
+                        autoComplete="off"
+                        required
+                        disabled={busy}
+                        value={lifecycleDraft.publicationId}
+                        onChange={(event) => setLifecycleField("publicationId", event.target.value)}
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5 sm:col-span-2 lg:col-span-3">
+                      <label className="text-sm font-medium" htmlFor="lifecycle-retry-reason">
+                        {t(locale, "admin.runtime.lifecycleRetryReasonLabel")}
+                      </label>
+                      <Input
+                        id="lifecycle-retry-reason"
+                        autoComplete="off"
+                        required
+                        disabled={busy}
+                        value={lifecycleDraft.reason}
+                        onChange={(event) => setLifecycleField("reason", event.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="submit"
+                      disabled={busy || lifecycleInput === null}
+                      status={lifecycleRetrySignal.status === "idle" ? undefined : lifecycleRetrySignal.status}
+                    >
+                      {t(locale, "admin.runtime.lifecycleRetryAction")}
+                    </Button>
+                    <SaveInFlight show={lifecycleRetrySignal.status === "loading"} locale={locale} />
+                  </div>
+                </form>
+              </CardContent>
+            </SectionCard>
           </div>
           );
         }}

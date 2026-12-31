@@ -16,12 +16,25 @@ import { LongListPagination } from "../components/LongListPagination";
 import { PageHeader } from "../components/PageHeader";
 import { EmptyState } from "../components/state/EmptyState";
 import { PageNotice } from "../pages/PageNotice";
-import { AdminWriteError, readBots, setBotScope, useLoaded, type BotRow } from "./api";
+import {
+  AdminWriteError,
+  readBots,
+  setBotScope,
+  setReviewBotScope,
+  useLoaded,
+  type BotScope,
+  type BotRow,
+} from "./api";
 import { ConsolePath, Screen } from "./screen";
 import { TableSearch } from "./TableSearch";
 
-function opposite(scope: BotRow["scope"]): BotRow["scope"] {
+function opposite(scope: BotScope): BotScope {
   return scope === "shared" ? "owned" : "shared";
+}
+
+/** An App-backed row follows its App's scope; a standalone row its Review Bot's. */
+function rowScope(row: BotRow): BotScope {
+  return row.scope ?? row.botScope ?? "owned";
 }
 
 function sharedStamp(value: string | null): string {
@@ -43,7 +56,9 @@ export function BotsPage({ locale }: { locale: Locale }) {
     setBusyId(row.botId);
     setRefusal(null);
     try {
-      await setBotScope(row.botId, opposite(row.scope));
+      const next = opposite(rowScope(row));
+      if (row.githubAppId === null) await setReviewBotScope(row.botId, next);
+      else await setBotScope(row.botId, next);
       reload();
     } catch (error) {
       const generic = t(locale, "admin.bots.scopeChangeFailed", { name: row.name });
@@ -61,7 +76,10 @@ export function BotsPage({ locale }: { locale: Locale }) {
     {
       header: t(locale, "admin.bots.botColumn"),
       cell: (row) => <span className="text-sm font-medium">{row.name}</span>,
-      meta: (row) => t(locale, "admin.bots.appMeta", { id: row.githubAppId }),
+      meta: (row) =>
+        row.githubAppId === null
+          ? t(locale, "admin.bots.standaloneMeta")
+          : t(locale, "admin.bots.appMeta", { id: row.githubAppId }),
     },
     {
       header: t(locale, "admin.bots.workspaceColumn"),
@@ -77,12 +95,18 @@ export function BotsPage({ locale }: { locale: Locale }) {
     {
       header: t(locale, "admin.bots.scopeColumn"),
       cell: (row) => (
-        <StatusBadge tone={row.scope === "shared" ? "success" : "neutral"}>{row.scope}</StatusBadge>
+        <StatusBadge tone={rowScope(row) === "shared" ? "success" : "neutral"}>
+          {rowScope(row)}
+        </StatusBadge>
       ),
     },
     {
       header: t(locale, "admin.bots.sharedColumn"),
-      cell: (row) => <span className="text-sm tabular-nums">{sharedStamp(row.sharedAt)}</span>,
+      cell: (row) => (
+        <span className="text-sm tabular-nums">
+          {sharedStamp(row.scope === null ? row.botSharedAt : row.sharedAt)}
+        </span>
+      ),
     },
     {
       header: t(locale, "admin.bots.installationsColumn"),
@@ -97,7 +121,8 @@ export function BotsPage({ locale }: { locale: Locale }) {
     {
       header: "",
       cell: (row) => {
-        if (row.scope === "owned" && !row.isOfficial) {
+        const scope = rowScope(row);
+        if (scope === "owned" && !row.isOfficial) {
           return (
             <div className="flex flex-col gap-1">
               <Button type="button" variant="outline" size="sm" disabled>
@@ -112,7 +137,7 @@ export function BotsPage({ locale }: { locale: Locale }) {
         return (
           <Button
             type="button"
-            variant={row.scope === "shared" ? "outline" : "default"}
+            variant={scope === "shared" ? "outline" : "default"}
             size="sm"
             disabled={busyId === row.botId}
             onClick={() => {
@@ -120,7 +145,7 @@ export function BotsPage({ locale }: { locale: Locale }) {
               setPending(row);
             }}
           >
-            {t(locale, row.scope === "shared" ? "admin.bots.unshareAction" : "admin.bots.shareAction")}
+            {t(locale, scope === "shared" ? "admin.bots.unshareAction" : "admin.bots.shareAction")}
           </Button>
         );
       },
@@ -190,7 +215,7 @@ export function BotsPage({ locale }: { locale: Locale }) {
               <DialogTitle>
                 {t(
                   locale,
-                  pending.scope === "shared"
+                  rowScope(pending) === "shared"
                     ? "admin.bots.unshareConfirmTitle"
                     : "admin.bots.shareConfirmTitle",
                   { name: pending.name },
@@ -199,7 +224,7 @@ export function BotsPage({ locale }: { locale: Locale }) {
               <DialogDescription>
                 {t(
                   locale,
-                  pending.scope === "shared"
+                  rowScope(pending) === "shared"
                     ? "admin.bots.unshareConsequence"
                     : "admin.bots.shareConsequence",
                 )}

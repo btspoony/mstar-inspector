@@ -247,8 +247,9 @@ export const defaultSweepLog: SweepLog = {
 };
 
 /**
- * Cap on rows one sweep clears in the gate-secrets retention lane, so a backlog
- * drains across ticks instead of holding one cron pass long.
+ * Default cap on rows one sweep clears in the gate-secrets retention lane when
+ * `platform.sweep.gate_secrets_retention_cap` is absent, so a backlog drains
+ * across ticks instead of holding one cron pass long.
  */
 export const GATE_SECRETS_RETENTION_CAP = 500;
 
@@ -465,7 +466,7 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
       const retention = await getGateSecretsRetentionHours(db);
       const purged = await db
         .prepare(GATE_SECRETS_RETENTION_SQL)
-        .bind(Date.now() - retention.hours * 3_600_000, GATE_SECRETS_RETENTION_CAP)
+        .bind(Date.now() - retention.hours * 3_600_000, settings.gateSecretsRetentionCap)
         .run();
       if (purged.meta.changes > 0) {
         log.warn(

@@ -8,6 +8,8 @@ export const SWEEP_FIELDS = [
   "pullRequestRetentionDays",
   "pullRequestRetentionCap",
   "inflightPruneCap",
+  "attemptLogRetentionDays",
+  "gateSecretsRetentionCap",
 ] as const;
 
 export type SweepField = (typeof SWEEP_FIELDS)[number];

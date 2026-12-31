@@ -1,0 +1,14 @@
+---
+category: Changed
+---
+
+- **Admin runtime and operator recovery controls:** `RuntimePage` now edits `review.level.default` (default-omit copy), displays the Bot multiplier distribution, and exposes maintenance-deferred replay and lifecycle retry actions; `UsersPage` supports operator user removal with explicit confirmation and truthful self-removal / sole-owner refusal messages; `POST /_internal_admin/api/lifecycle/retry` now rejects an unsupported `associationId` input with HTTP 400 instead of a parsed-then-409 dead branch.
+- **Standalone Review Bot scope:** `GET /_internal_admin/api/bots` now includes standalone `review_bots` rows without a matching App and distinguishes App scope from Review Bot scope; the Admin console preserves `botScope` / `botSharedAt` and edits `review_bots.scope` through `PATCH /_internal_admin/api/review-bots/:botId/scope` while keeping App scope editing for App-backed rows.
+- **Lifted platform runtime settings:** `ATTEMPT_LOG_RETENTION_DAYS` (fallback `30`, `1..365`), `GATE_SECRETS_RETENTION_CAP` (fallback `500`, `1..500`), and `DEFAULT_CI_STATUS_TIMEOUT_MS` (fallback `2500`, `500..15000`) now live in `review_runtime_settings` as `platform.sweep.attempt_log_retention_days`, `platform.sweep.gate_secrets_retention_cap`, and `review.ci_status.timeout_ms` with absent-row fallbacks, bounds, audited Admin GET/PATCH, `RuntimePage` controls, and readers in attempt-log pruning, the gate-secrets sweep, CI status timeout resolution, and review attempt execution.
+- **Safe cleanup:** removed four unused admin i18n keys (EN/ZH parity kept), removed the obsolete `scripts/bench-app-settings.ts` benchmark, and dropped the dead `/dashboard/members` SSR link; no D1 tables or columns were dropped.
+
+<!-- CN -->
+- **Admin 运行时与运维恢复控件：** `RuntimePage` 现在可编辑 `review.level.default`（默认省略文案）、展示 Bot 倍率分布，并暴露 maintenance-deferred 重放与 lifecycle retry 操作；`UsersPage` 支持带显式确认的运维用户移除，并如实展示 self-removal / sole-owner 拒绝信息；`POST /_internal_admin/api/lifecycle/retry` 对不支持的 `associationId` 输入改为返回 HTTP 400，不再保留解析后恒返 409 的死分支。
+- **独立 Review Bot scope：** `GET /_internal_admin/api/bots` 现纳入无匹配 App 的独立 `review_bots` 行，并区分 App scope 与 Review Bot scope；Admin 控制台保留 `botScope` / `botSharedAt`，经 `PATCH /_internal_admin/api/review-bots/:botId/scope` 编辑 `review_bots.scope`，同时保留 App-backed 行的 App scope 编辑。
+- **平台运行时设置上提：** `ATTEMPT_LOG_RETENTION_DAYS`（缺省 `30`，`1..365`）、`GATE_SECRETS_RETENTION_CAP`（缺省 `500`，`1..500`）与 `DEFAULT_CI_STATUS_TIMEOUT_MS`（缺省 `2500`，`500..15000`）现存于 `review_runtime_settings`，键名为 `platform.sweep.attempt_log_retention_days`、`platform.sweep.gate_secrets_retention_cap` 与 `review.ci_status.timeout_ms`，具备缺省回退、范围校验、带审计的 Admin GET/PATCH、`RuntimePage` 控件，以及 attempt 日志清理、门禁密钥清理、CI 状态超时解析与审查尝试执行中的读取者。
+- **安全清理：** 删除 4 个无用 admin i18n key（保持 EN/ZH 对称），移除失效的 `scripts/bench-app-settings.ts` 基准脚本，并移除 `/dashboard/members` SSR 死链接；未 DROP 任何 D1 表或列。

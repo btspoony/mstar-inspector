@@ -3,6 +3,7 @@ import { RECONCILE_FIELDS, type ReconcileConfig, type ReconcileLimits, type Reco
 import { SWEEP_FIELDS, type SweepConfig, type SweepField, type SweepLimits, type SweepValues } from "../../contracts/sweep-settings";
 import { REVIEW_ANSWERS, type ReviewsRunAnswer } from "../../contracts/review-answer";
 import { isByokRateBps } from "../../contracts/rp-limits";
+import type { BotMultipliersReport } from "../../contracts/bot-multipliers";
 import {
   LLM_PROXY_POLICY_FIELDS,
   parseLlmProxyPolicy,
@@ -124,6 +125,22 @@ export type CommentClaimConfig = {
   attemptsMax: number;
   outboxMin: number;
   outboxMax: number;
+  degraded: boolean;
+};
+/** The operator default review depth as the operator API reports it. */
+export type ReviewLevelConfig = {
+  /** The tier Apps without a depth of their own inherit. */
+  value: string;
+  /** The closed vocabulary, in reading order — the console never hardcodes it. */
+  levels: string[];
+  /** The stored level could not be read: `value` is the documented default. */
+  degraded: boolean;
+};
+/** The CI status timeout as the operator API reports it. */
+export type CiStatusTimeoutConfig = {
+  value: number;
+  min: number;
+  max: number;
   degraded: boolean;
 };
 /** The review-result signal sender settings as the operator API reports them. */
@@ -364,6 +381,8 @@ export type RuntimeConfig = {
   billingLowBalanceWarnPercent: BillingLowBalanceWarnConfig | null;
   checkBudgets: CheckBudgetConfig | null;
   commentClaim: CommentClaimConfig | null;
+  reviewLevel: ReviewLevelConfig | null;
+  ciStatusTimeout: CiStatusTimeoutConfig | null;
   reviewSignal: ReviewSignalConfig | null;
   sweep: SweepConfig | null;
   reconcile: ReconcileConfig | null;
@@ -571,6 +590,31 @@ function parseCommentClaim(row: Json): CommentClaimConfig | null {
     outboxMin: num(claim, "outboxMin"),
     outboxMax: num(claim, "outboxMax"),
     degraded: bool(claim, "degraded"),
+  };
+}
+function parseReviewLevel(row: Json): ReviewLevelConfig | null {
+  const raw = row.reviewLevel;
+  if (raw === undefined) return null;
+  const level = map(raw, "runtime reviewLevel");
+  const levels = level.levels;
+  if (!Array.isArray(levels) || !levels.every((entry) => typeof entry === "string")) {
+    throw new Error("admin API: runtime reviewLevel levels is not a list of strings");
+  }
+  return {
+    value: text(level, "value"),
+    levels: levels as string[],
+    degraded: bool(level, "degraded"),
+  };
+}
+function parseCiStatusTimeout(row: Json): CiStatusTimeoutConfig | null {
+  const raw = row.ciStatusTimeout;
+  if (raw === undefined) return null;
+  const group = map(raw, "runtime ciStatusTimeout");
+  return {
+    value: num(group, "value"),
+    min: num(group, "min"),
+    max: num(group, "max"),
+    degraded: bool(group, "degraded"),
   };
 }
 function parseReviewSignal(row: Json): ReviewSignalConfig | null {
@@ -829,6 +873,8 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     freeSharedBotMinGithubAgeDays: parseFreeSharedBotMinGithubAgeDays(body),
     checkBudgets: parseCheckBudgets(body),
     commentClaim: parseCommentClaim(body),
+    reviewLevel: parseReviewLevel(body),
+    ciStatusTimeout: parseCiStatusTimeout(body),
     reviewSignal: parseReviewSignal(body),
     sweep: parseSweep(body),
     reconcile: parseReconcile(body),
@@ -953,6 +999,12 @@ export async function saveReconcileSettings(values: ReconcileValues): Promise<vo
 }
 export async function saveSweepSettings(values: SweepValues): Promise<void> {
   await write("PATCH", "/runtime", { sweep: values });
+}
+export async function saveReviewLevel(value: string): Promise<void> {
+  await write("PATCH", "/runtime", { reviewLevel: { value } });
+}
+export async function saveCiStatusTimeout(value: number): Promise<void> {
+  await write("PATCH", "/runtime", { ciStatusTimeout: { value } });
 }
 function storedConcurrency(answer: unknown): number | null {
   if (typeof answer !== "object" || answer === null || !("concurrency" in answer)) return null;
@@ -1692,37 +1744,46 @@ export type BotScope = "owned" | "shared";
 export type BotRow = {
   botId: string;
   name: string;
-  githubAppId: number;
+  /** `null` on a standalone Review Bot row: the bot has no GitHub App. */
+  githubAppId: number | null;
   workspaceId: string | null;
   workspaceName: string | null;
   isOfficial: boolean;
-  scope: BotScope;
+  /** The App's own scope; `null` on a standalone Review Bot row. */
+  scope: BotScope | null;
   sharedAt: string | null;
+  /** The review bot's own scope — the standalone editing path reads it. */
+  botScope: BotScope | null;
+  botSharedAt: string | null;
   installationCount: number;
   liveTargetCount: number;
 };
+function botScopeField(row: Json, key: string): BotScope | null {
+  const value = row[key];
+  if (value === null) return null;
+  if (value !== "owned" && value !== "shared") {
+    throw new Error(`admin API: bot ${key} is not owned|shared`);
+  }
+  return value;
+}
 export async function readBots(
   request: AdminListRequest,
 ): Promise<{ bots: BotRow[]; pagination: AdminPagination }> {
   const body = map(await fetchJson(`${BASE}/bots?${listQuery(request)}`), "bots response");
-  const bots = list(body.bots, "bots").map((row): BotRow => {
-    const scope = text(row, "scope");
-    if (scope !== "owned" && scope !== "shared") {
-      throw new Error("admin API: bot scope is not owned|shared");
-    }
-    return {
-      botId: text(row, "botId"),
-      name: text(row, "name"),
-      githubAppId: num(row, "githubAppId"),
-      workspaceId: maybeText(row, "workspaceId"),
-      workspaceName: maybeText(row, "workspaceName"),
-      isOfficial: bool(row, "isOfficial"),
-      scope,
-      sharedAt: maybeText(row, "sharedAt"),
-      installationCount: num(row, "installationCount"),
-      liveTargetCount: num(row, "liveTargetCount"),
-    };
-  });
+  const bots = list(body.bots, "bots").map((row): BotRow => ({
+    botId: text(row, "botId"),
+    name: text(row, "name"),
+    githubAppId: maybeNum(row, "githubAppId"),
+    workspaceId: maybeText(row, "workspaceId"),
+    workspaceName: maybeText(row, "workspaceName"),
+    isOfficial: bool(row, "isOfficial"),
+    scope: botScopeField(row, "scope"),
+    sharedAt: maybeText(row, "sharedAt"),
+    botScope: botScopeField(row, "botScope"),
+    botSharedAt: maybeText(row, "botSharedAt"),
+    installationCount: num(row, "installationCount"),
+    liveTargetCount: num(row, "liveTargetCount"),
+  }));
   return { bots, pagination: paginationOf(body) };
 }
 /**
@@ -1731,12 +1792,30 @@ export async function readBots(
  * sends one. The caller re-reads afterwards — `sharedAt` is the server's
  * stamp, not something the console may guess.
  */
+function botScopeBody(scope: BotScope): { scope: BotScope; confirm?: true } {
+  return scope === "owned" ? { scope, confirm: true } : { scope };
+}
 export async function setBotScope(botId: string, scope: BotScope): Promise<void> {
-  await write(
-    "PATCH",
-    `/bots/${encodeURIComponent(botId)}/scope`,
-    scope === "owned" ? { scope, confirm: true } : { scope },
-  );
+  await write("PATCH", `/bots/${encodeURIComponent(botId)}/scope`, botScopeBody(scope));
+}
+/** Move a standalone Review Bot between `owned` and `shared`; unshare confirms. */
+export async function setReviewBotScope(botId: string, scope: BotScope): Promise<void> {
+  await write("PATCH", `/review-bots/${encodeURIComponent(botId)}/scope`, botScopeBody(scope));
+}
+/** The per-Bot multiplier distribution: read-only, groups ordered by multiplier. */
+export async function readBotMultipliers(): Promise<BotMultipliersReport> {
+  const body = map(await fetchJson(`${BASE}/runtime/bot-multipliers`), "bot multipliers response");
+  return {
+    groups: list(body.groups, "bot multipliers").map((group) => ({
+      multiplier: num(group, "multiplier"),
+      count: num(group, "count"),
+      bots: list(group.bots, "bot multiplier bots").map((bot) => ({
+        botId: text(bot, "botId"),
+        name: text(bot, "name"),
+        workspaceId: text(bot, "workspaceId"),
+      })),
+    })),
+  };
 }
 /** One `GET /api/usage` row: a live workspace's reviews this UTC month. */
 export type UsageRow = {
@@ -1856,6 +1935,23 @@ export async function createGrant(input: GrantInput): Promise<void> {
 }
 export async function revokeGrant(id: string): Promise<void> {
   await write("DELETE", `/support-grants/${encodeURIComponent(id)}`);
+}
+/** Remove one user account; the server refuses self-removal and live references. */
+export async function deleteUser(login: string): Promise<void> {
+  await write("DELETE", `/users/${encodeURIComponent(login)}`);
+}
+/** Replay one maintenance-deferred delivery; the server requeues it. */
+export async function replayMaintenanceDeferred(failureId: string): Promise<void> {
+  await write("POST", `/maintenance-deferred/${encodeURIComponent(failureId)}/replay`);
+}
+export type LifecycleRetryInput = {
+  scope: { appId: string; installationId: number; owner: string; repo: string; prNumber: number };
+  publicationId: string;
+  reason: string;
+};
+/** Retry one parked review publication with an audited reason. */
+export async function retryLifecycle(input: LifecycleRetryInput): Promise<void> {
+  await write("POST", "/lifecycle/retry", input);
 }
 /** One Ops control-plane credential metadata row; ciphertext is never part of the wire. */
 export type OpsKeyRow = {

@@ -1,5 +1,7 @@
 import { CHECK_NAME } from "../store/review-checks";
 import type { CiStatus } from "../../packages/shared/src/runtime";
+import type { D1Like } from "../store/types";
+import { CI_STATUS_TIMEOUT_DEFAULT_MS, getCiStatusTimeoutMs } from "../dashboard/runtime-config-store";
 
 export type { CiStatus };
 
@@ -17,15 +19,24 @@ export type CheckRunLike = {
   app?: { id?: unknown } | null;
 };
 
-export const DEFAULT_CI_STATUS_TIMEOUT_MS = 2_500;
+export const DEFAULT_CI_STATUS_TIMEOUT_MS = CI_STATUS_TIMEOUT_DEFAULT_MS;
 /** Tail margin kept after a worst-case CI timeout for base-rules fetch and budget anchoring. */
 export const CI_STATUS_BUDGET_RESERVE_MS = DEFAULT_CI_STATUS_TIMEOUT_MS;
 
-/** The prepare CI-status fetch window: the default cap, narrowed to the runner cutoff still ahead minus the tail reserve. */
-export function ciStatusTimeoutMs(runnerCutoffMs: number, now = Date.now()): number {
+/** The stored CI-status timeout, falling back to the default when absent or invalid. */
+export async function readCiStatusTimeoutMs(db: D1Like): Promise<number> {
+  return (await getCiStatusTimeoutMs(db)).timeoutMs;
+}
+
+/** The prepare CI-status fetch window: the configured cap, narrowed to the runner cutoff still ahead minus the tail reserve. */
+export function ciStatusTimeoutMs(
+  runnerCutoffMs: number,
+  now = Date.now(),
+  capMs = DEFAULT_CI_STATUS_TIMEOUT_MS,
+): number {
   const available = runnerCutoffMs - now - CI_STATUS_BUDGET_RESERVE_MS;
   if (available <= 0) return 0;
-  return Math.min(DEFAULT_CI_STATUS_TIMEOUT_MS, available);
+  return Math.min(capMs, available);
 }
 
 /**

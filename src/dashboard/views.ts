@@ -591,21 +591,16 @@ ${STYLE}
 
 function shellHeader(
   user: { login: string; name?: string },
-  adminNav = false,
   locale: Locale = "en",
   workspaceRef: string | null = null,
 ): string {
   const display = user.name ? `${user.name} (${user.login})` : user.login;
   const appsHref =
     workspaceRef === null ? "/dashboard" : `/dashboard/${escapeHtml(workspaceRef)}/apps`;
-  const members = adminNav
-    ? `<a href="/dashboard/members">${escapeHtml(t(locale, "nav.members"))}</a>`
-    : "";
   return `<header>
     <h1><a href="${appsHref}">${escapeHtml(t(locale, "nav.brand"))}</a></h1>
     <span class="user">
       <a href="${appsHref}">${escapeHtml(t(locale, "nav.apps"))}</a>
-      ${members}
       <span>${escapeHtml(t(locale, "nav.signedInAs", { name: display }))}</span>
       <a href="/dashboard/logout">${escapeHtml(t(locale, "nav.logout"))}</a>
     </span>
@@ -630,7 +625,7 @@ export function manifestStartPage(
     workspaceRef === null ? "/dashboard" : `/dashboard/${escapeHtml(workspaceRef)}/apps`;
   return page(
     t(locale, "manifest.title"),
-    `${shellHeader(user, false, locale, workspaceRef)}
+    `${shellHeader(user, locale, workspaceRef)}
   <main>
     <section class="enabled">
       <h2>${escapeHtml(t(locale, "manifest.start.heading"))}</h2>
@@ -676,7 +671,7 @@ export function manifestConfirmPage(
       });
   return page(
     t(locale, "manifest.title"),
-    `${shellHeader(user, false, locale, workspaceRef)}
+    `${shellHeader(user, locale, workspaceRef)}
   <main>
     <section class="enabled">
       <h2>${escapeHtml(t(locale, "manifest.confirm.heading"))}</h2>
@@ -732,7 +727,7 @@ export function manifestOnboardingPage(
   const dashboardHref = workspaceRef === null ? "/dashboard" : settingsBase;
   return page(
     t(locale, "manifest.onboarding.title"),
-    `${shellHeader(user, false, locale, workspaceRef)}
+    `${shellHeader(user, locale, workspaceRef)}
   <main>
     <section class="enabled">
       <h2>${escapeHtml(t(locale, "manifest.onboarding.heading"))}</h2>

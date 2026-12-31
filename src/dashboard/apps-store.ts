@@ -4296,9 +4296,9 @@ export type BotWriteOutcome =
 export type BotScopeRow = {
   id: string;
   name: string;
-  github_app_id: number;
+  github_app_id: number | null;
   workspace_id: string | null;
-  scope: BotScope;
+  scope: BotScope | null;
   shared_at: string | null;
   bot_scope: BotScope | null;
   bot_shared_at: string | null;
@@ -4341,38 +4341,53 @@ export function targetStateOf(result: { results: unknown[] } | undefined): Targe
   return row.live === 1 ? "live" : "archived";
 }
 
-const BOT_SCOPE_LIST_SELECT = `
-  SELECT b.id, b.name, b.github_app_id, w.workspace_id, b.scope, b.shared_at, b.deleted_at,
-         rb.scope AS bot_scope, rb.shared_at AS bot_shared_at,
+const BOT_SCOPE_LIST_UNION = `
+  SELECT g.id AS id, g.name AS name, g.github_app_id AS github_app_id,
+         w.workspace_id AS workspace_id, g.scope AS scope, g.shared_at AS shared_at,
+         g.deleted_at AS deleted_at, rb.scope AS bot_scope, rb.shared_at AS bot_shared_at,
          ws.name AS workspace_name,
          EXISTS (SELECT 1
                    FROM review_runtime_settings s
                    JOIN workspaces live ON live.id = s.value AND live.deleted_at IS NULL
                   WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = w.workspace_id) AS is_official,
          (SELECT COUNT(*) FROM github_app_installations i
-           WHERE i.app_id = b.id AND i.removed_at IS NULL) AS installation_count,
+           WHERE i.app_id = g.id AND i.removed_at IS NULL) AS installation_count,
          (SELECT COUNT(*) FROM review_targets t
-           WHERE t.app_id = b.id AND t.deleted_at IS NULL) AS live_target_count
-    FROM github_apps b
-    LEFT JOIN review_bots rb ON rb.id = b.id
-    LEFT JOIN app_workspaces w ON w.app_id = b.id
-    LEFT JOIN workspaces ws ON ws.id = w.workspace_id`;
+           WHERE t.app_id = g.id AND t.deleted_at IS NULL) AS live_target_count
+    FROM github_apps g
+    LEFT JOIN review_bots rb ON rb.id = g.id
+    LEFT JOIN app_workspaces w ON w.app_id = g.id
+    LEFT JOIN workspaces ws ON ws.id = w.workspace_id
+   WHERE g.deleted_at IS NULL
+  UNION ALL
+  SELECT rb.id AS id, rb.name AS name, NULL AS github_app_id,
+         rb.workspace_id AS workspace_id, NULL AS scope, NULL AS shared_at,
+         rb.deleted_at AS deleted_at, rb.scope AS bot_scope, rb.shared_at AS bot_shared_at,
+         ws.name AS workspace_name,
+         EXISTS (SELECT 1
+                   FROM review_runtime_settings s
+                   JOIN workspaces live ON live.id = s.value AND live.deleted_at IS NULL
+                  WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = rb.workspace_id) AS is_official,
+         0 AS installation_count,
+         (SELECT COUNT(*) FROM review_targets t
+           WHERE t.app_id = rb.id AND t.deleted_at IS NULL) AS live_target_count
+    FROM review_bots rb
+    LEFT JOIN workspaces ws ON ws.id = rb.workspace_id
+   WHERE rb.deleted_at IS NULL
+     AND NOT EXISTS (SELECT 1 FROM github_apps g WHERE g.id = rb.id)`;
 
 /** `instr` on the lowercased bot name, never `LIKE` (D1 pattern-complexity 500). */
 const botSearchSql = (ref: string) => `(${ref} = '' OR instr(lower(b.name), lower(${ref})) > 0)`;
 
-const BOT_SCOPE_LIST_SQL = `${BOT_SCOPE_LIST_SELECT}
-   WHERE b.deleted_at IS NULL AND ${botSearchSql("?1")}
+const BOT_SCOPE_LIST_SQL = `SELECT * FROM (${BOT_SCOPE_LIST_UNION}) b
+   WHERE ${botSearchSql("?1")}
    ORDER BY b.name, b.id
    LIMIT ?2 OFFSET ?3`;
 
 const BOT_SCOPE_COUNT_SQL = `
   SELECT COUNT(*) AS n
-    FROM github_apps b
-    LEFT JOIN review_bots rb ON rb.id = b.id
-    LEFT JOIN app_workspaces w ON w.app_id = b.id
-    LEFT JOIN workspaces ws ON ws.id = w.workspace_id
-   WHERE b.deleted_at IS NULL AND ${botSearchSql("?1")}`;
+    FROM (${BOT_SCOPE_LIST_UNION}) b
+   WHERE ${botSearchSql("?1")}`;
 
 const officialWorkspaceGuardSql = (botIdRef: string) => `EXISTS (
            SELECT 1 FROM app_workspaces w

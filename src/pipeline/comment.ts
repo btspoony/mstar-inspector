@@ -60,7 +60,7 @@ import {
   REVIEW_MARKER_RE,
 } from "./review-markers";
 import { classifyGithubRateLimit } from "../contracts/failure-stages";
-import { DEFAULT_CI_STATUS_TIMEOUT_MS, fetchCiStatus, type CiStatus } from "./ci-status";
+import { DEFAULT_CI_STATUS_TIMEOUT_MS, fetchCiStatus, readCiStatusTimeoutMs, type CiStatus } from "./ci-status";
 
 export type { ListDiscussionInput };
 export type { DiscoveryResult, ResolveOutcome };
@@ -3124,7 +3124,11 @@ export function createReviewCommenter(env: CommenterEnv, options?: ReviewComment
       return listDiscussionWithOctokit(octokit as unknown as GraphqlOctokit, input);
     },
     async getCiStatus(input) {
-      const timeoutMs = input.timeoutMs ?? DEFAULT_CI_STATUS_TIMEOUT_MS;
+      const timeoutMs =
+        input.timeoutMs ??
+        (options?.db === undefined
+          ? DEFAULT_CI_STATUS_TIMEOUT_MS
+          : await readCiStatusTimeoutMs(options.db));
       if (timeoutMs <= 0) return "none";
       const { promise: timeout, resolve } = Promise.withResolvers<CiStatus>();
       const timer = setTimeout(() => resolve("none"), timeoutMs);

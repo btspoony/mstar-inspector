@@ -21,6 +21,8 @@ import {
   CHECK_PROGRESS_MIN_MS,
   CHECK_UPDATE_MAX,
   CHECK_UPDATE_MIN,
+  CI_STATUS_TIMEOUT_MAX_MS,
+  CI_STATUS_TIMEOUT_MIN_MS,
   COMMENT_CLAIM_ATTEMPTS_MAX,
   COMMENT_CLAIM_ATTEMPTS_MIN,
   COMMENT_CLAIM_OUTBOX_MAX,
@@ -73,6 +75,7 @@ import {
   parseBillingPastDueGrace,
   parseCheckBudgets,
   parseCheckProgress,
+  parseCiStatusTimeout,
   parseCommentClaimSettings,
   parseDefaultReviewLevel,
   parseDrainCushion,
@@ -104,6 +107,7 @@ import {
   setBillingPastDueGrace,
   setCheckBudgets,
   setCheckProgressIntervalMs,
+  setCiStatusTimeoutMs,
   setCommentClaimSettings,
   setDefaultReviewLevel,
   setDrainCushion,
@@ -422,6 +426,7 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   const claim = parseCommentClaimSettings(settings);
   const signal = parseReviewSignalSettings(settings);
   const sweep = parseSweepSettings(settings);
+  const ciStatusTimeout = parseCiStatusTimeout(settings);
   const reconcile = parseReconcileSettings(settings);
   const level = parseDefaultReviewLevel(settings);
   const recheck = parseRecheckAssignmentMaxBytes(settings);
@@ -547,6 +552,12 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       limits: SWEEP_LIMITS,
       degraded: sweep.issue !== null,
       invalid: sweep.issue?.kind === "invalid_rows" ? sweep.issue.fields : [],
+    },
+    ciStatusTimeout: {
+      value: ciStatusTimeout.timeoutMs,
+      min: CI_STATUS_TIMEOUT_MIN_MS,
+      max: CI_STATUS_TIMEOUT_MAX_MS,
+      degraded: ciStatusTimeout.degraded,
     },
     reviewLevel: { value: level.value, levels: REVIEW_LEVELS, degraded: level.degraded },
     recheckAssignment: {
@@ -711,6 +722,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   let rawClaim: unknown;
   let rawSignal: unknown;
   let rawSweep: unknown;
+  let rawCiStatusTimeout: unknown;
   let rawReconcile: unknown;
   let rawLevel: unknown;
   let rawRecheck: unknown;
@@ -741,6 +753,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       commentClaim?: unknown;
       reviewSignal?: unknown;
       sweep?: unknown;
+      ciStatusTimeout?: unknown;
       reconcile?: unknown;
       reviewLevel?: unknown;
       recheckAssignment?: unknown;
@@ -770,6 +783,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     rawClaim = body.commentClaim;
     rawSignal = body.reviewSignal;
     rawSweep = body.sweep;
+    rawCiStatusTimeout = body.ciStatusTimeout;
     rawReconcile = body.reconcile;
     rawLevel = body.reviewLevel;
     rawRecheck = body.recheckAssignment;
@@ -811,6 +825,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       rawClaim,
       rawSignal,
       rawSweep,
+      rawCiStatusTimeout,
       rawReconcile,
       rawLevel,
       rawRecheck,
@@ -836,7 +851,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     return c.json(
       {
         error:
-          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | freeSharedBotAllowed | freeSharedBotMinGithubAgeDays | llmProxyEnabled | billingPastDueGraceHours | billingLowBalanceWarnPercent | llmProxyPolicy | publicOrigin | gateSecretsRetentionHours",
+          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | ciStatusTimeout | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | freeSharedBotAllowed | freeSharedBotMinGithubAgeDays | llmProxyEnabled | billingPastDueGraceHours | billingLowBalanceWarnPercent | llmProxyPolicy | publicOrigin | gateSecretsRetentionHours",
       },
       400,
     );
@@ -968,6 +983,38 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   if (rawSweep !== undefined) {
     try {
       return c.json({ sweep: await setSweepSettings(db, rawSweep, login) });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawCiStatusTimeout !== undefined) {
+    const group =
+      typeof rawCiStatusTimeout === "object" &&
+      rawCiStatusTimeout !== null &&
+      !Array.isArray(rawCiStatusTimeout)
+        ? (rawCiStatusTimeout as Record<string, unknown>)
+        : null;
+    const value =
+      group !== null && Object.keys(group).length === 1 && "value" in group ? group.value : undefined;
+    if (typeof value !== "number") {
+      return c.json(
+        {
+          error: `body must be { ciStatusTimeout: { value: <integer in ${CI_STATUS_TIMEOUT_MIN_MS}..${CI_STATUS_TIMEOUT_MAX_MS}> } }`,
+        },
+        400,
+      );
+    }
+    try {
+      const saved = await setCiStatusTimeoutMs(db, value, login);
+      return c.json({
+        ciStatusTimeout: {
+          value: saved,
+          min: CI_STATUS_TIMEOUT_MIN_MS,
+          max: CI_STATUS_TIMEOUT_MAX_MS,
+          degraded: false,
+        },
+      });
     } catch (error) {
       if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
       throw error;
@@ -2044,8 +2091,7 @@ async function replayMaintenanceDeferred(c: AdminContext): Promise<Response> {
 /** The scope/work identity one operator retry addresses (validated once). */
 type LifecycleRetryRequest = {
   scope: { appId: string; installationId: number; owner: string; repo: string; prNumber: number };
-  publicationId?: string;
-  associationId?: string;
+  publicationId: string;
   reason: string;
 };
 
@@ -2063,22 +2109,19 @@ function parseLifecycleRetry(raw: unknown): LifecycleRetryRequest | null {
   if (typeof prNumber !== "number" || !Number.isSafeInteger(prNumber)) return null;
   if (typeof value.reason !== "string" || value.reason.trim().length === 0) return null;
   const publicationId = typeof value.publicationId === "string" && value.publicationId.length > 0 ? value.publicationId : undefined;
-  const associationId = typeof value.associationId === "string" && value.associationId.length > 0 ? value.associationId : undefined;
-  if ((publicationId === undefined) === (associationId === undefined)) return null;
+  if (publicationId === undefined || value.associationId !== undefined) return null;
   return {
     scope: { appId, installationId, owner, repo, prNumber },
-    ...(publicationId === undefined ? {} : { publicationId }),
-    ...(associationId === undefined ? {} : { associationId }),
+    publicationId,
     reason: value.reason.trim(),
   };
 }
 
 /**
- * Operator retry of ONE parked review work row (publication or resolution
- * association). The operator session login is the audited actor and the reason
- * is required; the store writes its append-only audit in the same transaction,
- * and a refused transition (terminal phase, live lease, unknown row) changes
- * nothing.
+ * Operator retry of ONE parked review publication row. The operator session
+ * login is the audited actor and the reason is required; the store writes its
+ * append-only audit in the same transaction, and a refused transition
+ * (terminal phase, live lease, unknown row) changes nothing.
  */
 async function retryLifecycleWork(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
@@ -2092,16 +2135,11 @@ async function retryLifecycleWork(c: AdminContext): Promise<Response> {
   }
   const request = parseLifecycleRetry(parsed);
   if (request === null) return c.json({ error: "invalid_retry_request" }, 400);
-  if (request.associationId !== undefined) {
-    // A resolution-association retry has no operator audit trail yet, so this
-    // console refuses it instead of performing an unaudited lifecycle reset.
-    return c.json({ error: "retry_audit_unavailable" }, 409);
-  }
   const retried = await retryLifecycleRow(db, {
     scope: request.scope,
     nowMs: Date.now(),
     operator: { actor: login, reason: request.reason },
-    publicationId: request.publicationId!,
+    publicationId: request.publicationId,
   });
   if (!retried) return c.json({ error: "retry_refused" }, 409);
   return c.json({ retried: true });

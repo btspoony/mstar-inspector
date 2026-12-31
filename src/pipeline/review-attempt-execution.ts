@@ -276,7 +276,7 @@ import {
   type PrContext,
 } from "../../packages/shared/src/report-wire";
 import { isCiStatus, type CiStatus } from "../../packages/shared/src/runtime";
-import { ciStatusTimeoutMs } from "./ci-status";
+import { ciStatusTimeoutMs, readCiStatusTimeoutMs } from "./ci-status";
 import {
   FAILURE_SUMMARIES,
   isAutoRefundFailureCode,
@@ -5650,7 +5650,8 @@ async function preparePhase(
     caCertPath,
   );
   let ciStatus: CiStatus = "none";
-  const ciBudgetMs = ciStatusTimeoutMs(roundBudget.runnerCutoffMs);
+  const ciStatusCapMs = await readCiStatusTimeoutMs(deps.env.DB);
+  const ciBudgetMs = ciStatusTimeoutMs(roundBudget.runnerCutoffMs, Date.now(), ciStatusCapMs);
   if (ciBudgetMs > 0) {
     try {
       ciStatus =

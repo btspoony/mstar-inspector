@@ -2355,6 +2355,8 @@ const SWEEP_RULES = {
   pullRequestRetentionDays: { key: "platform.sweep.pull_request_retention_days", fallback: 90, min: 1, max: 365 },
   pullRequestRetentionCap: { key: "platform.sweep.pull_request_retention_cap", fallback: 500, min: 1, max: 500 },
   inflightPruneCap: { key: "platform.sweep.inflight_prune_cap", fallback: 100, min: 1, max: 500 },
+  attemptLogRetentionDays: { key: "platform.sweep.attempt_log_retention_days", fallback: 30, min: 1, max: 365 },
+  gateSecretsRetentionCap: { key: "platform.sweep.gate_secrets_retention_cap", fallback: 500, min: 1, max: 500 },
 } satisfies Record<SweepField, { key: string; fallback: number; min: number; max: number }>;
 
 export const SWEEP_LIMITS = Object.fromEntries(
@@ -3122,6 +3124,83 @@ export async function setGateSecretsRetentionHours(
       .bind(GATE_SECRETS_RETENTION_HOURS_KEY, String(hours), now, actor),
   ]);
   return hours;
+}
+
+/** PK of the operator CI-status fetch timeout row. */
+export const CI_STATUS_TIMEOUT_KEY = "review.ci_status.timeout_ms";
+/** Absent row: the 2.5 s prepare CI-status fetch window. */
+export const CI_STATUS_TIMEOUT_DEFAULT_MS = 2_500;
+/** Range of a stored timeout: 500 ms floor, 15 s ceiling. */
+export const CI_STATUS_TIMEOUT_MIN_MS = 500;
+export const CI_STATUS_TIMEOUT_MAX_MS = 15_000;
+
+/** The CI-status timeout and whether the stored row could be trusted. */
+export type CiStatusTimeoutRead = { timeoutMs: number; degraded: boolean; reason?: DegradedReason };
+
+/** The CI-status timeout parsed from one settings read. */
+export function parseCiStatusTimeout(settings: RuntimeSettings | null): CiStatusTimeoutRead {
+  if (settings === null) {
+    return { timeoutMs: CI_STATUS_TIMEOUT_DEFAULT_MS, degraded: true, reason: "read-failed" };
+  }
+  if (!settings.has(CI_STATUS_TIMEOUT_KEY)) {
+    return { timeoutMs: CI_STATUS_TIMEOUT_DEFAULT_MS, degraded: false };
+  }
+  const value = settings.get(CI_STATUS_TIMEOUT_KEY);
+  if (value === undefined) {
+    return { timeoutMs: CI_STATUS_TIMEOUT_DEFAULT_MS, degraded: true, reason: "malformed" };
+  }
+  const parsed = parseInRange(value, CI_STATUS_TIMEOUT_MIN_MS, CI_STATUS_TIMEOUT_MAX_MS);
+  if (parsed === undefined || Number.isNaN(parsed)) {
+    return { timeoutMs: CI_STATUS_TIMEOUT_DEFAULT_MS, degraded: true, reason: "untrusted" };
+  }
+  return { timeoutMs: parsed, degraded: false };
+}
+
+/** The CI-status timeout on its own. */
+export async function getCiStatusTimeoutMs(db: SettingReadD1): Promise<CiStatusTimeoutRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(CI_STATUS_TIMEOUT_KEY)
+      .first<RuntimeSettingRow>();
+    return parseCiStatusTimeout(singleSetting(CI_STATUS_TIMEOUT_KEY, row));
+  } catch {
+    return parseCiStatusTimeout(null);
+  }
+}
+
+export const CI_STATUS_TIMEOUT_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.ci_status_timeout_ms.set', 'runtime', ?3,
+          json_object('before', ${storedBudgetSql("?5", "NULL", CI_STATUS_TIMEOUT_MIN_MS, CI_STATUS_TIMEOUT_MAX_MS)},
+                      'after', ?4),
+          ?6)`;
+
+/**
+ * Set the CI-status timeout. A value outside its range refuses the write
+ * (`invalid_value`) with no row and no audit entry; an accepted value is
+ * audited with the actor in ONE batch and returned.
+ */
+export async function setCiStatusTimeoutMs(
+  db: DashboardD1,
+  value: number,
+  actor: string,
+): Promise<number> {
+  if (!isIntegerIn(value, CI_STATUS_TIMEOUT_MIN_MS, CI_STATUS_TIMEOUT_MAX_MS)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `ciStatusTimeout must be an integer in ${CI_STATUS_TIMEOUT_MIN_MS}..${CI_STATUS_TIMEOUT_MAX_MS}`,
+    );
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(CI_STATUS_TIMEOUT_AUDIT_SQL)
+      .bind(crypto.randomUUID(), actor, CI_STATUS_TIMEOUT_KEY, value, CI_STATUS_TIMEOUT_KEY, now),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(CI_STATUS_TIMEOUT_KEY, String(value), now, actor),
+  ]);
+  return value;
 }
 
 /** PK of the low-balance warning threshold: used plus reserved share percentage. */

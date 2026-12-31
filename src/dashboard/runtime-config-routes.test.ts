@@ -172,6 +172,8 @@ const DEFAULT_SWEEP = {
     pullRequestRetentionDays: 90,
     pullRequestRetentionCap: 500,
     inflightPruneCap: 100,
+    attemptLogRetentionDays: 30,
+    gateSecretsRetentionCap: 500,
   },
   limits: SWEEP_LIMITS,
   degraded: false,
@@ -188,6 +190,8 @@ const SWEEP_OVERRIDES = {
   pullRequestRetentionDays: 45,
   pullRequestRetentionCap: 150,
   inflightPruneCap: 25,
+  attemptLogRetentionDays: 14,
+  gateSecretsRetentionCap: 250,
 };
 
 function storedBudgets(db: TestD1): Record<string, string> {
@@ -487,6 +491,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       commentClaim: DEFAULT_COMMENT_CLAIM,
       reviewSignal: DEFAULT_REVIEW_SIGNAL,
       sweep: DEFAULT_SWEEP,
+      ciStatusTimeout: { value: 2_500, min: 500, max: 15_000, degraded: false },
       reconcile: { values: RECONCILE_DEFAULTS, limits: RECONCILE_LIMITS, degraded: false },
       reviewLevel: DEFAULT_REVIEW_LEVEL,
       recheckAssignment: DEFAULT_RECHECK_ASSIGNMENT,
@@ -529,6 +534,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       commentClaim: DEFAULT_COMMENT_CLAIM,
       reviewSignal: DEFAULT_REVIEW_SIGNAL,
       sweep: DEFAULT_SWEEP,
+      ciStatusTimeout: { value: 2_500, min: 500, max: 15_000, degraded: false },
       reconcile: { values: RECONCILE_DEFAULTS, limits: RECONCILE_LIMITS, degraded: false },
       reviewLevel: DEFAULT_REVIEW_LEVEL,
       recheckAssignment: DEFAULT_RECHECK_ASSIGNMENT,
@@ -1191,6 +1197,8 @@ describe("PATCH /_internal_admin/api/runtime sweep", () => {
       "platform.sweep.pull_request_retention_days": "45",
       "platform.sweep.pull_request_retention_cap": "150",
       "platform.sweep.inflight_prune_cap": "25",
+      "platform.sweep.attempt_log_retention_days": "14",
+      "platform.sweep.gate_secrets_retention_cap": "250",
     });
     const rows = db.raw.query(
       "SELECT actor_login, detail_json FROM platform_audit_events WHERE action = 'platform.sweep.set' ORDER BY rowid",
@@ -1233,9 +1241,18 @@ describe("PATCH /_internal_admin/api/runtime sweep", () => {
       { sweep: { ...SWEEP_OVERRIDES, pullRequestRetentionCap: 501 } },
       { sweep: { ...SWEEP_OVERRIDES, inflightPruneCap: 0 } },
       { sweep: { ...SWEEP_OVERRIDES, inflightPruneCap: 501 } },
+      { sweep: { ...SWEEP_OVERRIDES, attemptLogRetentionDays: 0 } },
+      { sweep: { ...SWEEP_OVERRIDES, attemptLogRetentionDays: 366 } },
+      { sweep: { ...SWEEP_OVERRIDES, gateSecretsRetentionCap: 0 } },
+      { sweep: { ...SWEEP_OVERRIDES, gateSecretsRetentionCap: 501 } },
       { sweep: { ...SWEEP_OVERRIDES, windowHours: "12" } },
       { sweep: { ...SWEEP_OVERRIDES, webhookTimeoutMs: 1_200.5 } },
       { sweep: { windowHours: 6 } },
+      { ciStatusTimeout: 3_000 },
+      { ciStatusTimeout: { value: 499 } },
+      { ciStatusTimeout: { value: 15_001 } },
+      { ciStatusTimeout: { value: "3000" } },
+      { ciStatusTimeout: { value: 3_000 }, sweep: SWEEP_OVERRIDES },
       { sweep: SWEEP_OVERRIDES, concurrency: 8 },
     ]) {
       expect((await runtimeApi(db, { method: "PATCH", body: JSON.stringify(input) })).status).toBe(400);

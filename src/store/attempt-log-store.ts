@@ -910,9 +910,33 @@ export async function readDeliveryEvents(
   return readBoundedEvents(db, "delivery_key = ?", [deliveryKey]);
 }
 
+const ATTEMPT_LOG_RETENTION_KEY = "platform.sweep.attempt_log_retention_days";
+const ATTEMPT_LOG_RETENTION_MIN_DAYS = 1;
+const ATTEMPT_LOG_RETENTION_MAX_DAYS = 365;
+
+async function readAttemptLogRetentionDays(db: D1Like): Promise<number> {
+  try {
+    const row = await db
+      .prepare("SELECT value FROM review_runtime_settings WHERE key = ?1")
+      .bind(ATTEMPT_LOG_RETENTION_KEY)
+      .first<{ value?: unknown }>();
+    if (row === null) return ATTEMPT_LOG_RETENTION_DAYS;
+    const stored = row.value;
+    const parsed = typeof stored === "number" ? stored : typeof stored === "string" ? Number(stored) : Number.NaN;
+    return Number.isInteger(parsed) &&
+      parsed >= ATTEMPT_LOG_RETENTION_MIN_DAYS &&
+      parsed <= ATTEMPT_LOG_RETENTION_MAX_DAYS
+      ? parsed
+      : ATTEMPT_LOG_RETENTION_DAYS;
+  } catch {
+    return ATTEMPT_LOG_RETENTION_DAYS;
+  }
+}
+
 /** The cron lane's only bound on table growth: one batch of expired rows per pass. */
 export async function pruneAttemptEvents(db: D1Like, nowMs: number): Promise<number> {
-  const cutoff = nowMs - ATTEMPT_LOG_RETENTION_DAYS * DAY_MS;
+  const retentionDays = await readAttemptLogRetentionDays(db);
+  const cutoff = nowMs - retentionDays * DAY_MS;
   const deleted = await db
     .prepare(
       `DELETE FROM review_attempt_events
