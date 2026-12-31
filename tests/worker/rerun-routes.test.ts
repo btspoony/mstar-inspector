@@ -6,7 +6,7 @@ import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import {
   NO_REVIEW_BOT_SKIP_REASON,
   QUOTA_PLAN_SKIP_REASON,
-  SHARED_BOT_ENTITLEMENT_SKIP_REASON,
+  SHARED_BOT_ACCOUNT_AGE_UNVERIFIED_SKIP_REASON,
 } from "../../src/contracts/failure-stages";
 import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "../store/helpers";
 import { withSpaAssets } from "../helpers/spa";
@@ -473,7 +473,7 @@ describe("dashboard rerun POST routes", () => {
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({
       status: "refused",
-      reason: SHARED_BOT_ENTITLEMENT_SKIP_REASON,
+      reason: SHARED_BOT_ACCOUNT_AGE_UNVERIFIED_SKIP_REASON,
     });
     expect(sent).toHaveLength(0);
     expect(claims(db)).toHaveLength(0);

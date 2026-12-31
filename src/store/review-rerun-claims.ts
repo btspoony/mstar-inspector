@@ -58,6 +58,10 @@ export type ReviewRerunClaimRow = {
 export type ReconcileOrphanedManualRerunClaimsInput = {
   nowMs: number;
   limit?: number;
+  /** Absolute wall-clock deadline (ms); unexamined claims stay active for the next pass. */
+  deadlineMs?: number;
+  /** Injectable wall clock for tests; defaults to `Date.now`. */
+  clockMs?: () => number;
 };
 
 export type ReconcileOrphanedManualRerunClaimsSummary = {
@@ -176,6 +180,7 @@ export async function findReviewRerunClaim(
 }
 
 const DEFAULT_RECONCILE_LIMIT = 50;
+const MAX_RECONCILE_LIMIT = 50;
 
 const LIST_ACTIVE_CLAIMS_SQL = `
 SELECT id, app_id AS appId, target_id AS targetId, workspace_id AS workspaceId,
@@ -183,7 +188,7 @@ SELECT id, app_id AS appId, target_id AS targetId, workspace_id AS workspaceId,
        head_sha AS headSha, state, requested_by AS requestedBy,
        created_ms AS createdMs, updated_ms AS updatedMs, expires_ms AS expiresMs
   FROM review_rerun_claims
- WHERE state = 'active'
+ WHERE state = 'active' AND created_ms <= ?2
  ORDER BY created_ms ASC, id ASC
  LIMIT ?1
 `;
@@ -289,24 +294,34 @@ async function claimTerminalState(
 /**
  * Deterministically release active manual rerun claims whose terminal outcome
  * is already recorded in D1 (or whose TTL has passed). Bounded by `limit`
- * (default 50), ordered by creation time then id.
+ * (default and cap 50), ordered by creation time then id; `deadlineMs` stops
+ * the pass before any further claim (or the initial read) once wall-clock
+ * time is spent. Claims not reached stay active for the next pass.
  */
 export async function reconcileOrphanedManualRerunClaims(
   db: D1Like,
   input: ReconcileOrphanedManualRerunClaimsInput,
 ): Promise<ReconcileOrphanedManualRerunClaimsSummary> {
-  const limit = input.limit ?? DEFAULT_RECONCILE_LIMIT;
-  if (!Number.isFinite(limit) || limit <= 0) return { examined: 0, released: 0 };
+  const requested = input.limit ?? DEFAULT_RECONCILE_LIMIT;
+  if (!Number.isFinite(requested) || requested <= 0) return { examined: 0, released: 0 };
+  const limit = Math.min(Math.floor(requested), MAX_RECONCILE_LIMIT);
+  const clockMs = input.clockMs ?? Date.now;
+  if (input.deadlineMs !== undefined && clockMs() >= input.deadlineMs) {
+    return { examined: 0, released: 0 };
+  }
   const { results: claims } = await db
     .prepare(LIST_ACTIVE_CLAIMS_SQL)
-    .bind(Math.floor(limit))
+    .bind(limit, input.nowMs)
     .all<ReviewRerunClaimRow>();
   const nowIso = new Date(input.nowMs).toISOString();
+  let examined = 0;
   let released = 0;
   for (const claim of claims) {
+    if (input.deadlineMs !== undefined && clockMs() >= input.deadlineMs) break;
+    examined += 1;
     const state = await claimTerminalState(db, claim, input.nowMs, nowIso);
     if (state === null) continue;
     if (await releaseManualRerunClaim(db, { id: claim.id, state, nowMs: input.nowMs })) released += 1;
   }
-  return { examined: claims.length, released };
+  return { examined, released };
 }

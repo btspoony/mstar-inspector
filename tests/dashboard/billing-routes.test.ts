@@ -573,6 +573,36 @@ describe("GET /dashboard/<ref>/api/billing/catalog", () => {
     });
   });
 
+  test("a degraded Free shared-bot read appends no immutable catalog version", async () => {
+    const db = fixture();
+    await publishPlan(db, "free");
+    await publishPlan(db, "pro", 2900);
+    // An untrusted stored switch value degrades the read to its default (true).
+    seed(
+      db,
+      `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+       VALUES ('platform.free_shared_bot_allowed', 'yes', ?, NULL)`,
+      TS,
+    );
+
+    const res = await call(db, "/ws-acme/api/billing/catalog", {
+      login: "frank",
+      env: commandEnv(),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      plans: Array<{ id: string; sharedBotAllowed: boolean }>;
+    };
+    expect(Object.fromEntries(body.plans.map((plan) => [plan.id, plan.sharedBotAllowed]))).toEqual({
+      free: true,
+      pro: true,
+    });
+    const rows = db.raw
+      .query("SELECT shared_bot_allowed FROM billing_catalog_versions WHERE plan_id = 'free' ORDER BY effective_from")
+      .all();
+    expect(rows).toEqual([{ shared_bot_allowed: 0 }]);
+  });
+
   test("an unconfigured handoff gateway answers 503 for the catalog", async () => {
     const db = fixture();
     await publishPlan(db, "free");

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, seedBot, mapAppToDefaultWorkspace } from "../store/helpers";
-import { resolvePlatformApp, setAppScope, setReviewBotScope } from "../../src/dashboard/apps-store";
+import { resolveDefaultApp, setAppScope, setReviewBotScope } from "../../src/dashboard/apps-store";
 import type { TestD1 } from "../store/helpers";
 
 /**
@@ -14,6 +14,10 @@ import type { TestD1 } from "../store/helpers";
 
 const WS = "default";
 const NOW = "2026-02-01T00:00:00.000Z";
+
+async function resolvedPlatformApp(db: TestD1) {
+  return (await resolveDefaultApp(db, WS, "saas")).platform?.app ?? null;
+}
 const LATER = "2026-02-02T00:00:00.000Z";
 const OFFICIAL_KEY = "platform.official_workspace_id";
 
@@ -140,7 +144,7 @@ describe("the App share switch (github_apps.scope)", () => {
     await seedPair(db, "app-second", 7112);
     seedOfficialWorkspace(db, WS);
     expect(workspaceDefaultAppId(db, WS)).toBeNull();
-    expect(await resolvePlatformApp(db)).toBeNull();
+    expect(await resolvedPlatformApp(db)).toBeNull();
 
     const first = await setAppScope(db, {
       appId: "app-first",
@@ -150,7 +154,7 @@ describe("the App share switch (github_apps.scope)", () => {
     });
     expect(first).toEqual({ outcome: "ok", scope: "shared", sharedAt: NOW });
     expect(workspaceDefaultAppId(db, WS)).toBe("app-first");
-    expect((await resolvePlatformApp(db))?.id).toBe("app-first");
+    expect((await resolvedPlatformApp(db))?.id).toBe("app-first");
 
     // Sharing a second active App keeps the existing valid platform default intact.
     const second = await setAppScope(db, {
@@ -161,7 +165,7 @@ describe("the App share switch (github_apps.scope)", () => {
     });
     expect(second).toEqual({ outcome: "ok", scope: "shared", sharedAt: LATER });
     expect(workspaceDefaultAppId(db, WS)).toBe("app-first");
-    expect((await resolvePlatformApp(db))?.id).toBe("app-first");
+    expect((await resolvedPlatformApp(db))?.id).toBe("app-first");
   });
 
   test("sharing an active App replaces a stale default_app_id, while a disabled App never seeds it", async () => {
@@ -183,7 +187,7 @@ describe("the App share switch (github_apps.scope)", () => {
     });
     expect(disabled).toEqual({ outcome: "ok", scope: "shared", sharedAt: NOW });
     expect(workspaceDefaultAppId(db, WS)).toBe("app-stale");
-    expect(await resolvePlatformApp(db)).toBeNull();
+    expect(await resolvedPlatformApp(db)).toBeNull();
 
     // Sharing an active App replaces the stale reference atomically.
     const live = await setAppScope(db, {
@@ -194,7 +198,7 @@ describe("the App share switch (github_apps.scope)", () => {
     });
     expect(live).toEqual({ outcome: "ok", scope: "shared", sharedAt: LATER });
     expect(workspaceDefaultAppId(db, WS)).toBe("app-live");
-    expect((await resolvePlatformApp(db))?.id).toBe("app-live");
+    expect((await resolvedPlatformApp(db))?.id).toBe("app-live");
   });
 });
 

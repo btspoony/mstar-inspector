@@ -60,12 +60,14 @@ import {
 } from "../store/review-input-store";
 import { planReviewInputManifest } from "../store/review-input-manifest";
 import {
+  reclassifyFailureStatement,
   settlementFailureRowStatement,
   type FailureStage,
   type FailureStore,
   type ReviewFailureInput,
 } from "../store/failure-store";
 import { terminalSettlementStatements } from "../store/token-usage-store";
+import { readRecordedFailureCode, refundPlatformFaultExecution } from "../store/billing-refund";
 import {
   hasUsageEventForAttempt,
   hasUsageEventForExecutionToken,
@@ -277,6 +279,7 @@ import { isCiStatus, type CiStatus } from "../../packages/shared/src/runtime";
 import { ciStatusTimeoutMs } from "./ci-status";
 import {
   FAILURE_SUMMARIES,
+  isAutoRefundFailureCode,
   REVIEW_HALT_CODES,
   type FailureCode,
 } from "../contracts/failure-codes";
@@ -7015,6 +7018,7 @@ async function collectPhase(
         fields,
         degradedOutcome.publicationClosed ? ["publication"] : [],
       );
+      await refundRecordedPlatformFault(deps, attemptId);
     } else {
       await check?.terminalize(degradedOutcome.publicationId, "publication-unknown");
       if (degradedOutcome.phase === "confirmed") {
@@ -7028,8 +7032,24 @@ async function collectPhase(
           });
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
-          deps.log.warn(fields, `degraded row reclassify failed (the row keeps its pre-publish summary): ${detail}`);
+          deps.log.warn(fields, `degraded row reclassify failed (falling back to the non-refund message): ${detail}`);
           emitStoreFault(deps, attemptId, "review_failures", "write", detail, progress.secretValues);
+          try {
+            await reclassifyFailureStatement(deps.env.DB as unknown as D1Like, {
+              id: `${attemptId}:parse`,
+              code: "review.output.degraded_published",
+              message: FAILURE_SUMMARIES["review.output.degraded_published"],
+            }).run();
+          } catch (fallbackErr) {
+            const fallbackDetail = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+            // One store-fault record is kept for the failure-store reclassify
+            // fault; a fallback refusal is logged here without emitting a
+            // second record for the same write.
+            deps.log.warn(
+              fields,
+              `degraded row fallback message update failed (the row keeps its pre-publish summary): ${fallbackDetail}`,
+            );
+          }
         }
       }
     }
@@ -9830,6 +9850,13 @@ export type SettlementConclusion = {
   failureRowInserted?: boolean;
 };
 
+async function refundRecordedPlatformFault(deps: ProcessDeps, attemptId: string): Promise<void> {
+  const db = deps.env.DB as unknown as D1Like;
+  const code = await readRecordedFailureCode(db, attemptId);
+  if (!isAutoRefundFailureCode(code)) return;
+  await refundPlatformFaultExecution(db, { attemptId, failureCode: code });
+}
+
 export async function settleAttemptFailure(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -10426,6 +10453,7 @@ async function settleAttemptFailureCore(
       return done({ kind: "unknown" });
     }
     await recordUnresolvedHeadDebt(deps, ref, failure);
+    await refundRecordedPlatformFault(deps, attemptId);
     await check?.terminalize(null, "budget-exhausted", undefined, budgetOutcome);
     await markSettled(["failure-row"]);
     await releaseManualRerunClaimForPayload(deps.env.DB, payload, "failed", deps.log);
@@ -10537,6 +10565,9 @@ async function settleAttemptFailureCore(
       durableOutcome = landed.inserted;
       failureRowInserted = landed.inserted;
       if (!landed.inserted) {
+        // A pre-existing row may still owe its idempotent refund; a row that
+        // never landed has no settled code and the lookup is a no-op.
+        await refundRecordedPlatformFault(deps, attemptId);
         // The guard lost: no failure effect, no Check conclusion, no release.
         return { outcome: { kind: "unknown" }, errorClass: sanitizedErrorClass ?? null, failureRowInserted: false };
       }
@@ -10589,6 +10620,9 @@ async function settleAttemptFailureCore(
     return done({ kind: "unknown" });
   }
   await recordUnresolvedHeadDebt(deps, ref, failure);
+  if (durableOutcome) {
+    await refundRecordedPlatformFault(deps, attemptId);
+  }
   // The Check carries the PUBLISHABLE half — phase, stage, class, attempt —
   // never the runner-controlled message body the row keeps for the operator.
   const failureDetail =

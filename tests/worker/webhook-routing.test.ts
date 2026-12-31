@@ -9,9 +9,13 @@ import {
   ENTITLEMENT_UNREADABLE_SKIP_REASON,
   QUOTA_PLAN_SKIP_REASON,
   QUOTA_STAGE,
+  SHARED_BOT_ACCOUNT_AGE_UNVERIFIED_SKIP_REASON,
+  SHARED_BOT_ACCOUNT_TOO_NEW_SKIP_REASON,
   SHARED_BOT_ENTITLEMENT_SKIP_REASON,
   SHARED_BOT_ENTITLEMENT_STAGE,
+  SHARED_BOT_PLATFORM_DISABLED_SKIP_REASON,
 } from "../../src/contracts/failure-stages";
+import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import { quotaMonth } from "../../src/store/quota-store";
 import {
   CHECK_SUMMARIES,
@@ -520,7 +524,78 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     expect(failures).toHaveLength(1);
     expect(failures[0]!.stage).toBe(SHARED_BOT_ENTITLEMENT_STAGE);
     expect(failures[0]!.target_id).toBe(appRow.targetId);
-    expect(failures[0]!.error).toBe(CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_ENTITLEMENT_SKIP_REASON));
+    expect(failures[0]!.error).toBe(
+      CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_ACCOUNT_AGE_UNVERIFIED_SKIP_REASON),
+    );
+  });
+
+  test("saas: a Free age-gated shared bot records the real account-age failure code and message", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", scope: "shared" });
+    await mountExternalSharedBot(db, appRow.id, "default");
+    await createUser(db, { login: "free-owner", role: "member" });
+    db.raw
+      .prepare("UPDATE users SET github_created_at = ? WHERE github_login = 'free-owner'")
+      .run(new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString());
+    seedDefaultMemberships(db, { "free-owner": "owner" });
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never, DEPLOYMENT_MODE: "saas" });
+    const body = JSON.stringify(PR_PAYLOAD);
+
+    const res = await postWebhook(
+      "/webhook/default/app-x",
+      body,
+      { "x-hub-signature-256": await signatureFor("secret-x", body), "x-github-event": "pull_request" },
+      env,
+    );
+
+    expect(res.status).toBe(200);
+    expect(sent).toHaveLength(0);
+    const failure = db.raw
+      .query("SELECT stage, error_code, error, message FROM review_failures ORDER BY rowid")
+      .get() as { stage: string; error_code: string; error: string; message: string };
+    expect(failure.stage).toBe(SHARED_BOT_ENTITLEMENT_STAGE);
+    expect(failure.error_code).toBe("review.delivery.shared_bot_account_age");
+    expect(failure.message).toBe(FAILURE_SUMMARIES["review.delivery.shared_bot_account_age"]);
+    expect(failure.message).not.toBe(FAILURE_SUMMARIES["review.delivery.deferred"]);
+    expect(failure.error).toBe(
+      CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_ACCOUNT_TOO_NEW_SKIP_REASON),
+    );
+  });
+
+  test("saas: a Free platform-disabled shared bot records the real platform failure code and message", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", scope: "shared" });
+    await mountExternalSharedBot(db, appRow.id, "default");
+    db.raw
+      .prepare(
+        `INSERT OR REPLACE INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.free_shared_bot_allowed', '0', datetime('now'), 'fixture')`,
+      )
+      .run();
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never, DEPLOYMENT_MODE: "saas" });
+    const body = JSON.stringify(PR_PAYLOAD);
+
+    const res = await postWebhook(
+      "/webhook/default/app-x",
+      body,
+      { "x-hub-signature-256": await signatureFor("secret-x", body), "x-github-event": "pull_request" },
+      env,
+    );
+
+    expect(res.status).toBe(200);
+    expect(sent).toHaveLength(0);
+    const failure = db.raw
+      .query("SELECT stage, error_code, error, message FROM review_failures ORDER BY rowid")
+      .get() as { stage: string; error_code: string; error: string; message: string };
+    expect(failure.stage).toBe(SHARED_BOT_ENTITLEMENT_STAGE);
+    expect(failure.error_code).toBe("review.delivery.shared_bot_platform_disabled");
+    expect(failure.message).toBe(FAILURE_SUMMARIES["review.delivery.shared_bot_platform_disabled"]);
+    expect(failure.message).not.toBe(FAILURE_SUMMARIES["review.delivery.deferred"]);
+    expect(failure.error).toBe(
+      CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_PLATFORM_DISABLED_SKIP_REASON),
+    );
   });
 
   test("saas: a plan downgraded AFTER the target was created enqueues nothing and settles the Check neutral", async () => {
@@ -3405,11 +3480,11 @@ describe("POST /webhook/:workspaceId/:appId — the monthly RP ceiling", () => {
     expect(sent).toHaveLength(1);
   });
 
-  test("a delivery that would fail BOTH gates records exactly ONE failure, of the CAPABILITY stage", async () => {
+  test("a delivery that would fail BOTH gates records exactly ONE failure, of the ENTITLEMENT stage", async () => {
     const db = createMigratedTestD1();
-    // Both gates fail for a shared bot: the plan does NOT include one (free tier),
-    // and the month is spent. The relay checks capability first, so the refusal is
-    // the capability one — and there is exactly one, never two rows.
+    // Both gates fail for a shared bot: the Free workspace is not eligible for
+    // one, and the month is spent. The relay checks eligibility first, so the
+    // refusal is the eligibility one — and there is exactly one, never two rows.
     db.raw.prepare("UPDATE quota_profile_plans SET monthly_rp = 1 WHERE profile_id = 'quota-v1' AND plan_id = 'free'").run();
     seedUsage(db, "prior", 1000);
     const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", scope: "shared" });
@@ -3433,13 +3508,16 @@ describe("POST /webhook/:workspaceId/:appId — the monthly RP ceiling", () => {
     expect(failures).toHaveLength(1);
     expect(failures[0]!.stage).toBe(SHARED_BOT_ENTITLEMENT_STAGE);
     expect(failures[0]!.error).toBe(
-      CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_ENTITLEMENT_SKIP_REASON),
+      CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_ACCOUNT_AGE_UNVERIFIED_SKIP_REASON),
     );
     // And the delivery row carries the same cause, not null.
     const delivery = db.raw
       .query("SELECT outcome, reason FROM webhook_deliveries WHERE app_id = ? ORDER BY rowid DESC LIMIT 1")
       .get(appRow.id) as { outcome: string; reason: string | null };
-    expect(delivery).toEqual({ outcome: "skipped", reason: SHARED_BOT_ENTITLEMENT_SKIP_REASON });
+    expect(delivery).toEqual({
+      outcome: "skipped",
+      reason: SHARED_BOT_ACCOUNT_AGE_UNVERIFIED_SKIP_REASON,
+    });
   });
 
   test("a workspace that is BOTH out of Credits and capability-allowed records the quota stage", async () => {

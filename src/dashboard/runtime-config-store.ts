@@ -3245,27 +3245,6 @@ export async function setBillingLowBalanceWarnPercent(
  */
 export const OFFICIAL_WORKSPACE_KEY = "platform.official_workspace_id";
 
-/**
- * The registered domain prefixes of `review_runtime_settings`. The table is the
- * PLATFORM's parameter store, not a review-only one, and its keys group by
- * domain: `review.*` for review behaviour, `platform.*` for platform state.
- * Existing writers keep their constant keys; this registry is what stops the
- * next writer from turning the table into a general key/value store.
- */
-export const RUNTIME_SETTING_DOMAINS = ["review.", "platform.", "billing.", "dashboard."] as const;
-
-const SETTING_SEGMENT = "[a-z0-9_]+";
-
-const RUNTIME_SETTING_KEY_PATTERN = new RegExp(
-  `^(?:${RUNTIME_SETTING_DOMAINS.map((domain) => domain.replaceAll(".", "\\.")).join("|")})` +
-    `${SETTING_SEGMENT}(?:\\.${SETTING_SEGMENT})*$`,
-);
-
-/** Is this key a member of a registered domain? See `RUNTIME_SETTING_DOMAINS`. */
-export function isRuntimeSettingKey(key: unknown): key is string {
-  return typeof key === "string" && RUNTIME_SETTING_KEY_PATTERN.test(key);
-}
-
 const OFFICIAL_WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
 /**

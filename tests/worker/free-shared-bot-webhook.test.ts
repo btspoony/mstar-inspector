@@ -172,7 +172,7 @@ describe("selectReviewBot — Free shared-bot GitHub age gate", () => {
     const sharedOnly = await freeWorld(5, ["shared-bot"]);
     expect(await selectReviewBot(relayInput(sharedOnly))).toEqual({
       kind: "refused",
-      refusal: { kind: "shared-bot-not-included" },
+      refusal: { kind: "shared-bot-ineligible", reason: "account_too_new" },
     });
     sharedOnly.raw.close();
 
@@ -188,7 +188,7 @@ describe("selectReviewBot — Free shared-bot GitHub age gate", () => {
     const db = await freeWorld(null, ["shared-bot"]);
     expect(await selectReviewBot(relayInput(db))).toEqual({
       kind: "refused",
-      refusal: { kind: "shared-bot-not-included" },
+      refusal: { kind: "shared-bot-ineligible", reason: "account_age_unverified" },
     });
     db.raw.close();
   });
@@ -199,7 +199,7 @@ describe("selectReviewBot — Free shared-bot GitHub age gate", () => {
     db.raw.prepare("DELETE FROM quota_profiles").run();
     expect(await selectReviewBot(relayInput(db))).toEqual({
       kind: "refused",
-      refusal: { kind: "shared-bot-not-included" },
+      refusal: { kind: "shared-bot-ineligible", reason: "account_too_new" },
     });
     db.raw.close();
   });
@@ -227,6 +227,16 @@ describe("selectReviewBot — Free shared-bot GitHub age gate", () => {
     expect(await selectReviewBot(relayInput(db))).toEqual({
       kind: "selected",
       botId: "own-bot",
+    });
+    db.raw.close();
+  });
+
+  test("platform switch off refuses a shared-only Free chain with the platform-disabled reason", async () => {
+    const db = await freeWorld(30, ["shared-bot"]);
+    seedRuntime(db, "platform.free_shared_bot_allowed", "0");
+    expect(await selectReviewBot(relayInput(db))).toEqual({
+      kind: "refused",
+      refusal: { kind: "shared-bot-ineligible", reason: "disabled_by_platform" },
     });
     db.raw.close();
   });

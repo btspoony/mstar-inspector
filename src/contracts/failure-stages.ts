@@ -59,6 +59,18 @@ export const SHARED_BOT_ENTITLEMENT_STAGE = "entitlement";
 export const SHARED_BOT_ENTITLEMENT_SKIP_REASON =
   "the review target's plan does not include the shared bot";
 
+/** The one sentence a Free shared-bot age-gate refusal carries. */
+export const SHARED_BOT_ACCOUNT_TOO_NEW_SKIP_REASON =
+  "the workspace owner's GitHub account is too new to use the shared review bot yet";
+
+/** The one sentence an unverifiable Free shared-bot age gate carries. */
+export const SHARED_BOT_ACCOUNT_AGE_UNVERIFIED_SKIP_REASON =
+  "the workspace owner's GitHub account age could not be verified for the shared review bot";
+
+/** The one sentence a Free shared-bot platform-switch refusal carries. */
+export const SHARED_BOT_PLATFORM_DISABLED_SKIP_REASON =
+  "the platform has turned off the shared review bot for Free workspaces";
+
 /**
  * The `review_failures.stage` a quota refusal is recorded under. It is a
  * SEPARATE stage from `entitlement` because the two name different causes: the

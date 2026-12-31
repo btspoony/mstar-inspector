@@ -99,6 +99,15 @@ forbidden.
   member count, pending invite count, `planId`, `createdAt`.
 - `GET /_internal_admin/api/users` — login, first-seen (`users.created_at`),
   workspace count, `isOperator` (from the env list), active support-grant count.
+- `DELETE /_internal_admin/api/users/:login` — deployment-operator account
+  removal: records the login in `removed_logins` (`removed_by` = the acting
+  operator), writes one `platform_audit_events` row (`action = 'user.removed'`,
+  target `user`, `actor_login` = the acting operator, detail `{login, role}`),
+  and deletes the user's workspace memberships, legacy rollback-only
+  `installation_repo_claims` rows (`claimed_by`) and `users` row in one `batch`.
+  Unknown login → `404 user_not_found`; removing oneself →
+  `400 self_removal_forbidden`; a sole owner of any live workspace →
+  `409 user_removal_refused` with zero writes.
 - `GET /_internal_admin/api/bots` — bot id, name, GitHub App id, workspace,
   `scope`, `sharedAt`, `deletedAt` for every non-deleted bot (§ 3.5).
 
@@ -252,8 +261,10 @@ Both writes append their `platform_audit_events` row through the store —
 
 Table reuse, deliberate: `review_runtime_settings` is the **platform's parameter
 store**, whose keys group by domain prefix — `review.*` for review behaviour,
-`platform.*` for platform state — and `RUNTIME_SETTING_DOMAINS` /
-`isRuntimeSettingKey` in `runtime-config-store.ts` is what holds that line.
+`platform.*` for platform state, `billing.*` and `dashboard.*` — and every
+writer in `runtime-config-store.ts` binds one of that module's exported
+constant keys rather than an arbitrary string, so an unregistered key has no
+write path.
 A fourth settings table would buy a migration, a second audit wiring and a
 second parser while duplicating three rules this table already provides (absent
 row = default, an invalid value fails loud at the writer, write + audit in one

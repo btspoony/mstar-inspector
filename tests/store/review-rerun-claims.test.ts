@@ -527,4 +527,57 @@ describe("reconcileOrphanedManualRerunClaims", () => {
     });
     expect(activeCount()).toBe(0);
   });
+
+  test("caps the page size, skips a spent deadline, and stops mid-pass at the deadline", async () => {
+    const { db, targetId } = seededDb();
+    for (let index = 0; index < 55; index += 1) {
+      const headSha = index.toString(16).padStart(40, "0");
+      await claimManualRerun(db, claimInput(targetId, { id: `claim-${index}`, headSha }));
+    }
+    const activeCount = (): number => {
+      const row = db.raw
+        .query("SELECT COUNT(*) AS n FROM review_rerun_claims WHERE state = 'active'")
+        .get() as { n: number };
+      return row.n;
+    };
+
+    // A caller cannot widen one pass beyond the default bound.
+    expect(
+      await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 60_000, limit: 1000 }),
+    ).toEqual({ examined: 50, released: 50 });
+    expect(activeCount()).toBe(5);
+
+    // An already-spent wall-clock budget performs zero claim work.
+    expect(
+      await reconcileOrphanedManualRerunClaims(db, {
+        nowMs: NOW_MS + 60_000,
+        deadlineMs: NOW_MS + 60_000,
+        clockMs: () => NOW_MS + 60_000,
+      }),
+    ).toEqual({ examined: 0, released: 0 });
+    expect(activeCount()).toBe(5);
+
+    // A deadline crossing mid-loop leaves the unseen claims for the next pass.
+    let tick = 0;
+    const summary = await reconcileOrphanedManualRerunClaims(db, {
+      nowMs: NOW_MS + 60_000,
+      deadlineMs: NOW_MS + 25,
+      clockMs: () => {
+        tick += 1;
+        return NOW_MS + tick * 10;
+      },
+    });
+    expect(summary).toEqual({ examined: 1, released: 1 });
+    expect(activeCount()).toBe(4);
+  });
+
+  test("does not select active claims created after the pass instant", async () => {
+    const { db, targetId } = seededDb();
+    await claimManualRerun(db, claimInput(targetId));
+
+    expect(
+      await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS - 1_000 }),
+    ).toEqual({ examined: 0, released: 0 });
+    expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe("active");
+  });
 });

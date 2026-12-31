@@ -155,7 +155,7 @@ import {
   type AdmissionDropCounts,
   type AdmissionDropReason,
 } from "../store/failure-store";
-import type { DashboardD1 } from "../dashboard/users";
+import { deleteUser, getUserByLogin, type DashboardD1 } from "../dashboard/users";
 import { deploymentModeOf, type Env } from "../worker/env";
 import { flagEnabledStatement, isServerFlagKey, listFlags, parseFlagEnabledRow } from "./flags";
 import {
@@ -1476,6 +1476,28 @@ async function readUsage(c: AdminContext): Promise<Response> {
   });
 }
 
+/**
+ * Deployment-operator removal of one user account: tombstone and row delete
+ * commit together (the store's batch), and the acting operator is recorded as
+ * `removed_by`. Refuses removing oneself and refuses a sole workspace owner.
+ */
+async function removeUserRoute(c: AdminContext): Promise<Response> {
+  const login = await operatorLogin(c);
+  if (!login) return c.notFound();
+  const db = adminMutationDb(c);
+  if (!db) return c.notFound();
+  const targetLogin = c.req.param("login");
+  if (!targetLogin) return c.json({ error: "user_not_found" }, 404);
+  if (targetLogin.toLowerCase() === login.toLowerCase()) {
+    return c.json({ error: "self_removal_forbidden" }, 400);
+  }
+  const target = await getUserByLogin(db, targetLogin);
+  if (target === null) return c.json({ error: "user_not_found" }, 404);
+  const removed = await deleteUser(db, target.id, login);
+  if (!removed) return c.json({ error: "user_removal_refused" }, 409);
+  return c.json({ deleted: true });
+}
+
 async function readUsers(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
@@ -2120,6 +2142,7 @@ export const ADMIN_ROUTES: readonly AdminRoute[] = [
   { method: "patch", path: "/api/runtime", handler: setRuntime },
   { method: "get", path: "/api/workspaces", handler: readWorkspaces },
   { method: "get", path: "/api/users", handler: readUsers },
+  { method: "delete", path: "/api/users/:login", handler: removeUserRoute },
   { method: "get", path: "/api/usage", handler: readUsage },
   { method: "get", path: "/api/quota-versions", handler: readQuotaVersions },
   { method: "post", path: "/api/quota-versions/preview", handler: previewQuotaVersion },

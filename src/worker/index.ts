@@ -792,9 +792,11 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
               ? { kind: "quota-bot", botId: r.botId }
               : r.kind === "no-review-bot"
                 ? { kind: "no-review-bot" }
-                : r.kind === "shared-bot-not-included"
-                  ? { kind: "shared-bot-not-included", planId: row.id }
-                  : { kind: "entitlement-unreadable" };
+                : r.kind === "shared-bot-ineligible"
+                  ? { kind: "shared-bot-ineligible", reason: r.reason }
+                  : r.kind === "shared-bot-not-included"
+                    ? { kind: "shared-bot-not-included", planId: row.id }
+                    : { kind: "entitlement-unreadable" };
       }
     } catch (err) {
       refusal = { kind: "entitlement-unreadable" };

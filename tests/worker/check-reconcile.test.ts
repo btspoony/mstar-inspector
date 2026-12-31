@@ -8576,6 +8576,188 @@ describe("orphaned manual rerun claims in the Check reconciler pass", () => {
     ).toBe(true);
     expect(warnings.some((warning) => warning.event === "ops_check_reconcile_failed")).toBe(false);
   });
+
+  async function seedExpiredManualClaim(db: TestD1): Promise<void> {
+    expect(
+      await claimManualRerun(db, {
+        id: "claim-owed-reserve",
+        appId: APP,
+        targetId: `target-${APP}`,
+        workspaceId: "default",
+        installationId: SCOPE.installationId,
+        owner: SCOPE.owner,
+        repo: SCOPE.repo,
+        prNumber: SCOPE.prNumber,
+        headSha: SHA,
+        requestedBy: "user-1",
+        nowMs: T0 - 10_000,
+        expiresMs: T0 - 5_000,
+      }),
+    ).toEqual({ kind: "claimed", id: "claim-owed-reserve" });
+  }
+
+  function seedOwedDebtRow(db: TestD1): void {
+    db.raw
+      .prepare(
+        `INSERT INTO check_recovery_owed
+           (id, publication_id, trigger_id, app_id, installation_id, owner, repo, pr_number,
+            head_sha, triggered_by, action, cause, create_state, check_attempt_id, alert,
+            attempts, next_attempt_ms, created_ms, updated_ms)
+         VALUES ('owed-reserve-debt', NULL, 'comment:9101', ?, 123, 'acme', 'widgets', 42,
+                 NULL, 'issue_comment', 'opened', 'no-adapter', 'not-sent', NULL,
+                 'no Check could be created', 0, ?, ?, ?)`,
+      )
+      .run(APP, T0 - 1_000, T0 - 1_000, T0 - 1_000);
+  }
+
+  function setCheckRound(
+    db: TestD1,
+    values: { maxRequests: number; perRequestMs: number; runBudgetMs: number },
+  ): void {
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", String(values.maxRequests)],
+      ["platform.reconcile.check.per_request_ms", String(values.perRequestMs)],
+      ["platform.reconcile.check.run_budget_ms", String(values.runBudgetMs)],
+    ] as const) {
+      db.raw
+        .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')")
+        .run(key, value);
+    }
+  }
+
+  function seedRotationLane(db: TestD1, lane: "ordinary" | "owed"): void {
+    db.raw
+      .prepare(
+        `INSERT INTO check_lane_rotation (id, last_lane) VALUES (1, ?)
+         ON CONFLICT(id) DO UPDATE SET last_lane = excluded.last_lane`,
+      )
+      .run(lane);
+  }
+
+  /** Slow the claim page to `advanceTo` (epoch ms) as it is prepared. */
+  function claimPageClockProxy(
+    db: TestD1,
+    clock: { now: number },
+    advanceTo: number,
+  ): { proxy: TestD1; claimReads: () => number } {
+    let reads = 0;
+    const proxy = {
+      prepare(sql: string) {
+        if (sql.includes("FROM review_rerun_claims") && sql.includes("WHERE state = 'active'")) {
+          reads += 1;
+          clock.now = advanceTo;
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as TestD1;
+    return { proxy, claimReads: () => reads };
+  }
+
+  test("reconcile keeps the owed lane's reserved time floor when a debt is due", async () => {
+    const db = seededDb();
+    await seedExpiredManualClaim(db);
+    seedOwedDebtRow(db);
+    // reserve = min(5 * 500, 6000) = 2500ms, leaving the reconcile 3500ms.
+    setCheckRound(db, { maxRequests: 12, perRequestMs: 500, runBudgetMs: 6_000 });
+    const clock = { now: T0 };
+    const { proxy, claimReads } = claimPageClockProxy(db, clock, T0 + 3_500);
+
+    await run(proxy, { now: () => clock.now, credentials: scriptedCredentials(db) });
+
+    // The page read reaches the 3500ms boundary; with the reserve subtracted
+    // the loop examines nothing and leaves the claim for the next pass.
+    expect(claimReads()).toBe(1);
+    expect((await findReviewRerunClaim(db, "claim-owed-reserve"))?.state).toBe("active");
+  });
+
+  test("reconcile keeps the full budget when no debt is due", async () => {
+    const db = seededDb();
+    await seedExpiredManualClaim(db);
+    setCheckRound(db, { maxRequests: 12, perRequestMs: 500, runBudgetMs: 6_000 });
+    const clock = { now: T0 };
+    const { proxy, claimReads } = claimPageClockProxy(db, clock, T0 + 3_500);
+
+    await run(proxy, { now: () => clock.now, credentials: scriptedCredentials(db) });
+
+    // Without a debt the 3500ms point is still inside the 6000ms round.
+    expect(claimReads()).toBe(1);
+    expect((await findReviewRerunClaim(db, "claim-owed-reserve"))?.state).toBe("superseded");
+  });
+
+  test("reconcile does zero D1 work when the owed lane owns the whole clock", async () => {
+    const db = seededDb();
+    await seedExpiredManualClaim(db);
+    seedOwedDebtRow(db);
+    // reserve = min(5 * 1000, 3000) = 3000ms = the whole round; the cursor
+    // `ordinary` makes this rotating pass owed-first.
+    setCheckRound(db, { maxRequests: 100, perRequestMs: 1_000, runBudgetMs: 3_000 });
+    seedRotationLane(db, "ordinary");
+    let claimReads = 0;
+    const proxy = {
+      prepare(sql: string) {
+        if (sql.includes("FROM review_rerun_claims") && sql.includes("WHERE state = 'active'")) {
+          claimReads += 1;
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as TestD1;
+
+    await run(proxy, { now: () => T0, credentials: scriptedCredentials(db) });
+
+    expect(claimReads).toBe(0);
+    expect((await findReviewRerunClaim(db, "claim-owed-reserve"))?.state).toBe("active");
+  });
+
+  test("reconcile keeps the full budget when a rotating pass serves ordinary first", async () => {
+    const db = seededDb();
+    await seedExpiredManualClaim(db);
+    seedOwedDebtRow(db);
+    // reserve = 3000ms = the whole round, so rotation applies; the cursor `owed`
+    // makes this pass ordinary-first, which owns the whole clock (reservedMs 0).
+    setCheckRound(db, { maxRequests: 100, perRequestMs: 1_000, runBudgetMs: 3_000 });
+    seedRotationLane(db, "owed");
+    const clock = { now: T0 };
+    const { proxy, claimReads } = claimPageClockProxy(db, clock, T0 + 1_000);
+
+    await run(proxy, { now: () => clock.now, credentials: scriptedCredentials(db) });
+
+    expect(claimReads()).toBe(1);
+    expect((await findReviewRerunClaim(db, "claim-owed-reserve"))?.state).toBe("superseded");
+  });
+
+  test("a debt-probe failure still runs claim reconciliation and the ordinary lane", async () => {
+    const db = seededDb();
+    await seedExpiredManualClaim(db);
+    const warnings: Array<{ event: string; detail: string }> = [];
+    const log = {
+      warn: (fields: { event: string; detail: string }) => warnings.push(fields),
+      info: () => {},
+    };
+    let ordinaryQueries = 0;
+    const failing = {
+      prepare(sql: string) {
+        if (sql.includes("FROM check_recovery_owed")) throw new Error("owed probe down");
+        if (sql.includes("SELECT * FROM review_checks") && sql.includes("ORDER BY")) {
+          ordinaryQueries += 1;
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as TestD1;
+
+    const summary = await run(failing, {
+      now: () => T0,
+      log,
+      credentials: scriptedCredentials(db),
+    });
+
+    expect(summary.errors).toBe(0);
+    expect(ordinaryQueries).toBeGreaterThan(0);
+    expect((await findReviewRerunClaim(db, "claim-owed-reserve"))?.state).toBe("superseded");
+    expect(warnings.some((warning) => warning.event === "ops_check_recovery_owed_probe_failed")).toBe(true);
+  });
 });
 
 describe("production Check credentials details_url wiring", () => {

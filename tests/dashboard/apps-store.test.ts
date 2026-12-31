@@ -6,7 +6,6 @@ import {
   listBotScopes,
   resolveAddRepositoryApp,
   resolveDefaultApp,
-  resolvePlatformApp,
   setAppScope,
   setDefaultApp,
   setReviewBotScope,
@@ -25,6 +24,10 @@ import type { D1StatementLike } from "../../src/store/types";
 import type { TestD1 } from "../store/helpers";
 
 const WS = "default";
+
+async function resolvedPlatformApp(db: TestD1) {
+  return (await resolveDefaultApp(db, WS, "saas")).platform?.app ?? null;
+}
 
 function seedApp(
   db: TestD1,
@@ -1868,14 +1871,14 @@ describe("the default-App write (contract § 7.2)", () => {
       outcome: "official_app_not_shared",
     });
     expect(storedDefaultApp(db, WS)).toBeNull();
-    expect(await resolvePlatformApp(db)).toBeNull();
+    expect(await resolvedPlatformApp(db)).toBeNull();
 
     db.raw.prepare("UPDATE github_apps SET scope = 'shared', shared_at = ? WHERE id = 'app-own'").run(NOW);
     expect(await setDefaultApp(db, { workspaceId: WS, appId: "app-own", mode: "saas" })).toMatchObject({
       outcome: "ok",
       official: true,
     });
-    expect((await resolvePlatformApp(db))?.id).toBe("app-own");
+    expect((await resolvedPlatformApp(db))?.id).toBe("app-own");
   });
 
   test("a disabled shared App cannot become the official workspace's default", async () => {
@@ -1890,7 +1893,7 @@ describe("the default-App write (contract § 7.2)", () => {
     });
     // The existing platform App is untouched: no silent removal.
     expect(storedDefaultApp(db, "ws-other")).toBe("app-platform");
-    expect((await resolvePlatformApp(db))?.id).toBe("app-platform");
+    expect((await resolvedPlatformApp(db))?.id).toBe("app-platform");
   });
 
   test("refuses an App the official workspace only installs, even while it is shared", async () => {
@@ -1905,7 +1908,7 @@ describe("the default-App write (contract § 7.2)", () => {
       outcome: "official_app_not_owned",
     });
     expect(storedDefaultApp(db, WS)).toBeNull();
-    expect(await resolvePlatformApp(db)).toBeNull();
+    expect(await resolvedPlatformApp(db)).toBeNull();
   });
 
   test("a visibility change after the facts read cannot turn into official_app_not_owned", async () => {
@@ -1985,7 +1988,7 @@ describe("the platform App (contract § 7.2)", () => {
     const db = createMigratedTestD1();
     seedPlatformApp(db);
 
-    expect(await resolvePlatformApp(db)).toEqual({
+    expect(await resolvedPlatformApp(db)).toEqual({
       id: "app-platform",
       githubAppId: githubAppIdOf(db, "app-platform"),
       slug: "mstar-inspector",
@@ -1998,19 +2001,19 @@ describe("the platform App (contract § 7.2)", () => {
     seedScopedBot(db, "app-shared", { workspaceId: WS, scope: "shared", sharedAt: NOW });
     db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-shared' WHERE id = ?").run(WS);
 
-    expect(await resolvePlatformApp(db)).toBeNull();
+    expect(await resolvedPlatformApp(db)).toBeNull();
   });
 
   test("is null while the stored default is owned, and while it is soft-deleted", async () => {
     const db = createMigratedTestD1();
     seedPlatformApp(db, { shared: false });
-    expect(await resolvePlatformApp(db)).toBeNull();
+    expect(await resolvedPlatformApp(db)).toBeNull();
 
     db.raw.prepare("UPDATE github_apps SET scope = 'shared', shared_at = ? WHERE id = 'app-platform'").run(NOW);
-    expect((await resolvePlatformApp(db))?.id).toBe("app-platform");
+    expect((await resolvedPlatformApp(db))?.id).toBe("app-platform");
 
     db.raw.prepare("UPDATE github_apps SET deleted_at = ? WHERE id = 'app-platform'").run(NOW);
-    expect(await resolvePlatformApp(db)).toBeNull();
+    expect(await resolvedPlatformApp(db)).toBeNull();
   });
 
   test("is null when the official workspace was soft-deleted", async () => {
@@ -2018,17 +2021,17 @@ describe("the platform App (contract § 7.2)", () => {
     seedPlatformApp(db);
     db.raw.prepare("UPDATE workspaces SET deleted_at = ? WHERE id = 'ws-other'").run(NOW);
 
-    expect(await resolvePlatformApp(db)).toBeNull();
+    expect(await resolvedPlatformApp(db)).toBeNull();
   });
 
   test("a disabled App is no platform App, even while live and shared", async () => {
     const db = createMigratedTestD1();
     seedPlatformApp(db);
-    expect((await resolvePlatformApp(db))?.id).toBe("app-platform");
+    expect((await resolvedPlatformApp(db))?.id).toBe("app-platform");
 
     db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = 'app-platform'").run();
 
-    expect(await resolvePlatformApp(db)).toBeNull();
+    expect(await resolvedPlatformApp(db)).toBeNull();
     // The Free add-repository gate reads the same resolution.
     expect(await resolveAddRepositoryApp(db, WS, "saas", "app-platform")).toEqual({
       ok: false,
@@ -2048,7 +2051,7 @@ describe("App status (contract § 7.2)", () => {
     expect(db.raw.query("SELECT status FROM github_apps WHERE id = 'app-platform'").get()).toEqual({
       status: "active",
     });
-    expect((await resolvePlatformApp(db))?.id).toBe("app-platform");
+    expect((await resolvedPlatformApp(db))?.id).toBe("app-platform");
   });
 
   test("an ordinary App still disables, and an unknown one answers not_found", async () => {
@@ -2505,23 +2508,6 @@ describe("the platform App is read once per resolution (contract § 7.2)", () =>
     expect(resolved.app as AppRowWithShare).toMatchObject({ scope: "shared", shared_at: NOW });
   });
 
-  test("resolvePlatformApp maps the captured row and reads the platform statement once", async () => {
-    const db = createMigratedTestD1();
-    seedPlatformApp(db);
-    seedScopedBot(db, "app-platform-b", { workspaceId: "ws-other", scope: "shared", sharedAt: NOW });
-
-    const { handle, reads } = platformRowCapturingD1(db, () =>
-      racePlatformApp(db, "retire", "app-platform", "app-platform-b"),
-    );
-
-    expect(await resolvePlatformApp(handle)).toEqual({
-      id: "app-platform",
-      githubAppId: githubAppIdOf(db, "app-platform"),
-      slug: "mstar-inspector",
-      name: "app-platform",
-    });
-    expect(reads()).toBe(1);
-  });
 });
 
 describe("delete guard: a workspace keeps one App, the official default stays", () => {
@@ -2608,7 +2594,7 @@ describe("delete guard: a workspace keeps one App, the official default stays", 
     expect(db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-official'").get()).toEqual({
       deleted_at: null,
     });
-    expect(await resolvePlatformApp(db)).not.toBeNull();
+    expect(await resolvedPlatformApp(db)).not.toBeNull();
   });
 
   test("a normal delete clears the stored default and cascades bot + targets in the same batch", async () => {

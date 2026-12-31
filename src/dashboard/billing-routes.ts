@@ -542,18 +542,20 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
   }
 
   const now = new Date();
-  // Free's shared-bot capability follows the live runtime switch; a change is
-  // frozen as a new immutable catalog version before the quote is read.
-  const freeSharedBotAllowed = (await getFreeSharedBotAllowed(member.db)).value;
-  const materialized = await materializeFreeSharedBotAllowed(
-    member.db,
-    freeSharedBotAllowed,
-    now,
-  );
+  // Free's shared-bot capability follows the live runtime switch; a clean read
+  // freezes a change as a new immutable catalog version before the quote is
+  // read. A degraded read cannot prove the switch, so it appends nothing.
+  const freeSharedBot = await getFreeSharedBotAllowed(member.db);
+  const freeSharedBotAllowed = freeSharedBot.value;
+  const materialized = freeSharedBot.degraded
+    ? null
+    : await materializeFreeSharedBotAllowed(member.db, freeSharedBotAllowed, now);
   const quoteAt = new Date(
     Math.max(
       now.getTime(),
-      materialized.effectiveFrom === null ? 0 : Date.parse(materialized.effectiveFrom),
+      materialized === null || materialized.effectiveFrom === null
+        ? 0
+        : Date.parse(materialized.effectiveFrom),
     ),
   ).toISOString();
   const [quotes, packs] = await Promise.all([

@@ -43,12 +43,18 @@ type OAuthDb = D1Like & WorkspaceStoreD1;
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8" } as const;
 const HTML_HEADERS = { "content-type": "text/html; charset=utf-8" } as const;
 const DISCOVERY_CACHE_CONTROL = "public, max-age=300";
-const CSRF_COOKIE = "__Host-mstar-mcp-oauth-csrf";
+const CSRF_COOKIE_PREFIX = "__Host-mstar-mcp-oauth-csrf-";
 const CSRF_COOKIE_MAX_AGE_SEC = 600;
 const CSRF_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32}$/;
+// The request id is embedded in the cookie name: `mor_` + base64url(18 bytes).
+const AUTH_REQUEST_ID_PATTERN = /^mor_[A-Za-z0-9_-]{24}$/;
 const OAUTH_LABEL_PREFIX = "OAuth: ";
 const MAX_TOKEN_LABEL_LENGTH = 64;
 const enc = new TextEncoder();
+
+function csrfCookieName(reqId: string): string {
+  return `${CSRF_COOKIE_PREFIX}${reqId}`;
+}
 
 function escapeHtml(value: string): string {
   return value
@@ -365,7 +371,7 @@ export async function handleOAuthAuthorizeGet(c: McpOAuthContext): Promise<Respo
   const headers = new Headers({
     ...HTML_HEADERS,
     "cache-control": "private, no-store",
-    "set-cookie": serializeCookie(CSRF_COOKIE, csrf, CSRF_COOKIE_MAX_AGE_SEC),
+    "set-cookie": serializeCookie(csrfCookieName(authRequest.id), csrf, CSRF_COOKIE_MAX_AGE_SEC),
   });
   applySecurityHeaders(headers, { scriptHashes: [DASHBOARD_THEME_SCRIPT_SHA256] });
   return new Response(html, { status: 200, headers });
@@ -394,8 +400,16 @@ export async function handleOAuthAuthorizePost(c: McpOAuthContext): Promise<Resp
     return typeof value === "string" ? value : null;
   };
 
+  const reqId = fieldValue("req");
+  if (reqId === null || reqId === "") {
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.missingAuthRequest"), 400, locale);
+  }
+  if (!AUTH_REQUEST_ID_PATTERN.test(reqId)) {
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.requestInvalidOrExpired"), 400, locale);
+  }
+
   const csrf = fieldValue("csrf");
-  const csrfCookie = getCookie(c, CSRF_COOKIE);
+  const csrfCookie = getCookie(c, csrfCookieName(reqId));
   if (
     csrf === null ||
     csrfCookie === undefined ||
@@ -406,10 +420,6 @@ export async function handleOAuthAuthorizePost(c: McpOAuthContext): Promise<Resp
     return errorHtmlResponse(t(locale, "mcpOAuth.error.csrfFailed"), 403, locale);
   }
 
-  const reqId = fieldValue("req");
-  if (reqId === null || reqId === "") {
-    return errorHtmlResponse(t(locale, "mcpOAuth.error.missingAuthRequest"), 400, locale);
-  }
   const now = new Date().toISOString();
   const authRequest = await getMcpOAuthAuthRequest(db, reqId);
   if (
@@ -441,7 +451,7 @@ export async function handleOAuthAuthorizePost(c: McpOAuthContext): Promise<Resp
       error: "access_denied",
       state: consumed.state,
     });
-    return redirectResponse(location, expireCookie(CSRF_COOKIE));
+    return redirectResponse(location, expireCookie(csrfCookieName(authRequest.id)));
   }
 
   const workspaceId = fieldValue("workspace_id");
@@ -476,7 +486,7 @@ export async function handleOAuthAuthorizePost(c: McpOAuthContext): Promise<Resp
     code: issued.code,
     state: consumed.state,
   });
-  return redirectResponse(location, expireCookie(CSRF_COOKIE));
+  return redirectResponse(location, expireCookie(csrfCookieName(authRequest.id)));
 }
 
 async function readTokenRequest(c: McpOAuthContext): Promise<Record<string, string> | null> {

@@ -909,9 +909,47 @@ export async function reconcileReviewChecks(
     const credentials = deps.credentials ?? productionCheckCredentials;
     const credentialCache = new Map<string, Promise<CheckCredentialResolution>>();
     const events: CheckEventContext = checkEventContext(db, deps.waitUntil);
+    // Hoisted so the claim reconcile respects the owed lane's protected floor
+    // without reading the debt queue twice. No due debt leaves the full budget.
+    // An unreadable debt probe must never abort the pass: continue as
+    // no-known-debt and let the owed lane own its own retry/backoff.
+    let dueDebt = false;
+    try {
+      dueDebt = (await listCheckRecoveryOwed(db, now(), 1)).length > 0;
+    } catch (error) {
+      log.warn(
+        {
+          event: "ops_check_recovery_owed_probe_failed",
+          detail: error instanceof Error ? error.message : String(error),
+        },
+        "owed-Check debt probe failed — continuing without the owed reserve",
+      );
+    }
+    const owedReserve = checkOwedLaneReserve(settings.values);
+    const owedOwnsTheClock = owedReserve.ms >= settings.values.checkRunBudgetMs;
+    let rotationFirst: CheckLane | null = null;
+    if (dueDebt && checkLanesMustRotate(settings.values)) {
+      const last = await readCheckLaneRotation(db);
+      rotationFirst = owedOwnsTheClock
+        ? last === "owed" ? "ordinary" : "owed"
+        : last === "ordinary" ? "owed" : "ordinary";
+    }
+    // A rotating ordinary-first pass owns the whole round (reservedMs = 0), so
+    // it keeps the full budget; owed-first and non-rotating due-debt passes
+    // leave the owed lane's protected floor untouched.
+    const claimReconcileDeadlineMs =
+      budget.deadline -
+      (dueDebt && rotationFirst !== "ordinary" ? owedReserve.ms : 0);
 
     try {
-      const reconciled = await reconcileOrphanedManualRerunClaims(db, { nowMs: now() });
+      // Same run budget and injected clock as ordinary/owed lanes: once the
+      // deadline is spent (including the owed lane owning the whole clock)
+      // this pass does no claim-reconcile D1 work at all.
+      const reconciled = await reconcileOrphanedManualRerunClaims(db, {
+        nowMs: now(),
+        deadlineMs: claimReconcileDeadlineMs,
+        clockMs: now,
+      });
       if (reconciled.released > 0) {
         log.info(
           { event: "ops_check_manual_rerun_claims_reconciled", ...reconciled },
@@ -980,19 +1018,14 @@ export async function reconcileReviewChecks(
       }
     };
 
-    const dueDebt = (await listCheckRecoveryOwed(db, now(), 1)).length > 0;
-    if (dueDebt && checkLanesMustRotate(settings.values)) {
+    if (rotationFirst !== null) {
       // The round cannot fund a cold row AND a debt: serve one lane per pass
       // and alternate, so neither a persistent backlog nor a steady ordinary
       // stream can starve the other. When the debt's time share is the whole
       // run, the SAME rotation applies with the whole round given to the first
       // lane: a cursor of `owed` gives ordinary the entire pass (so a persistent
       // backlog cannot lock ordinary out), anything else gives owed the pass.
-      const owedOwnsTheClock = checkOwedLaneReserve(settings.values).ms >= settings.values.checkRunBudgetMs;
-      const last = await readCheckLaneRotation(db);
-      const first: CheckLane = owedOwnsTheClock
-        ? last === "owed" ? "ordinary" : "owed"
-        : last === "ordinary" ? "owed" : "ordinary";
+      const first = rotationFirst;
       if (first === "ordinary") {
         budget.reservedRequests = 0;
         budget.reservedMs = 0;
@@ -1018,7 +1051,6 @@ export async function reconcileReviewChecks(
       // ordinary batch must never leave a due debt unprocessed every pass. No
       // due debt means no share is held back, so ordinary work keeps the round.
       if (dueDebt) {
-        const owedReserve = checkOwedLaneReserve(settings.values);
         budget.reservedRequests = owedReserve.requests;
         budget.reservedMs = owedReserve.ms;
       }

@@ -20,6 +20,7 @@ import type { D1Database } from "@cloudflare/workers-types";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
+import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { splitSqlStatements } from "../store/helpers";
 import { withSpaAssets } from "../helpers/spa";
 
@@ -298,6 +299,26 @@ export type BillingPeerState = {
     cumulativeAmountCents: number;
   }>;
   deferrals: Array<{ dueAt: string; appliedAt: string | null; supersededAt: string | null }>;
+  commands: Array<{ commandId: string; kind: string; status: string }>;
+  catalog: {
+    generatedAt: string | null;
+    packVersions: Array<{
+      id: string;
+      packId: string;
+      effectiveFrom: string;
+      priceCents: number | null;
+      creditMicros: number;
+      maxQuantity: number;
+    }>;
+  };
+  topUpPurchases: Array<{
+    purchaseRef: string;
+    packId: string;
+    packVersionId: string;
+    quantity: number;
+    amountCents: number;
+    refundedCents: number;
+  }>;
 };
 
 /** The durable commercial facts a peer exposes; no provider or transport detail. */
@@ -375,6 +396,43 @@ export async function readBillingState(
     )
     .bind(workspaceId)
     .all<{ due_at: string; applied_at: string | null; superseded_at: string | null }>();
+  const commands = await db
+    .prepare(
+      `SELECT command_id, kind, status FROM billing_gateway_commands
+        WHERE workspace_id = ?1 ORDER BY command_id`,
+    )
+    .bind(workspaceId)
+    .all<{ command_id: string; kind: string; status: string }>();
+  const catalogSync = await db
+    .prepare("SELECT generated_at FROM billing_catalog_sync WHERE id = 'catalog'")
+    .first<{ generated_at: string }>();
+  const packVersions = await db
+    .prepare(
+      `SELECT id, pack_id, effective_from, price_cents, credit_micros, max_quantity
+         FROM billing_topup_catalog_versions ORDER BY pack_id, effective_from`,
+    )
+    .all<{
+      id: string;
+      pack_id: string;
+      effective_from: string;
+      price_cents: number | null;
+      credit_micros: number;
+      max_quantity: number;
+    }>();
+  const topUpPurchases = await db
+    .prepare(
+      `SELECT purchase_ref, pack_id, pack_version_id, quantity, amount_cents, refunded_cents
+         FROM billing_topup_purchases WHERE workspace_id = ?1 ORDER BY purchase_ref`,
+    )
+    .bind(workspaceId)
+    .all<{
+      purchase_ref: string;
+      pack_id: string;
+      pack_version_id: string;
+      quantity: number;
+      amount_cents: number;
+      refunded_cents: number;
+    }>();
 
   return {
     events: events.results.map((row) => ({
@@ -421,6 +479,30 @@ export async function readBillingState(
       appliedAt: row.applied_at,
       supersededAt: row.superseded_at,
     })),
+    commands: commands.results.map((row) => ({
+      commandId: row.command_id,
+      kind: row.kind,
+      status: row.status,
+    })),
+    catalog: {
+      generatedAt: catalogSync?.generated_at ?? null,
+      packVersions: packVersions.results.map((row) => ({
+        id: row.id,
+        packId: row.pack_id,
+        effectiveFrom: row.effective_from,
+        priceCents: row.price_cents,
+        creditMicros: row.credit_micros,
+        maxQuantity: row.max_quantity,
+      })),
+    },
+    topUpPurchases: topUpPurchases.results.map((row) => ({
+      purchaseRef: row.purchase_ref,
+      packId: row.pack_id,
+      packVersionId: row.pack_version_id,
+      quantity: row.quantity,
+      amountCents: row.amount_cents,
+      refundedCents: row.refunded_cents,
+    })),
   };
 }
 
@@ -437,10 +519,10 @@ export type BillingPeer = {
 const HARNESS_PREFIX = "/_harness/";
 
 /**
- * Boot the real Worker on an ephemeral local port plus the read-only harness
- * endpoint the sibling process uses to observe durable state. The harness path
- * is authenticated by the caller's run token, so no other local client can read
- * the peer's commercial rows.
+ * Boot the real Worker on an ephemeral local port plus the harness the sibling
+ * process uses to observe durable state and mint a session for the seeded
+ * owner's tenant routes. The harness path is authenticated by the caller's run
+ * token, so no other local client can read the peer's commercial rows.
  */
 export async function startBillingPeer(options: {
   workspaceId?: string;
@@ -457,6 +539,7 @@ export async function startBillingPeer(options: {
     if (options.seed !== false) {
       await seedBillingAuthority(database.db, { workspaceId });
     }
+    const sessionSecret = options.sessionSecret ?? PEER_SESSION_SECRET;
     const env = billingEnv(database.db, options);
     const fetchWorker = async (request: Request) => await worker.fetch(request, env);
     const server = Bun.serve({
@@ -468,10 +551,24 @@ export async function startBillingPeer(options: {
         if (token === "" || request.headers.get("x-peer-token") !== token) {
           return new Response("not found", { status: 404 });
         }
-        if (path !== `${HARNESS_PREFIX}state` || request.method !== "POST") {
-          return new Response("not found", { status: 404 });
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
+        if (path === `${HARNESS_PREFIX}state`) {
+          return Response.json(await readBillingState(database.db, workspaceId));
         }
-        return Response.json(await readBillingState(database.db, workspaceId));
+        if (path !== `${HARNESS_PREFIX}session`) return new Response("not found", { status: 404 });
+        const owner = await database.db
+          .prepare(
+            `SELECT u.github_login AS login
+               FROM workspace_members m
+               JOIN users u ON u.id = m.user_id
+              WHERE m.workspace_id = ?1 AND m.role = 'owner'
+              ORDER BY m.created_at, m.user_id LIMIT 1`,
+          )
+          .bind(workspaceId)
+          .first<{ login: string }>();
+        if (owner === null) return new Response("not found", { status: 404 });
+        const cookie = `${SESSION_COOKIE}=${await createSessionValue(owner.login, null, sessionSecret)}`;
+        return Response.json({ cookie, login: owner.login, workspaceId });
       },
     });
     return {
