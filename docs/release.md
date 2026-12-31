@@ -115,8 +115,14 @@ their repo.
    `skipped`) — or no run at all — **dispatches a fresh production run**, so a
    rerun after a failed deploy retries.
    Once approved it re-verifies the tag, applies the prod D1 migrations,
-   deploys the prod Worker, writes the `production` secrets and asserts
-   `https://inspector.mstar.page/healthz` returns `v<tag>`. **Nothing reaches
+   deploys the prod Worker (`Deploy Worker (prod)`), writes the `production`
+   secrets (`Write required secrets`, then the optional `ALERT_WEBHOOK_URL`
+   bind/null-delete), runs the second `Deploy serving version (prod)` step —
+   the last version-creating command, so the serving version carries the
+   deployment shape (`DEPLOYMENT_MODE:saas`, `PLATFORM_OPERATORS`,
+   `REVIEW_INPUT_ACCOUNT_ID`, `BILLING_LIVEMODE:true`) — re-captures the live
+   Worker version, and asserts `https://inspector.mstar.page/healthz` returns
+   `v<tag>`. **Nothing reaches
    production unattended**, so a release cut outside the owner's working hours
    sits at the approval prompt until it is granted — and the Release's Deploy
    evidence section records `pending` in the meantime (§ Deploy evidence).
@@ -140,43 +146,44 @@ the code — format, categories, and the EN/`<!-- CN -->` pairing rules live in
 [`.changes/README.md`](../.changes/README.md). Do not hand-edit `CHANGELOG.md`
 / `CHANGELOG_CN.md`; those files are assembled at release time.
 
-## First cut: v1.0.0 live verification checklist
+## First cut: v1.0.0 live cut (historical record)
 
-The first real `v1.0.0` cut can only happen **after this chain is merged to
-`main`** (`workflow_dispatch` requires the workflow file on the default
-branch; within an iteration the chain is verified by dry-runs only). The
-first cut is the live acceptance event for the whole chain — pass the
-explicit version `1.0.0` (not auto). Every item below must pass:
+The first `v1.0.0` cut ran after this chain merged to `main`
+(`workflow_dispatch` requires the workflow file on the default branch), and
+it was the live acceptance event for the whole chain — dispatched with the
+explicit version `1.0.0` (not auto). That cut passed every item below, and
+every later release through the current `v1.14.x` line has run the same
+chain:
 
 1. **Actions listing** — both **Release prep** and **Release** workflows
-   appear in the Actions panel (default-branch listing).
-2. **Release prep run** — dispatch with `1.0.0`; the `release v1.0.0` PR
-   opens, and its diff contains the bilingual `## [1.0.0]` section (the
-   curated baseline + this iteration's own delivery fragments) and the
-   version-surface bump `0.1.0 → 1.0.0`.
-3. **Merge → tag + Release** — the `v1.0.0` annotated tag lands on the merge
-   commit; the GitHub Release `v1.0.0` is published with bilingual notes plus
-   the Deploy evidence section for the **production** run (Worker Version ID +
-   image digest + deploy run link — or an explicit pending/failed/no-run
-   status; never silently missing). **`Status: pending` is the normal state
-   here, not a defect**: the production run pauses for the owner's approval,
-   and unless that approval is granted inside the collector's ~15-minute
-   bounded wait the section is written while the run is still waiting.
-   Approve the production run, then complete this item through
-   [manual reconciliation](#manual-reconciliation) — that backfill is the
-   ordinary completion path for a release whose production deploy is approved
-   after the wait.
-4. **Live version** — after the post-merge deploy completes, staging
-   `/healthz` returns the new `version` field and the SPA displays it
-   (surface lands with the `src/version.ts` VERSION_SURFACES entry); once the
-   **approved** production run finishes,
-   `https://inspector.mstar.page/healthz` returns the
-   same version — the run's own smoke gate asserts it.
-5. **Fragments archived** — `.changes/unreleased/` is empty and the consumed
-   fragments live under `.changes/archive/1.0.0/`.
+   appeared in the Actions panel (default-branch listing).
+2. **Release prep run** — dispatching `1.0.0` opened the `release v1.0.0`
+   PR with the bilingual `## [1.0.0]` section (the curated baseline plus the
+   release's own delivery fragments) and the version-surface bump
+   `0.1.0 → 1.0.0`. Later releases dispatch the target version and open the
+   same shape of PR.
+3. **Merge → tag + Release** — merging the PR landed the `v1.0.0` annotated
+   tag on the merge commit and published the GitHub Release `v1.0.0` with
+   bilingual notes plus the Deploy evidence section for the **production** run
+   (Worker Version ID + image digest + deploy run link — or an explicit
+   pending/failed/no-run status; never silently missing). **`Status: pending`
+   is the normal state when the production run waits for owner approval past
+   the collector's ~15-minute bounded wait**: approve the run, then complete
+   the item through [manual reconciliation](#manual-reconciliation) — that
+   backfill remains the ordinary completion path for a late-approved deploy.
+4. **Live version** — after the post-merge deploy completed, staging
+   `/healthz` returned the new `version` field and the SPA displayed it; once
+   the **approved** production run finished,
+   `https://inspector.mstar.page/healthz` returned the same version — the
+   run's own smoke gate asserts it on every release.
+5. **Fragments archived** — `.changes/unreleased/` was emptied of that
+   release's fragments and the consumed fragments moved under
+   `.changes/archive/1.0.0/`. Later releases do the same under their own
+   version directory.
 
-**Any item failing is a chain defect → fix immediately (hotfix path), never
-de-scope it into a "known issue".**
+Any failure at that cut was treated as a chain defect — fixed immediately on
+the hotfix path, never de-scoped into a "known issue" — and that rule still
+holds today.
 
 ## Failure paths
 
@@ -318,7 +325,7 @@ not the one `wrangler deploy` printed: each `wrangler secret bulk` call creates
 and immediately deploys another version, so a capture taken from the deploy log
 alone would name a predecessor of what is serving traffic. After the last
 mutating step the run re-reads the live deployment
-(`bunx wrangler deployments list --env production --json`), takes the **newest**
+(`bunx wrangler deployments list --env production --json --config ./wrangler.deploy.jsonc`), takes the **newest**
 by `created_on` (the CLI lists them ascending, so the first entry is the oldest)
 and writes that version id over `version_id.txt` — or, when the lookup cannot
 confirm it, the explicit marker `unavailable (post-secret lookup failed)`; the
@@ -373,7 +380,7 @@ release — not an exception.** When the section is pending, unavailable, or
 looks stale, reconcile by hand — the two checks the automation performs,
 runnable directly:
 
-1. **Worker Version ID** — `bunx wrangler deployments list --env production`: the newest
+1. **Worker Version ID** — `bunx wrangler deployments list --env production --config wrangler.local.jsonc`: the newest
    deployment's Version ID (and its source commit) must match the tagged
    merge commit and the section's `Worker version` bullet.
 2. **Image digest** — open the production Deploy run's summary (the section's run link,
