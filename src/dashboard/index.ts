@@ -4507,6 +4507,226 @@ async function formatBotScopedSections(
   };
 }
 
+const appSettingsRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  const apps = createReviewBotsStore(member.db);
+  const bot = await apps.getScopedBotById(c.req.param("botId") ?? "", member.scope.workspaceId);
+  if (!bot) return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
+  const app = botRouteRow(bot);
+  const workspaceId = member.scope.workspaceId;
+  const blockedReason = blockedReasonFor(app, workspaceId);
+  const manages = canManageApp(member.scope);
+  const isConfigOwner = canWriteBotScope(app, member.scope) && manages;
+  if (manages && blockedReason === null && !c.env.DASHBOARD_ENCRYPTION_KEY) {
+    return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
+  }
+  try {
+    c.header("Cache-Control", "private, no-store");
+    const targetsStore = createTargetsStore(member.db);
+    const configStore =
+      manages && blockedReason === null && isConfigOwner
+        ? createAppConfigStore(member.db, c.env.DASHBOARD_ENCRYPTION_KEY!)
+        : null;
+    const statements = [
+      targetsStore.listLiveForBotInWorkspaceStatement(workspaceId, app.id),
+      apps.mountedAppForBotStatement(app.id, workspaceId),
+      workspaceReviewDefaultsStatement(member.db, workspaceId),
+    ];
+    let idxDefaultLevel = -1;
+    let idxOfficial = -1;
+    let idxDelivery = -1;
+    let idxBotSections = -1;
+    if (manages) {
+      idxDefaultLevel = statements.length;
+      statements.push(defaultReviewLevelStatement(member.db));
+      if (blockedReason === null) {
+        idxOfficial = statements.length;
+        statements.push(officialWorkspaceIdStatement(member.db));
+        idxDelivery = statements.length;
+        statements.push(...apps.deliverySummaryStatements(app.id, isConfigOwner ? null : workspaceId));
+        if (configStore !== null) {
+          idxBotSections = statements.length;
+          statements.push(...configStore.botSectionsStatements(app.id));
+        }
+      }
+    }
+    const batch = await runD1Batch(member.db, statements);
+    const live = batch[0]!.results as ReviewTargetRow[];
+    const target = live.length === 1 ? live[0]! : null;
+    const targetsMany = live.length > 1;
+    const mountedApps = batch[1]!.results as GithubAppTenantRow[];
+    const appRow = mountedApps.length === 1 ? mountedApps[0]! : null;
+    const defaults = parseWorkspaceDefaults(
+      (batch[2]!.results[0] as WorkspaceDefaultsColumns | undefined) ?? null,
+    );
+    const facts =
+      appRow === null
+        ? { client_secret_configured: false, client_secret_settable: false }
+        : appClientSecretFacts(appRow, member.session.login, member.scope);
+    const clientSecretFacts = {
+      ...facts,
+      client_secret_github_app_id:
+        facts.client_secret_settable && appRow !== null ? appRow.github_app_id : null,
+    };
+    const viewerRelation = viewerRelationOf(
+      app.workspace_id === workspaceId,
+      target !== null || targetsMany,
+    );
+    if (!manages) {
+      return c.json({
+        can_manage: false,
+        can_edit_chain: false,
+        workspace_id: workspaceId,
+        viewer_relation: viewerRelation,
+        ...clientSecretFacts,
+        ...(target === null ? {} : { target_id: target.id }),
+        blocked: blockedReason !== null,
+        blocked_reason: blockedReason,
+        app: {
+          github_app_id: app.github_app_id,
+          status: app.status,
+          ...(target === null
+            ? {}
+            : { review_enabled: effectiveTargetSettings(target, defaults).reviewEnabled }),
+          created_by: app.created_by,
+          created_at: app.created_at,
+          github_name: app.github_name ?? null,
+          github_slug: app.github_slug ?? null,
+          id: app.id,
+          github_description: app.github_description ?? null,
+          github_html_url: app.github_html_url ?? null,
+          github_avatar_url: app.github_avatar_url ?? null,
+          ...(blockedReason === null
+            ? { github_metadata_synced_at: app.github_metadata_synced_at ?? null }
+            : {}),
+        },
+      });
+    }
+    const githubVisibility = null;
+    const installationPayload = null;
+    const effective = target === null ? null : effectiveTargetSettings(target, defaults);
+    const checkGate = effective === null ? null : checkGateOf(effective);
+    const defaultReviewLevel =
+      target === null ? null : parseDefaultReviewLevelRows(batch[idxDefaultLevel]!.results).value;
+    if (blockedReason !== null) {
+      return c.json({
+        can_manage: true,
+        can_edit_chain: false,
+        blocked: true,
+        blocked_reason: blockedReason,
+        workspace_id: workspaceId,
+        viewer_relation: viewerRelation,
+        ...clientSecretFacts,
+        targets_many: targetsMany,
+        target_id: target === null ? null : target.id,
+        ...(target === null
+          ? {}
+          : {
+              check_gate:
+                checkGate === null
+                  ? null
+                  : { min_score: checkGate.minScore, pass_verdicts: [...checkGate.passVerdicts] },
+            }),
+        app: {
+          github_app_id: app.github_app_id,
+          id: app.id,
+          status: app.status,
+          created_by: app.created_by,
+          ...(target === null
+            ? {}
+            : {
+                review_enabled: effective!.reviewEnabled,
+                review_trigger_mode: effective!.triggerMode,
+                review_level: effective!.level,
+                default_review_level: defaultReviewLevel,
+              }),
+          scope: app.scope,
+          github_name: app.github_name ?? null,
+          github_slug: app.github_slug ?? null,
+          github_description: app.github_description ?? null,
+          github_html_url: app.github_html_url ?? null,
+          github_avatar_url: app.github_avatar_url ?? null,
+          github_visibility: githubVisibility,
+        },
+        installation: installationPayload,
+      });
+    }
+    const officialWorkspaceId =
+      ((batch[idxOfficial]!.results[0] as { id: string } | undefined)?.id) ?? null;
+    const hasNamedTarget = isConfigOwner || live.some((t) => t.repo_owner !== null && t.repo_name !== null);
+    const deliverySummary = hasNamedTarget
+      ? apps.decodeDeliverySummary(
+          { results: batch[idxDelivery]!.results, meta: { changes: 0, last_row_id: 0 } },
+          { results: batch[idxDelivery + 1]!.results, meta: { changes: 0, last_row_id: 0 } },
+        )
+      : { latest: null, rejected24h: 0 };
+    const decodedSections =
+      configStore !== null
+        ? await configStore.decodeBotSections(
+            batch.slice(idxBotSections, idxBotSections + 5) as AppConfigBatchResult[],
+          )
+        : null;
+    const botSections = await formatBotScopedSections(app, deliverySummary, decodedSections);
+    const targetOwned =
+      target === null
+        ? { app: {}, top: {} }
+        : {
+            app: {
+              review_enabled: effective!.reviewEnabled,
+              review_trigger_mode: effective!.triggerMode,
+              review_level: effective!.level,
+              default_review_level: defaultReviewLevel,
+            },
+            top: {
+              target_id: target.id,
+              check_gate:
+                checkGate === null
+                  ? null
+                  : { min_score: checkGate.minScore, pass_verdicts: [...checkGate.passVerdicts] },
+            },
+          };
+    const base = {
+      workspace_id: workspaceId,
+      viewer_relation: viewerRelation,
+      ...clientSecretFacts,
+      can_edit_chain: false,
+      targets_many: targetsMany,
+      app: {
+        github_app_id: app.github_app_id,
+        status: app.status,
+        created_by: app.created_by,
+        last_webhook_at: app.last_webhook_at ?? null,
+        sandbox_image_id: app.sandbox_image_id,
+        github_name: app.github_name ?? null,
+        github_slug: app.github_slug ?? null,
+        github_visibility: githubVisibility,
+        scope: app.scope,
+        id: app.id,
+        github_description: app.github_description ?? null,
+        github_html_url: app.github_html_url ?? null,
+        github_avatar_url: app.github_avatar_url ?? null,
+        github_metadata_synced_at: app.github_metadata_synced_at ?? null,
+      },
+      installation: installationPayload,
+      blocked: blockedReason !== null,
+      blocked_reason: blockedReason,
+      official_workspace: officialWorkspaceId !== null && officialWorkspaceId === app.workspace_id,
+      can_configure_bot: canWriteBotScope(app, member.scope),
+    };
+    return c.json({
+      can_manage: true,
+      ...base,
+      ...targetOwned.top,
+      app: { ...base.app, ...targetOwned.app },
+      ...botSections,
+    });
+  } catch (err) {
+    logSettingsFailure("api_render", app.id, err);
+    return c.text("the app settings could not be read from encrypted storage", 500);
+  }
+};
+
 function parseGithubAppId(appIdParam: string): number | null {
   if (!/^[0-9]+$/.test(appIdParam)) return null;
   const githubAppId = Number(appIdParam);
@@ -10471,6 +10691,7 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "get", path: "/api/setup/admit-state", handler: setupAdmitStateRoute, access: "write" },
   { method: "post", path: "/api/setup/complete", handler: setupCompleteRoute, access: "write" },
   { method: "get", path: "/api/apps/:appId", handler: appDetailSettingsRoute, access: "write" },
+  { method: "get", path: "/api/review-bots/:botId/settings", handler: appSettingsRoute, access: "write" },
   { method: "get", path: "/api/review-bots/:botId/bot", handler: appBotRoute, access: "write" },
   { method: "patch", path: "/api/apps/:appId/scope", handler: appScopeRoute, access: "write" },
   { method: "patch", path: "/api/review-bots/:botId/scope", handler: botScopeRoute, access: "write" },

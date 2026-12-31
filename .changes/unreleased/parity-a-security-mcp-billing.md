@@ -7,7 +7,7 @@ category: Fixed
 - **Automatic billing refunds**: A charged review execution is refunded exactly once when lifecycle reconciliation marks its publication permanently failed, and replays do not refund twice.
 - **Rerun and maintenance gates**: Dashboard manual reruns and the remote MCP endpoint now honor the review workflow route gate and maintenance mode consistently with webhook processing.
 - **Catalog refresh checks**: The catalog refresh workflow runs co-located source tests as well as the test directory.
-- **Cleanup and deep links**: The unused review-bot settings route and unused dashboard translations were removed, and signed-out dashboard deep links keep safe `/dashboard/...` return paths with query strings through login.
+- **Cleanup and deep links**: Unused dashboard translations were removed, and signed-out dashboard deep links keep safe `/dashboard/...` return paths with query strings through login.
 
 <!-- CN -->
 
@@ -16,4 +16,4 @@ category: Fixed
 - **自动账单退款**：当生命周期协调将已计费的审查发布标记为永久失败时，会自动退款且只退一次；重放不会重复退款。
 - **重跑与维护门禁**：Dashboard 手动重跑与远程 MCP 端点现在与 webhook 处理一致地遵守审查工作流路由门禁和维护模式。
 - **目录刷新检查**：目录刷新工作流现在会同时运行与源码同目录的测试以及测试目录下的测试。
-- **清理与深链**：移除了未使用的审查机器人设置路由与未使用的 Dashboard 文案，未登录的 Dashboard 深链在登录后保留安全的 `/dashboard/...` 路径及查询参数。
+- **清理与深链**：移除了未使用的 Dashboard 文案，未登录的 Dashboard 深链在登录后保留安全的 `/dashboard/...` 路径及查询参数。
