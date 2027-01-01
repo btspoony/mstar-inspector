@@ -148,14 +148,6 @@ describe("creator face — one merged GitHub App section", () => {
     expect(found).toEqual({ privateKey: true, webhookSecret: true });
   });
 
-  test("no repository notice renders, targeted or not", () => {
-    for (const payload of [managePayload, untargetedPayload] as const) {
-      const markup = renderFace(payload);
-      expect(markup).not.toContain(t("en", "appDetail.noRepository"));
-      expect(markup).not.toContain(t("en", "appDetail.targetsMany"));
-    }
-  });
-
   test("no 24h refusal figure rides this face", () => {
     const markup = renderFace({
       ...managePayload,

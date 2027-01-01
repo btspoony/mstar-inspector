@@ -136,7 +136,6 @@ describe("tab shell rendering (static SSR)", () => {
         [...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent ?? ""),
       );
       expect(tabNames).not.toContain(t("en", "targets.tabPullRequests"));
-      expect(renderDetail(payload)).not.toContain(t("en", "pullRequests.columnPr"));
     }
   });
 });

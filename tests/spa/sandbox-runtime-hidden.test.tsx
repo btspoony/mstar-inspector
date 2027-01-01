@@ -69,7 +69,6 @@ function botPayload(botId: string, overrides: Record<string, unknown> = {}): Rec
 function expectNoRuntimeCopy(text: string, locale: Locale): void {
   expect(text).not.toContain(t(locale, "settings.runtimeHarness"));
   expect(text).not.toContain(t(locale, "settings.runtimeHarnessValue", { id: "omp" }));
-  expect(text).not.toContain(t(locale, "bots.capabilitySandbox", { id: "omp" }));
   expect(text).not.toContain("Sandbox Runtime");
 }
 

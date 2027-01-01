@@ -245,11 +245,7 @@ describe("aggregate provider status and tier badge removal", () => {
     for (const label of ["workers-ai label", "anthropic label", "my-gateway"]) {
       const header = groupHeaderOf(html, label);
       expect(header.split('data-slot="status-badge"').length - 1, label).toBe(1);
-      expect(header).not.toContain(t("en", "settings.providers.tier.template"));
-      expect(header).not.toContain(t("en", "settings.providers.tier.builtin"));
-      expect(header).not.toContain(t("en", "settings.providers.tier.custom"));
     }
-    expect(groupOf(html, "workers-ai label")).not.toContain(t("en", "settings.providers.tier.template"));
   });
 
   test("aggregate status derives from key verification states on the client", () => {

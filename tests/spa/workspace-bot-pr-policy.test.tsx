@@ -187,7 +187,7 @@ describe("workspace bot-PR policy row", () => {
         expect(row?.getAttribute("data-slot")).toBe("settings-row");
         expect(row?.textContent).toContain(t("en", "workspace.botPrPolicyHeading"));
         const editButtons = [...(row?.querySelectorAll("button") ?? [])].filter(
-          (node) => node.textContent?.trim() === t("en", "common.edit"),
+          (node) => node.textContent?.trim() === t("en", "settingsRow.edit"),
         );
         expect(editButtons).toHaveLength(1);
         expect(row?.querySelector("form")).toBeNull();

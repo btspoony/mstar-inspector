@@ -36,8 +36,8 @@ describe("dictionary parity", () => {
     }
   });
 
-  test("no main i18n key is dead: every key is referenced by tracked source or tests", () => {
-    const roots = ["src", "tests", "scripts", "packages"];
+  test("no main i18n key is dead: every key is referenced by production source", () => {
+    const roots = ["src", "scripts", "packages"];
     const files: string[] = [];
     const walk = (dir: string): void => {
       let entries: string[];
@@ -50,7 +50,7 @@ describe("dictionary parity", () => {
         const path = join(dir, entry);
         const stat = statSync(path);
         if (stat.isDirectory()) walk(path);
-        else if (/\.(ts|tsx|html)$/.test(path)) files.push(path);
+        else if (/\.(ts|tsx|html)$/.test(path) && !/\.test\.tsx?$/.test(path)) files.push(path);
       }
     };
     for (const root of roots) walk(root);
@@ -100,13 +100,6 @@ describe("t() interpolation", () => {
     expect(t("en", "settings.chainNameDuplicate", { name: "fast" })).toContain("fast");
     expect(t("zh_CN", "settings.chainNameDuplicate", { name: "fast" })).toContain("fast");
     expect(t("zh_CN", "settings.defaultChainBadge")).toBe("默认");
-  });
-
-  test("bot detail read-only default chain and go-to-config copy stay aligned", () => {
-    expect(t("en", "botDetail.goToConfig")).toBe("Go to config →");
-    expect(t("zh_CN", "botDetail.goToConfig")).toBe("前往配置 →");
-    expect(t("en", "botDetail.defaultChainReadonly", { models: "a → b" })).toBe("Default chain: a → b");
-    expect(t("zh_CN", "botDetail.defaultChainReadonly", { models: "a → b" })).toBe("默认链：a → b");
   });
 
   test("{placeholder} params are substituted", () => {
@@ -255,8 +248,6 @@ describe("App detail IA copy", () => {
     expect(t("zh_CN", "appDetail.tabSettings")).toBe("应用设置");
     expect(t("en", "appDetail.tabInstallations")).toBe("Installed");
     expect(t("zh_CN", "appDetail.tabInstallations")).toBe("已安装");
-    expect(t("en", "appDetail.noRepository").length).toBeGreaterThan(0);
-    expect(t("zh_CN", "appDetail.noRepository").length).toBeGreaterThan(0);
   });
 
   test("the repository surface copy exists atomically in both locales", () => {
@@ -264,7 +255,6 @@ describe("App detail IA copy", () => {
     expect(t("zh_CN", "nav.targets")).toBe("仓库");
     expect(t("en", "targets.heading")).toBe("Repositories");
     expect(t("zh_CN", "targets.heading")).toBe("仓库");
-    expect(t("en", "targets.emptyTitle")).toBe("No repositories yet");
     expect(t("en", "targets.allRepositories")).toBe("All repositories");
     expect(t("zh_CN", "targets.allRepositories")).toBe("所有仓库");
     expect(t("en", "targets.addDialog.noInstallationRepos")).toBe(
@@ -302,7 +292,6 @@ describe("App detail IA copy", () => {
     expect(t("zh_CN", "targets.connection.heading")).toBe("仓库设置");
     expect(t("en", "targets.settings.restore")).toBe("Restore inheritance");
     expect(t("zh_CN", "targets.settings.restore").length).toBeGreaterThan(0);
-    expect(t("zh_CN", "common.edit")).toBe("修改");
     for (const retired of [
       "targets.settings.follow",
       "targets.settings.following",
@@ -391,18 +380,8 @@ describe("App detail IA copy", () => {
     expect(t("zh_CN", "insights.tokenUsage.tokensHeading")).toBe("Token 数");
     expect(t("en", "insights.tokenUsage.costHeading")).toBe("Estimated cost (USD)");
     expect(t("zh_CN", "insights.tokenUsage.costHeading")).toBe("预估费用（USD）");
-    expect(
-      t("en", "insights.tokenUsage.chartSummary", { tokens: 10, cost: "0.5000", attempts: 2 }),
-    ).toBe("Window total: 10 tokens · $0.5000 estimated · 2 attempts with recorded usage");
-    expect(t("zh_CN", "insights.tokenUsage.perAttempt", { tokens: 5, cost: "0.2500" })).toBe(
-      "平均每次有用量记录的尝试：5 个 Token · $0.2500",
-    );
     expect(t("en", "insights.tokenUsage.estimateNote")).toContain("estimate");
     expect(t("zh_CN", "insights.tokenUsage.estimateNote")).toContain("估算");
-    expect(t("en", "insights.tokenUsage.viewData")).toBe("View chart data");
-    expect(t("zh_CN", "insights.tokenUsage.viewData")).toBe("查看图表数据");
-    expect(t("en", "insights.tokenUsage.attemptsRecorded")).toBe("Attempts (recorded usage)");
-    expect(t("zh_CN", "insights.tokenUsage.attemptsRecorded")).toBe("尝试次数（有用量记录）");
   });
 });
 
@@ -496,7 +475,7 @@ describe("the shared-bot surfaces' copy", () => {
 
 });
 
-describe("App/Bot IA contract keys (Task 4)", () => {
+describe("App/Bot IA contract keys", () => {
   /**
    * The Credits copy is the one new vocabulary a reader cannot infer from a
    * label: the ADR bans the legacy unit on every user-facing amount. The key
@@ -591,7 +570,6 @@ describe("admin quota Credits-first and effective-date copy", () => {
 describe("workspace MCP borderless FlowSection copy", () => {
   test("section headings, hints, client tab labels, and copy a11y labels resolve in both locales", () => {
     const keys = [
-      "workspace.mcpTokensEndpointLabel",
       "workspace.mcpTokensEndpointHint",
       "workspace.mcpTokensConnectHeading",
       "workspace.mcpTokensConnectCopyAria",
@@ -608,6 +586,5 @@ describe("workspace MCP borderless FlowSection copy", () => {
       t("en", "workspace.mcpTokensConnectCodexLabel"),
     ];
     expect(new Set(enClients).size).toBe(3);
-    expect(t("zh_CN", "workspace.mcpTokensEndpointLabel")).toContain("MCP");
   });
 });

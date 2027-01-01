@@ -343,7 +343,7 @@ async function submitName(win: Window, container: Element, value: string) {
   let input = container.querySelector("#workspace-name") as unknown as HTMLInputElement | null;
   if (input === null) {
     const edit = [...container.querySelectorAll("button")].find(
-      (node) => node.textContent?.trim() === t("en", "common.edit"),
+      (node) => node.textContent?.trim() === t("en", "settingsRow.edit"),
     );
     const pointer = (type: string) =>
       new win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });

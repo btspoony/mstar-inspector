@@ -584,7 +584,7 @@ const SURFACES: readonly Surface[] = [
       renderLight(
         createElement(
           FlowSection,
-          { title: t("en", "insights.tokenUsage.heading") },
+          { title: t("en", "insights.tokenUsage.tokensHeading") },
           createElement(TokenUsageCharts, { locale: "en", usage: TOKEN_USAGE }),
         ),
       ),

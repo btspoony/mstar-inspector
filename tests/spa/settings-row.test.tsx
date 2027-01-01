@@ -90,7 +90,7 @@ describe("SettingsRow", () => {
       expect(inputOf(container)).toBeNull();
       expect(button(container, t("en", "common.save"))).toBeUndefined();
 
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       const input = inputOf(container);
       expect(input?.value).toBe("Acme");
       expect(win.document.activeElement?.getAttribute("id")).toBe("workspace-name");
@@ -108,7 +108,7 @@ describe("SettingsRow", () => {
       expect(inputOf(container)).toBeNull();
       expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme Labs");
       expect(container.querySelector('[role="status"]')?.textContent).toBe("Workspace name updated.");
-      expect(win.document.activeElement?.textContent?.trim()).toBe(t("en", "common.edit"));
+      expect(win.document.activeElement?.textContent?.trim()).toBe(t("en", "settingsRow.edit"));
     } finally {
       await row.close();
     }
@@ -125,7 +125,7 @@ describe("SettingsRow", () => {
     });
     try {
       const { container, win } = row;
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       const input = inputOf(container);
       await type(win, input, "Abcdef");
       expect(button(container, t("en", "common.save"))?.disabled).toBe(true);
@@ -151,12 +151,12 @@ describe("SettingsRow", () => {
     });
     try {
       const { container, win } = row;
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       await type(win, inputOf(container), "Draft");
       await click(win, button(container, t("en", "common.cancel")));
       expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme");
 
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       const reopened = inputOf(container);
       expect(reopened?.value).toBe("Acme");
       await type(win, reopened, "Draft");
@@ -168,7 +168,7 @@ describe("SettingsRow", () => {
       expect(inputOf(container)).toBeNull();
       expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme");
       expect(saved).toEqual([]);
-      expect(win.document.activeElement?.textContent?.trim()).toBe(t("en", "common.edit"));
+      expect(win.document.activeElement?.textContent?.trim()).toBe(t("en", "settingsRow.edit"));
     } finally {
       await row.close();
     }
@@ -185,7 +185,7 @@ describe("SettingsRow", () => {
     });
     try {
       const { container, win } = row;
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       const input = inputOf(container);
       await type(win, input, "Atlas");
       const focusDisabled: boolean[] = [];
@@ -229,7 +229,7 @@ describe("SettingsRow", () => {
     });
     try {
       const { container, win } = row;
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       const input = inputOf(container);
       await type(win, input, "Acme Labs");
       const focusDisabled: boolean[] = [];
@@ -258,7 +258,7 @@ describe("SettingsRow", () => {
     const row = await mountRow({ onSave: () => gate.promise });
     try {
       const { container, win } = row;
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       const input = inputOf(container);
       await type(win, input, "Acme Labs");
       await submit(win, input?.closest("form") ?? null);
@@ -295,7 +295,7 @@ describe("SettingsRow", () => {
       expect(readOnly.container.querySelector("a")?.getAttribute("href")).toBe(
         "/dashboard/ws_acme/repos/all?tab=settings",
       );
-      expect(button(readOnly.container, t("en", "common.edit"))).toBeUndefined();
+      expect(button(readOnly.container, t("en", "settingsRow.edit"))).toBeUndefined();
       expect(readOnly.container.querySelector("input")).toBeNull();
     } finally {
       await readOnly.close();
@@ -306,7 +306,7 @@ describe("SettingsRow", () => {
       onSave: async () => ({ ok: true, message: "Saved." }),
     });
     try {
-      expect(button(locked.container, t("en", "common.edit"))?.disabled).toBe(true);
+      expect(button(locked.container, t("en", "settingsRow.edit"))?.disabled).toBe(true);
     } finally {
       await locked.close();
     }
@@ -370,7 +370,7 @@ describe("SettingsRow", () => {
       await click(win, restore);
       expect(restored).toBe(1);
 
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       const editorBox = container.querySelector('[data-slot="settings-row-editor"]')!;
       expect(editorBox).not.toBeNull();
       expect(editorBox.className).toContain("bg-(--surface-recessed)");
@@ -387,7 +387,7 @@ describe("SettingsRow", () => {
       expect(container.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
       expect(bubbleCount).toBe(0);
 
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       const reopenedDraft = customDraft;
       expect(container.querySelector("textarea")).not.toBeNull();
       const form = container.querySelector('[data-slot="settings-row-editor"]')!;
@@ -425,7 +425,7 @@ describe("SettingsRow", () => {
     const container = raw as unknown as Element;
     await act(async () => root.render(createElement(ControlledHarness)));
     try {
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       expect(container.querySelector('[data-slot="settings-row-editor"]')).not.toBeNull();
       expect(container.querySelector('[data-slot="settings-row-editor"] [role="alert"]')?.textContent).toBe(
         "External validation message",
@@ -463,7 +463,7 @@ describe("SettingsRow", () => {
     const apiRoot = createRoot(apiHost as unknown as Element);
     await act(async () => apiRoot.render(createElement(ApiCloseHarness)));
     try {
-      await click(apiDom.win, button(apiContainer, t("en", "common.edit")));
+      await click(apiDom.win, button(apiContainer, t("en", "settingsRow.edit")));
       expect(apiContainer.querySelector('[data-slot="settings-row-editor"]')).not.toBeNull();
       await click(apiDom.win, apiContainer.querySelector("#editor-api-close"));
       expect(apiCloseCancelled).toBe(1);
@@ -482,7 +482,7 @@ describe("SettingsRow", () => {
           : { ok: true, message: "Accepted" },
     });
     try {
-      await click(row.win, button(row.container, t("en", "common.edit")));
+      await click(row.win, button(row.container, t("en", "settingsRow.edit")));
       await click(row.win, button(row.container, t("en", "common.save")));
       expect(row.container.querySelector('[data-slot="settings-row-editor"] [role="alert"]')?.textContent).toBe(
         "Rejected by server",
