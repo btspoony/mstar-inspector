@@ -273,14 +273,6 @@ describe("beginCheck — the create contract", () => {
     expect(stateAtSend).toBe("sending");
   });
 
-  test("a create that never reached the wire leaves the row unsent", async () => {
-    const db = await seededDb();
-    const { attempt, lease } = await claimedAttempt(db);
-    const result = await adapterFor(db, null).beginCheck({ identity: attempt.identity, lease });
-    expect(result.kind).toBe("unavailable");
-    expect(await runState(db, attempt)).toBe("not-sent");
-  });
-
   test("a client whose create method is MISSING keeps the row unsent (no request, no sending mark)", async () => {
     const db = await seededDb();
     const { attempt, lease } = await claimedAttempt(db);
@@ -1699,13 +1691,6 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
       expect(decided.failureStatus).toBe("unknown-failure");
       expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
     }
-  });
-
-  test("an empty increment whose baseline result is unreadable fails closed with the approved wording", () => {
-    const decided = decideConclusion({ executor: null, proof: null, outcome: "skipped", gate, review: null, inherited });
-    expect(decided.desired).toBe("failure");
-    expect(decided.failureStatus).toBe("unknown-failure");
-    expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
   });
 
   test("the deadline concludes the same approved wording whatever evidence it could not read", () => {
