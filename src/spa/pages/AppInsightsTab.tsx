@@ -6,6 +6,8 @@ import { Skeleton, StatusBadge, cn, tabsListVariants, tabsTriggerClasses } from 
 import { fetchJson } from "../api";
 import { readBoot, type SpaBoot } from "../boot";
 import { apiBase } from "../workspace-base";
+import { usePathname } from "../router";
+import { workspaceRefOf } from "../routes";
 import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
 import { SearchableCombobox } from "../components/SearchableCombobox";
@@ -51,8 +53,8 @@ import { MUST_FIX_SEVERITY, type FindingSeverity } from "../../contracts/finding
 import { TrendChart } from "@/components/charts/TrendChart";
 import { FeedbackPromotionCandidatesCard } from "./FeedbackPromotionCandidatesCard";
 
-function canManageFromBoot(boot: SpaBoot): boolean {
-  const ref = boot.workspaceRef;
+function canManageFromBoot(boot: SpaBoot, workspaceRef?: string | null): boolean {
+  const ref = workspaceRef ?? boot.workspaceRef;
   const membership = (boot.memberships ?? []).find((row) => row.id === ref || row.slug === ref);
   return membership === undefined ? true : membership.role === "owner" || membership.role === "admin";
 }
@@ -75,7 +77,9 @@ export function AppInsightsTab({
   onSearch: (next: AppDetailSearch) => void;
   canManage?: boolean;
 }) {
-  const resolvedCanManage = canManage ?? canManageFromBoot(readBoot());
+  const pathname = usePathname();
+  const workspaceRef = workspaceRefOf(pathname);
+  const resolvedCanManage = canManage ?? canManageFromBoot(readBoot(), workspaceRef);
   const [data, setData] = useState<InsightsSummary | null>(null);
   const [quality, setQuality] = useState<QualityMetrics | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
@@ -88,7 +92,7 @@ export function AppInsightsTab({
   useEffect(() => {
     let cancelled = false;
     setState("loading");
-    fetchJson(scopedInsightsSummaryUrl(apiBase(), scope, search.window, repo))
+    fetchJson(scopedInsightsSummaryUrl(apiBase(pathname), scope, search.window, repo))
       .then((raw) => {
         if (cancelled) return;
         const parsed = parseInsights(raw);
@@ -106,7 +110,7 @@ export function AppInsightsTab({
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, search.window, repo, reloadNonce]);
+  }, [scopeKey, workspaceRef, search.window, repo, reloadNonce]);
 
   function onWindowChange(next: string): void {
     if (!(INSIGHTS_WINDOWS as readonly string[]).includes(next)) return;
@@ -261,7 +265,13 @@ export function AppInsightsTab({
         {activeSection === "quality" ? (
           <div className="flex flex-col gap-3.5">
             {quality !== null ? (
-              <QualityMetricsSection locale={locale} metrics={quality} scope={scope} repo={repo} />
+              <QualityMetricsSection
+                locale={locale}
+                metrics={quality}
+                scope={scope}
+                repo={repo}
+                queueBase={apiBase(pathname)}
+              />
             ) : null}
             <div className="rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card) p-3.5 [&_h2]:text-sm [&_section]:p-0 [&_section]:border-b-0">
               <FeedbackPromotionCandidatesCard locale={locale} scope={scope} canManage={resolvedCanManage} />
@@ -311,6 +321,8 @@ export function TokenUsageSection({
   windowDays: string;
   repo: string;
 }) {
+  const pathname = usePathname();
+  const workspaceRef = workspaceRefOf(pathname);
   const [data, setData] = useState<TokenUsagePayload | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const scopeKey = readScopeKey(scope);
@@ -319,7 +331,7 @@ export function TokenUsageSection({
   useEffect(() => {
     let cancelled = false;
     setState("loading");
-    fetchJson(scopedTokenUsageUrl(apiBase(), scope, windowDays, wireRepo))
+    fetchJson(scopedTokenUsageUrl(apiBase(pathname), scope, windowDays, wireRepo))
       .then((raw) => {
         if (cancelled) return;
         const parsed = parseTokenUsage(raw);
@@ -336,7 +348,7 @@ export function TokenUsageSection({
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, windowDays, wireRepo]);
+  }, [scopeKey, workspaceRef, windowDays, wireRepo]);
 
   const pending = state === "loading";
 
@@ -1165,11 +1177,13 @@ export function QualityMetricsSection({
   metrics,
   scope,
   repo = "",
+  queueBase,
 }: {
   locale: SpaBoot["locale"];
   metrics: QualityMetrics;
   scope?: ReadScope;
   repo?: string;
+  queueBase?: string;
 }) {
   const showRepo = scope?.kind === "workspace" && repo === "";
   const reasons = topUnverifiableReasons(metrics.unverifiable_by_reason, 20);
@@ -1240,15 +1254,15 @@ export function QualityMetricsSection({
         },
   ];
 
-  const queueBase = apiBase();
+  const resolvedQueueBase = queueBase ?? apiBase();
   const hotspotQueueHref = (row: QualityMetrics["hotspot_files"][number]): string => {
     if (scope?.kind === "target") {
-      return `${queueBase}/repos/${encodeURIComponent(scope.targetId)}?tab=pull-requests`;
+      return `${resolvedQueueBase}/repos/${encodeURIComponent(scope.targetId)}?tab=pull-requests`;
     }
     const repoFilter = row.repo ?? repo;
     return repoFilter === ""
-      ? `${queueBase}/prs`
-      : `${queueBase}/prs?repo=${encodeURIComponent(repoFilter)}`;
+      ? `${resolvedQueueBase}/prs`
+      : `${resolvedQueueBase}/prs?repo=${encodeURIComponent(repoFilter)}`;
   };
   const hotspotRepoColumn: DataTableColumn<QualityMetrics["hotspot_files"][number]> = {
     header: t(locale, "insights.quality.repo"),

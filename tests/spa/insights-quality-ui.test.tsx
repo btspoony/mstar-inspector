@@ -472,6 +472,76 @@ describe("AppInsightsTab quality_metrics wiring", () => {
   });
 });
 
+describe("AppInsightsTab workspace switch isolation", () => {
+  test("a same-page workspace ref change refetches summary and quality for the new workspace", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws1/insights");
+    const realFetch = globalThis.fetch;
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes("/ws2/")) {
+        return json({
+          ...SUMMARY,
+          reviews_total: 22,
+          quality_metrics: {
+            ...METRICS,
+            addressed_rate: 0.8,
+            hotspot_files: [{ file_path: "src/ws2.ts", repo: "acme/ws2", total: 7, addressed: 4, open: 3 }],
+          },
+        });
+      }
+      return json({
+        ...SUMMARY,
+        reviews_total: 11,
+        quality_metrics: {
+          ...METRICS,
+          addressed_rate: 0.3,
+          hotspot_files: [{ file_path: "src/ws1.ts", repo: "acme/ws1", total: 5, addressed: 3, open: 2 }],
+        },
+      });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const search: AppDetailSearch = { tab: "settings", window: "30", repo: "", pr: "", section: "quality" };
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInsightsTab, {
+            locale: "en",
+            scope: { kind: "workspace" },
+            search,
+            onSearch: () => {},
+          }),
+        ),
+      );
+      await act(async () => {});
+      expect(calls.filter((url) => url.includes("/insights/summary?"))).toEqual([
+        "/dashboard/ws1/api/insights/summary?window=30&include=repos",
+      ]);
+      expect(container.querySelector('[data-slot="insights-quality"]')?.textContent).toContain("acme/ws1");
+      expect(container.querySelector('[data-slot="insights-quality-kpi"]')?.textContent).toContain("30.0%");
+
+      win.history.pushState(null, "", "/dashboard/ws2/insights");
+      await act(async () => {
+        win.dispatchEvent(new win.PopStateEvent("popstate"));
+      });
+      await act(async () => {});
+      expect(calls.filter((url) => url.includes("/insights/summary?"))).toEqual([
+        "/dashboard/ws1/api/insights/summary?window=30&include=repos",
+        "/dashboard/ws2/api/insights/summary?window=30&include=repos",
+      ]);
+      expect(container.querySelector('[data-slot="insights-quality"]')?.textContent).toContain("acme/ws2");
+      expect(container.querySelector('[data-slot="insights-quality-kpi"]')?.textContent).toContain("80.0%");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});
+
 describe("Task 4 quality filters and tables", () => {
   const WITH_SCOPE: QualityMetrics = {
     ...METRICS,
