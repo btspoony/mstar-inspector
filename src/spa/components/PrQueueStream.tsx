@@ -374,6 +374,7 @@ export function PrQueueStream({
               aria-label={t(locale, "pullRequests.refreshAria")}
               disabled={loading || refreshing}
               onClick={onRefresh}
+              className="mobile:hidden"
             >
               <RefreshCw aria-hidden="true" />
             </Button>
@@ -507,7 +508,8 @@ export function PrQueueStream({
                         className={cn(
                           "flex min-w-0 cursor-pointer flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-(--border-subtle) px-3.5 py-2.5 transition-colors duration-(--duration-fast) ease-(--ease-in-out) last:border-b-0 hover:bg-(--surface-raised) mobile:flex-col mobile:items-stretch mobile:gap-y-1.5",
                           // orbit-row's ::before hairline would override the ticket-notch top cut.
-                          isActive ? "orbit-ticket-notch bg-(--surface-raised)" : "orbit-row",
+                          // The transparent 1px border keeps the active row height equal to orbit-row's.
+                          isActive ? "orbit-ticket-notch border border-transparent bg-(--surface-raised)" : "orbit-row",
                         )}
                       >
                         <div data-slot="queue-zone-pr" className="flex min-w-0 flex-1 flex-col mobile:flex-none">
