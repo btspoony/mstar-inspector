@@ -220,7 +220,7 @@ describe("dashboard-ux-v2 visual scenario table and measure contract", () => {
             t(locale, "pullRequests.queueTitle"),
           );
           const groups = [...doc.querySelectorAll("[data-group]")].map((el) => el.getAttribute("data-group"));
-          expect(groups).toEqual(["reviewing", "attention", "ready", "done"]);
+          expect(groups).toEqual(["attention", "reviewing", "ready", "done"]);
           const severityCells = [...doc.querySelectorAll('[data-slot="queue-severity"] [data-severity]')];
           expect(severityCells.length).toBeGreaterThan(0);
           for (const cell of severityCells) {

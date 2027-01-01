@@ -65,7 +65,7 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
           const groups = [...document.querySelectorAll("[data-group]")].map((el) =>
             el.getAttribute("data-group"),
           );
-          expect(groups).toEqual(["reviewing", "attention", "done"]);
+          expect(groups).toEqual(["attention", "reviewing", "done"]);
           expect(document.querySelector('[data-slot="page-header-title"]')?.textContent).toBe(
             t("en", "pullRequests.queueTitle"),
           );
@@ -76,7 +76,7 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
           const filterIds = [...document.querySelectorAll("[data-filter]")].map((el) =>
             el.getAttribute("data-filter"),
           );
-          expect(filterIds).toEqual(["all", "active", "reviewing", "attention", "ready", "done"]);
+          expect(filterIds).toEqual(["all", "active", "attention", "reviewing", "pending", "ready", "done"]);
           expect(document.querySelector('[data-filter="all"]')?.getAttribute("aria-pressed")).toBe("true");
         } else if (view === "queue-detail") {
           expect(container.textContent ?? "").toContain("Add workspace billing export filter");
