@@ -1,11 +1,3 @@
-/**
- * The deployment-private payment gateway boundary: ONE generic HMAC scheme for
- * signed inbound webhooks and browser handoff payloads.
- *
- * Nothing here knows a provider, a credential shape or a provider vocabulary.
- * Signatures are computed over the exact bytes received — a verifier that
- * parsed and re-serialized would accept a body the sender never signed.
- */
 import { base64urlEncode, timingSafeEqual } from "../dashboard/session";
 import { BILLING_SIGNATURE_PATTERN, type BillingHandoffPayload } from "../contracts/billing-wire";
 
@@ -29,7 +21,6 @@ async function hmacSha256(secret: string, data: Uint8Array<ArrayBuffer>): Promis
   return new Uint8Array(await crypto.subtle.sign("HMAC", key, data));
 }
 
-/** `timestamp + "." + rawBody`, with the body's bytes appended untouched. */
 function signedPayload(timestamp: string, rawBody: Uint8Array | string): Uint8Array<ArrayBuffer> {
   const prefix = enc.encode(`${timestamp}.`);
   const body = typeof rawBody === "string" ? enc.encode(rawBody) : rawBody;
@@ -60,10 +51,6 @@ export async function signBillingRequest(
   return hexOf(await hmacSha256(secret, signedPayload(timestamp, rawBody)));
 }
 
-/**
- * Why a signed request was refused. The distinctions exist for the route's
- * response mapping and for tests; none of them ever names a secret value.
- */
 type BillingSignatureCheck = "ok" | "missing" | "malformed" | "stale" | "mismatch";
 
 /**
@@ -86,14 +73,11 @@ export async function verifyBillingRequest(input: {
   }
   const nowSec = Math.floor((input.nowMs ?? Date.now()) / 1000);
   const windowSec = input.windowSec ?? BILLING_TIMESTAMP_WINDOW_SEC;
-  // A future timestamp is refused on the same bound: a skewed clock must not
-  // extend the window, and both directions are one comparison.
   if (Math.abs(nowSec - Number(timestamp)) > windowSec) return "stale";
   const expected = await hmacSha256(input.secret, signedPayload(timestamp, input.rawBody));
   return timingSafeEqual(bytesOfHex(signature), expected) ? "ok" : "mismatch";
 }
 
-/** The browser handoff bindings, or null when this deployment has no HTTPS target or secret. */
 type BillingHandoffConfig = { handoffUrl: string; secret: string };
 
 type BillingHandoffEnv = {

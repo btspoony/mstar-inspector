@@ -78,11 +78,9 @@ export type RelayInput = {
   level: "quick" | "default" | "deep";
 };
 
-/** Window into the chain for multi-bot evaluation (after a bot, or excluding some). */
 type ChainEvalOptions = {
   afterBotId?: string;
   excludeBotIds?: ReadonlySet<string>;
-  /** Single-bot callers stop at the first eligible candidate without reading later ones. */
   stopAfterFirst?: boolean;
 };
 
@@ -123,15 +121,11 @@ export async function readChain(
   }));
 }
 
-/** Everything a shared-bot candidate is judged against, read once per delivery. */
 type SharedBotReads = {
   profile: QuotaProfile;
-  /** Present (possibly with a NULL ceiling) only for bots that carry an override. */
   overrides: ReadonlyMap<string, number | null>;
   botUsage: ReadonlyMap<string, number>;
-  /** The commercial covering snapshot's rp_per_credit; null when unreadable or non-commercial. */
   rpPerCredit: number | null;
-  /** balanceMicros - reservedMicros from the zero-write Credit position read. */
   spendableMicros: number;
 };
 
@@ -139,7 +133,6 @@ function roundHalfUp(numerator: bigint, denominator: bigint): bigint {
   return (2n * numerator + denominator) / (2n * denominator);
 }
 
-/** Candidate shared-bot Credit price; null when the price is invalid or unrepresentable. */
 function sharedCreditPriceMicros(rp: number, rpPerCredit: number): number | null {
   if (!Number.isSafeInteger(rpPerCredit) || rpPerCredit <= 0) return null;
   const micros = roundHalfUp(
@@ -150,26 +143,11 @@ function sharedCreditPriceMicros(rp: number, rpPerCredit: number): number | null
   return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
-/**
- * The workspace's plan, read once when the walk first meets a shared candidate
- * and BEFORE any quota read. A plan that lacks the shared-bot capability is
- * refused without consulting quota at all, even when those tables are
- * unreadable, and an own bot further down the chain stays reachable.
- */
 async function readSharedBotPlan(db: DashboardD1, workspaceId: string, now: Date): Promise<PlanLimits> {
   const rows = await workspacePlanStatement(db, workspaceId, now).all();
   return decodeWorkspacePlanRows(rows.results, "saas");
 }
 
-/**
- * The workspace-level facts every shared-bot candidate is judged against:
- * its pinned profile, each chain bot's override and month usage, and (for
- * commercial plans) the covering catalog snapshot's rp_per_credit plus the
- * zero-write spendable Credit position. Read lazily on the first ELIGIBLE
- * shared candidate — the Own-bot (D15) and `self-hosted` paths return before
- * this is ever called, and a plan without the shared-bot capability never
- * reaches it.
- */
 async function readSharedBotReads(
   db: DashboardD1,
   workspaceId: string,
@@ -225,7 +203,6 @@ async function readSharedBotReads(
     spendableMicros = position.balanceMicros - position.reservedMicros;
   }
 
-  // Kept as a configuration check: a profile that omits the plan's ceiling is a defect.
   planMonthlyRp(decoded.profile.id, decoded.monthlyRpByPlan, plan.id);
 
   return {
@@ -282,7 +259,6 @@ export async function selectReviewBotChain(
   if (candidates.length === 0) return { kind: "refused", refusal: { kind: "no-review-bot" } };
 
   const month = quotaMonth(now);
-  // Every bot a shared-bot read can be about: shared, and not the caller's own.
   const sharedBotIds = candidates
     .filter((bot) => bot.scope === "shared" && bot.workspaceId !== target.workspace_id)
     .map((bot) => bot.botId);
@@ -323,8 +299,6 @@ export async function selectReviewBotChain(
     try {
       plan ??= await readSharedBotPlan(db, target.workspace_id, now);
       if (!plan.sharedBotAllowed) {
-        // For a SaaS Free workspace the live platform switch IS this plan
-        // capability, so the refusal names the switch instead of the plan.
         if (mode === "saas" && plan.id === FREE_PLAN_ID) {
           ineligibleReason ??= "disabled_by_platform";
         } else {
@@ -359,7 +333,6 @@ export async function selectReviewBotChain(
 
       const cost = rpFor(level, bot.multiplier, reads.profile);
       if (cost === null) return collectedOr({ kind: "entitlement-unreadable" });
-      // Unlimited is the non-commercial tier: no Credit admission read or price.
       if (plan.id !== UNLIMITED_PLAN_ID) {
         if (reads.rpPerCredit === null) {
           return collectedOr({ kind: "entitlement-unreadable" });

@@ -1,12 +1,3 @@
-/**
- * The SaaS-only inbound catalog webhook: `POST /api/billing/catalog`.
- *
- * The deployment-private gateway signs one complete catalog snapshot and
- * delivers it here; Inspector validates the exact signed bytes, then merges
- * the plan terms with its own Inspector-owned entitlements and quota profile
- * as immutable catalog versions. Every answer is no-store, and self-hosted
- * refuses before any configuration, signature or database work.
- */
 import { Hono } from "hono";
 import type { D1Database } from "@cloudflare/workers-types";
 import {
@@ -51,7 +42,6 @@ export function parseCatalogRequest(rawBody: Uint8Array): BillingCatalogSnapshot
   return result.success ? result.data : null;
 }
 
-/** Read the body without buffering past the cap; null means "too large". */
 async function readBodyWithinLimit(request: Request, limit: number): Promise<Uint8Array | null> {
   const stream = request.body;
   if (stream === null) return new Uint8Array(0);
@@ -80,7 +70,6 @@ async function readBodyWithinLimit(request: Request, limit: number): Promise<Uin
 export const billingCatalogApp = new Hono<{ Bindings: BillingCatalogRouteEnv }>();
 
 billingCatalogApp.post("/api/billing/catalog", async (c) => {
-  // Self-hosted has no billing face; refuse before any config, signature or DB work.
   if (c.env.DEPLOYMENT_MODE !== "saas") return c.body(null, 404, NO_STORE);
 
   const secret = billingGatewaySecret(c.env);

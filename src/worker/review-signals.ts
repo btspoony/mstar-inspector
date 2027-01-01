@@ -1,21 +1,3 @@
-/**
- * The review-result signal outbox lane (architecture note
- * `review-result-monitoring-architecture` §4.5).
- *
- * One bounded sweep pass enqueues the due `review_signal_outbox` rows onto the
- * Cloudflare Queue producer (`REVIEW_SIGNAL_QUEUE`) as raw `review-result/v1`
- * JSON bodies. The row was made durable by migration 0167's triggers, so this
- * lane is the only sender: it never reads review facts, never touches
- * settlement state, and its outcome is the row's own delivery state.
- *
- * A resolved `sendBatch` is the enqueue acknowledgement. A rejected send retries
- * with bounded exponential backoff until the attempt cap files the row
- * `exhausted` (replayable, never silently dropped); a malformed row is filed
- * `failed` / `invalid-row` without touching the queue.
- *
- * Warn-only: this module never throws into `runSweep`, and no row value or
- * driver message reaches a log line unredacted.
- */
 import type { Queue } from "@cloudflare/workers-types";
 import { REVIEW_HALT_CODES } from "../contracts/failure-codes";
 import {
@@ -26,11 +8,6 @@ import {
 import { redactSecrets } from "../pipeline/redact";
 import type { D1Like } from "../store/types";
 
-/**
- * The due-row scan. Binds: `maxAttempts`, `nowMs`, `outboxCap`. Ordering is
- * `next_attempt_ms`, so a row held back by backoff lets younger rows overtake it
- * — the receiver tolerates a success arriving before the failure it recovers.
- */
 const REVIEW_SIGNAL_OUTBOX_SQL = `SELECT event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
             occurred_ms, recorded_ms, settlement, origin, attempts
        FROM review_signal_outbox
@@ -38,18 +15,14 @@ const REVIEW_SIGNAL_OUTBOX_SQL = `SELECT event_id, kind, cause, stage, app_versi
       ORDER BY next_attempt_ms
       LIMIT ?`;
 
-/** Base of the backoff `retry_ms · 2^(attempts−1)` (§4.5 default). */
 const REVIEW_SIGNAL_RETRY_DEFAULT_MS = 60_000;
-/** Sender attempts before a row is filed `failed` / `exhausted` (§4.5 default). */
 const REVIEW_SIGNAL_MAX_ATTEMPTS_DEFAULT = 8;
-/** Rows posted per sweep — also the per-statement backfill cap (§4.5 default). */
 const REVIEW_SIGNAL_OUTBOX_CAP_DEFAULT = 50;
 /**
  * One backoff step never exceeds this. The ceiling is a sender protocol bound (it
  * keeps a poisoned receiver from parking signals for a day), not a tunable.
  */
 export const REVIEW_SIGNAL_RETRY_CEILING_MS = 6 * 3_600_000;
-/** Same single-line bound as `SWEEP_LOG_DETAIL_MAX`. */
 const REVIEW_SIGNAL_DETAIL_MAX = 500;
 
 /**
@@ -73,7 +46,6 @@ export type ReviewSignalDeps = {
   queue: Queue<ReviewSignalBody>;
 };
 
-/** Cloudflare Queues' per-`sendBatch` message cap; a larger due set is chunked. */
 const REVIEW_SIGNAL_QUEUE_BATCH_MAX = 100;
 
 /**
@@ -96,7 +68,6 @@ type ReviewSignalLog = {
 
 type ReviewSignalFlushCounts = { sent: number; failed: number; exhausted: number };
 
-/** The generic secret-shape redaction, then cap the line. */
 function signalDetail(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   const detail = redactSecrets(raw);
@@ -105,29 +76,11 @@ function signalDetail(error: unknown): string {
     : `${detail.slice(0, REVIEW_SIGNAL_DETAIL_MAX - 1)}…`;
 }
 
-/**
- * The three bounded backfill passes (architecture §4.6). Each selects only
- * facts that are ALREADY durable in D1 and writes at most `cap` rows with
- * `INSERT OR IGNORE` on the outbox primary key, so a repeated or overlapping
- * pass cannot duplicate a signal. The version is `unknown` everywhere: nothing
- * is inferred from a deploy date.
- *
- * The column list is the §4.6 fifteen-value shape, `origin` after `settlement`.
- * `next_attempt_ms`/`created_ms` are the pass instant, so a backfilled row is
- * immediately due.
- */
 const BACKFILL_COLUMNS = `(event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
             occurred_ms, recorded_ms, settlement, origin, next_attempt_ms, created_ms)`;
 
-/** Positional placeholders after the four leading bind parameters; the codes come from the single contract list. */
 const HALT_PLACEHOLDERS = REVIEW_HALT_CODES.map((_, index) => `?${5 + index}`).join(", ");
 
-/**
- * The settlement-record subquery, restated for a handoff alias (`h`): the
- * attempt-keyed row first, else the earliest row carrying the attempt's
- * `track_id` that is not a `<attemptId>:…` sub-row. Binds nothing; the attempt
- * id is the correlated `h.attempt_id`.
- */
 const settlementRecordOf = (column: "error_code" | "stage") => `CASE
          WHEN EXISTS (SELECT 1 FROM review_failures f WHERE f.id = h.attempt_id)
          THEN (SELECT f.${column} FROM review_failures f WHERE f.id = h.attempt_id)
@@ -138,19 +91,12 @@ const settlementRecordOf = (column: "error_code" | "stage") => `CASE
                 ORDER BY f.created_at ASC LIMIT 1)
        END`;
 
-/** The parse-failure evidence a degraded publication leaves before settling. */
 const parseRowOf = (column: "error_code" | "stage" | "head_sha") =>
   `(SELECT p.${column} FROM review_failures p WHERE p.id = h.attempt_id || ':parse')`;
 
-/**
- * The row owns a terminal failure: a landed `failure-row`, or the durable
- * `<attemptId>:parse` row a degraded publication wrote before settling. The
- * second is failure evidence with no settlement effect of its own.
- */
 const HANDOFF_FAILURE_EVIDENCE = `(instr(h.settled_effects, '"failure-row"') > 0
        OR EXISTS (SELECT 1 FROM review_failures p WHERE p.id = h.attempt_id || ':parse'))`;
 
-/** Binds: `fromMs`, `toMs`, `nowMs`, `cap`, then `REVIEW_HALT_CODES`. */
 const REVIEW_SIGNAL_BACKFILL_FAILURES_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
   SELECT h.attempt_id, 'failure',
          COALESCE(${settlementRecordOf("error_code")}, ${parseRowOf("error_code")}),
@@ -175,12 +121,6 @@ const REVIEW_SIGNAL_BACKFILL_FAILURES_SQL = `INSERT OR IGNORE INTO review_signal
    ORDER BY h.settled_ms
    LIMIT ?4`;
 
-/**
- * Only the successful reviews of pull requests that carry a BACKFILLED failure,
- * so a seven-day window does not emit one signal per successful review. Binds:
- * `fromMs`, `toMs`, `nowMs`, `cap` — and runs after the failure pass, whose rows
- * it matches.
- */
 const REVIEW_SIGNAL_BACKFILL_SUCCESSES_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
   SELECT h.attempt_id, 'success', NULL, NULL, 'unknown',
          COALESCE(lower(json_extract(h.payload_json, '$.owner')), ''),
@@ -204,14 +144,6 @@ const REVIEW_SIGNAL_BACKFILL_SUCCESSES_SQL = `INSERT OR IGNORE INTO review_signa
    ORDER BY h.settled_ms
    LIMIT ?4`;
 
-/**
- * Pre-attempt failures inside the window: a `review_failures` row no handoff
- * owns. `created_at` is the `YYYY-MM-DD HH:MM:SS` UTC contract (0010), so the
- * window bounds are rendered to that shape and the created_at index serves the
- * scan. `maintenance_deferred` and `REVIEW_HALT_CODES` are excluded — they
- * have their own lanes. Binds: `fromIso`, `toIso`, `nowMs`, `cap`, then
- * `REVIEW_HALT_CODES`.
- */
 const REVIEW_SIGNAL_BACKFILL_UNOWNED_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
   SELECT 'rf:' || f.id, 'failure', f.error_code, f.stage, 'unknown', lower(f.owner), lower(f.repo),
          f.pr_number, f.head_sha,

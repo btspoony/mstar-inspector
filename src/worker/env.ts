@@ -20,17 +20,9 @@ export type Env = {
   ALERT_WEBHOOK_URL?: string;
   PLATFORM_OPERATORS?: string;
   DEPLOYMENT_MODE?: string;
-  /** "true" stamps outbound billing handoffs as live-mode; unset/false is test-mode. */
   BILLING_LIVEMODE?: string;
-  /** Absolute https browser handoff endpoint for subscription commands; SaaS-only. */
   BILLING_HANDOFF_URL?: string;
-  /** Shared HMAC secret for signed handoff payloads and inbound billing webhooks. */
   BILLING_GATEWAY_SECRET?: string;
-  /**
-   * Optional Cloudflare Queue producer for the review-result signal lane.
-   * Absent (for example a self-hosted deployment that removed the producer
-   * entry) turns the lane off and the outbox rows accumulate harmlessly.
-   */
   REVIEW_SIGNAL_QUEUE?: Queue<ReviewSignalBody>;
 };
 
