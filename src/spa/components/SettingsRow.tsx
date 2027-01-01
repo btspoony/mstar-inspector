@@ -335,6 +335,7 @@ export function SettingsRow({
             type="button"
             variant="outline"
             size="sm"
+            className="mobile:min-h-11 mobile:min-w-11"
             disabled={disabled}
             aria-label={editAriaLabel}
             aria-expanded={editing}
@@ -350,6 +351,7 @@ export function SettingsRow({
             type="button"
             variant="ghost"
             size="sm"
+            className="mobile:min-h-11 mobile:min-w-11"
             disabled={disabled || busy || restoreDisabled}
             aria-label={restoreAriaLabel}
             title={restoreTitle}

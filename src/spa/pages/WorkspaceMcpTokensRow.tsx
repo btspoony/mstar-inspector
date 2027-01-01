@@ -405,8 +405,8 @@ export function WorkspaceMcpTokensRow({
                     }}
                     className={
                       selected
-                        ? "-mb-px shrink-0 whitespace-nowrap border-b-2 border-(--tone-accent-fg) px-3 py-2 text-xs font-semibold text-(--text-primary)"
-                        : "-mb-px shrink-0 whitespace-nowrap border-b-2 border-transparent px-3 py-2 text-xs font-medium text-(--text-muted) hover:text-(--text-primary)"
+                        ? "-mb-px shrink-0 whitespace-nowrap border-b-2 border-(--tone-accent-fg) px-3 py-2 text-xs font-semibold text-(--text-primary) mobile:inline-flex mobile:items-center mobile:min-h-11 mobile:min-w-11"
+                        : "-mb-px shrink-0 whitespace-nowrap border-b-2 border-transparent px-3 py-2 text-xs font-medium text-(--text-muted) hover:text-(--text-primary) mobile:inline-flex mobile:items-center mobile:min-h-11 mobile:min-w-11"
                     }
                   >
                     {snippet.label}
@@ -503,7 +503,7 @@ export function WorkspaceMcpTokensRow({
                     setScope(event.target.value === WRITE_SCOPE ? "write" : "read");
                     setMintError(null);
                   }}
-                  className="h-(--control-h-md) rounded-(--radius-control) border border-(--border-default) bg-(--surface-recessed) px-2 font-mono text-xs text-(--text-primary)"
+                  className="orbit-picker h-(--control-h-md) rounded-(--radius-control) border border-(--border-default) bg-(--surface-recessed) px-2 font-mono text-xs text-(--text-primary) mobile:min-h-11"
                 >
                   <option value={READ_SCOPE}>{READ_SCOPE}</option>
                   <option value={WRITE_SCOPE}>{WRITE_SCOPE}</option>
@@ -532,7 +532,7 @@ export function WorkspaceMcpTokensRow({
               <a
                 href={upgradeHref}
                 onClick={(event) => spaClick(upgradeHref, event)}
-                className="text-sm font-medium text-(--focus-ring) hover:underline"
+                className="text-sm font-medium text-(--focus-ring) hover:underline mobile:inline-flex mobile:items-center mobile:min-h-11"
               >
                 {t(locale, "workspace.mcpTokensUpgradeAction")}
               </a>

@@ -549,6 +549,7 @@ function SaasPlanUsage({
                     type="button"
                     variant="ghost"
                     size="icon-sm"
+                    className="mobile:min-w-11 mobile:min-h-11"
                     aria-label={t(locale, "workspace.planUsageMoreActions")}
                     disabled={busy !== null}
                   >
@@ -962,7 +963,8 @@ function AccountingTooltip({ locale, free }: { locale: Locale; free?: boolean })
       <button
         ref={triggerRef}
         type="button"
-        className="cursor-pointer border-0 bg-transparent p-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted) underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus-ring)"
+        data-slot="button"
+        className="cursor-pointer border-0 bg-transparent p-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted) underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus-ring) mobile:inline-flex mobile:items-center mobile:min-h-11"
         aria-describedby={open ? tooltipId : undefined}
         aria-expanded={open}
         onClick={() => setOpen(true)}

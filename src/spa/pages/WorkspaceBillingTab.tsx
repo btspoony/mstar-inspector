@@ -183,6 +183,7 @@ function LotsGroupCard({
             <button
               key={value}
               type="button"
+              data-slot="button"
               aria-pressed={filter === value}
               data-filter={value}
               className="orbit-segmented-item orbit-capsule inline-flex cursor-pointer items-center justify-center rounded-(--radius-pill) px-2.5 py-1 text-xs font-medium text-(--text-muted) transition-colors hover:text-(--text-primary) aria-pressed:text-(--text-primary)"

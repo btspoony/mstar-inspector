@@ -586,49 +586,55 @@ export function ReviewRulesCard({
           {t(locale, FIELD_LABEL_KEYS[field])}
         </label>
         {field === "customRules" ? (
-          <textarea
-            id={controlId}
-            value={customRulesText}
-            disabled={inputDisabled}
-            aria-invalid={errorMessage !== null ? true : undefined}
-            aria-describedby={errorMessage !== null ? `${controlId}-error` : undefined}
-            placeholder={t(locale, "reviewRules.customRulesPlaceholder")}
-            onChange={(event) => {
-              setCustomRulesText(event.target.value);
-              setRestoreFeedback(null);
-            }}
-            className="min-h-24 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
-          />
+          <div className="orbit-field max-w-2xl rounded-(--radius-control)">
+            <textarea
+              id={controlId}
+              value={customRulesText}
+              disabled={inputDisabled}
+              aria-invalid={errorMessage !== null ? true : undefined}
+              aria-describedby={errorMessage !== null ? `${controlId}-error` : undefined}
+              placeholder={t(locale, "reviewRules.customRulesPlaceholder")}
+              onChange={(event) => {
+                setCustomRulesText(event.target.value);
+                setRestoreFeedback(null);
+              }}
+              className="min-h-24 w-full rounded-(--radius-control) bg-transparent px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) disabled:cursor-not-allowed disabled:opacity-50"
+            />
+          </div>
         ) : null}
         {field === "pathIgnoreGlobs" ? (
-          <textarea
-            id={controlId}
-            value={globsText}
-            disabled={inputDisabled}
-            aria-invalid={errorMessage !== null ? true : undefined}
-            aria-describedby={errorMessage !== null ? `${controlId}-error` : undefined}
-            placeholder={t(locale, "reviewRules.pathIgnoreGlobsPlaceholder")}
-            onChange={(event) => {
-              setGlobsText(event.target.value);
-              setRestoreFeedback(null);
-            }}
-            className="min-h-20 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
-          />
+          <div className="orbit-field max-w-2xl rounded-(--radius-control)">
+            <textarea
+              id={controlId}
+              value={globsText}
+              disabled={inputDisabled}
+              aria-invalid={errorMessage !== null ? true : undefined}
+              aria-describedby={errorMessage !== null ? `${controlId}-error` : undefined}
+              placeholder={t(locale, "reviewRules.pathIgnoreGlobsPlaceholder")}
+              onChange={(event) => {
+                setGlobsText(event.target.value);
+                setRestoreFeedback(null);
+              }}
+              className="min-h-20 w-full rounded-(--radius-control) bg-transparent px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) disabled:cursor-not-allowed disabled:opacity-50"
+            />
+          </div>
         ) : null}
         {field === "targetBranches" ? (
-          <textarea
-            id={controlId}
-            value={branchesText}
-            disabled={inputDisabled}
-            aria-invalid={errorMessage !== null ? true : undefined}
-            aria-describedby={errorMessage !== null ? `${controlId}-error` : undefined}
-            placeholder={t(locale, "reviewRules.targetBranchesPlaceholder")}
-            onChange={(event) => {
-              setBranchesText(event.target.value);
-              setRestoreFeedback(null);
-            }}
-            className="min-h-20 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
-          />
+          <div className="orbit-field max-w-2xl rounded-(--radius-control)">
+            <textarea
+              id={controlId}
+              value={branchesText}
+              disabled={inputDisabled}
+              aria-invalid={errorMessage !== null ? true : undefined}
+              aria-describedby={errorMessage !== null ? `${controlId}-error` : undefined}
+              placeholder={t(locale, "reviewRules.targetBranchesPlaceholder")}
+              onChange={(event) => {
+                setBranchesText(event.target.value);
+                setRestoreFeedback(null);
+              }}
+              className="min-h-20 w-full rounded-(--radius-control) bg-transparent px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) disabled:cursor-not-allowed disabled:opacity-50"
+            />
+          </div>
         ) : null}
         {field === "outputLanguage" ? (
           <SearchableCombobox
