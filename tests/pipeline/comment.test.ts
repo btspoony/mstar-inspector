@@ -738,6 +738,24 @@ describe("report sections (mstar.report/v1 side document)", () => {
     contextCoverage: "complete",
   };
 
+  const acBody = (linkedIssueAc: string) =>
+    buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "e7c109b",
+          overview: "Fixes it.",
+          linkedIssueAc,
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+
   test("buildRevalidatedSection renders one merged human-readable fold with resolved/dismissed counts", () => {
     const rows: ClosureRow[] = [
       {
@@ -1446,23 +1464,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
   });
 
   test("TIP requires every linked-issue AC line to be met", () => {
-    const body = buildReviewBody(
-      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
-      0,
-      {
-        report: {
-          schema: "mstar.report/v1",
-          headSha: "e7c109b",
-          overview: "Fixes it.",
-          // A line without met/unmet/cut must not count toward "All met".
-          linkedIssueAc: "- AC-1 — met\n- AC-2 — note only",
-          verified: "none",
-          rejected: "none",
-          planToFix: "none",
-        },
-        revalidated: "none",
-      },
-    );
+    const body = acBody("- AC-1 — met\n- AC-2 — note only");
     expect(body).not.toContain("> [!TIP]");
     expect(body).toContain("> [!WARNING]");
     expect(body).toContain("Linked-issue AC: 1 / 2 passed");
@@ -1478,44 +1480,14 @@ describe("report sections (mstar.report/v1 side document)", () => {
       ["- AC-1 — partially met", "0 / 1 passed"],
       ["- AC-1 — partial", "0 / 1 passed"],
     ] as const) {
-      const body = buildReviewBody(
-        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
-        0,
-        {
-          report: {
-            schema: "mstar.report/v1",
-            headSha: "e7c109b",
-            overview: "Fixes it.",
-            linkedIssueAc: ac,
-            verified: "none",
-            rejected: "none",
-            planToFix: "none",
-          },
-          revalidated: "none",
-        },
-      );
+      const body = acBody(ac);
       expect(body).not.toContain("> [!TIP]");
       expect(body).not.toMatch(/All \d+ \/ \d+ linked-issue ACs verified/);
       expect(body).toContain("> [!WARNING]");
       expect(body).toContain(`Linked-issue AC: ${count}`);
     }
 
-    const mixed = buildReviewBody(
-      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
-      0,
-      {
-        report: {
-          schema: "mstar.report/v1",
-          headSha: "e7c109b",
-          overview: "Fixes it.",
-          linkedIssueAc: "- AC-1 — met\n- AC-2 — not met\n- AC-3 — partially met",
-          verified: "none",
-          rejected: "none",
-          planToFix: "none",
-        },
-        revalidated: "none",
-      },
-    );
+    const mixed = acBody("- AC-1 — met\n- AC-2 — not met\n- AC-3 — partially met");
     expect(mixed).not.toContain("> [!TIP]");
     expect(mixed).toContain("Linked-issue AC: 1 / 3 passed");
     expect(mixed).toContain("❌ AC-2 — not met");
@@ -1527,22 +1499,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
       "- No breaking API changes — met",
       "- Failed publication does not insert a result — met",
     ] as const) {
-      const body = buildReviewBody(
-        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
-        0,
-        {
-          report: {
-            schema: "mstar.report/v1",
-            headSha: "e7c109b",
-            overview: "Fixes it.",
-            linkedIssueAc: ac,
-            verified: "none",
-            rejected: "none",
-            planToFix: "none",
-          },
-          revalidated: "none",
-        },
-      );
+      const body = acBody(ac);
       expect(body).toContain("> [!TIP]");
       expect(body).toContain("All 1 / 1 linked-issue ACs verified");
       expect(body).toContain(`> - ✅ ${ac.slice(2)}`);
@@ -1559,22 +1516,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
       ["- AC-1 — not fully met", "- ❌ AC-1 — not fully met"],
       ["- AC-1 — never met", "- ❌ AC-1 — never met"],
     ] as const) {
-      const body = buildReviewBody(
-        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
-        0,
-        {
-          report: {
-            schema: "mstar.report/v1",
-            headSha: "e7c109b",
-            overview: "Fixes it.",
-            linkedIssueAc: ac,
-            verified: "none",
-            rejected: "none",
-            planToFix: "none",
-          },
-          revalidated: "none",
-        },
-      );
+      const body = acBody(ac);
       expect(body).not.toContain("> [!TIP]");
       expect(body).not.toMatch(/All \d+ \/ \d+ linked-issue ACs verified/);
       expect(body).toContain("> [!WARNING]");
@@ -1589,22 +1531,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
       "- AC-1 — met - verified by unit suite",
       "- AC-1 — met; unit tests pass",
     ] as const) {
-      const body = buildReviewBody(
-        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
-        0,
-        {
-          report: {
-            schema: "mstar.report/v1",
-            headSha: "e7c109b",
-            overview: "Fixes it.",
-            linkedIssueAc: ac,
-            verified: "none",
-            rejected: "none",
-            planToFix: "none",
-          },
-          revalidated: "none",
-        },
-      );
+      const body = acBody(ac);
       expect(body).toContain("> [!TIP]");
       expect(body).toContain("All 1 / 1 linked-issue ACs verified");
       expect(body).toContain(`> - ✅ ${ac.slice(2)}`);
@@ -1617,22 +1544,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
       ["- AC-1 — unmet: fails", "- ❌ AC-1 — unmet: fails"],
       ["- AC-1 — cut: out of scope", "- ⚠️ AC-1 — cut: out of scope"],
     ] as const) {
-      const body = buildReviewBody(
-        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
-        0,
-        {
-          report: {
-            schema: "mstar.report/v1",
-            headSha: "e7c109b",
-            overview: "Fixes it.",
-            linkedIssueAc: ac,
-            verified: "none",
-            rejected: "none",
-            planToFix: "none",
-          },
-          revalidated: "none",
-        },
-      );
+      const body = acBody(ac);
       expect(body).not.toContain("> [!TIP]");
       expect(body).not.toMatch(/All \d+ \/ \d+ linked-issue ACs verified/);
       expect(body).toContain("> [!WARNING]");
@@ -1642,22 +1554,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
   });
 
   test("AC parsing takes the first explicit status segment when later segments mention met", () => {
-    const body = buildReviewBody(
-      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
-      0,
-      {
-        report: {
-          schema: "mstar.report/v1",
-          headSha: "e7c109b",
-          overview: "Fixes it.",
-          linkedIssueAc: "- AC-1 — unmet: met on Linux only - check macOS",
-          verified: "none",
-          rejected: "none",
-          planToFix: "none",
-        },
-        revalidated: "none",
-      },
-    );
+    const body = acBody("- AC-1 — unmet: met on Linux only - check macOS");
     expect(body).not.toContain("> [!TIP]");
     expect(body).not.toContain("✅ AC-1");
     expect(body).toContain("> [!WARNING]");
@@ -1667,22 +1564,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
 
   test("AC parsing treats a prose segment mentioning partial as prose and reads a later met", () => {
     const ac = "- AC-1 — partial refunds are logged — met";
-    const body = buildReviewBody(
-      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
-      0,
-      {
-        report: {
-          schema: "mstar.report/v1",
-          headSha: "e7c109b",
-          overview: "Fixes it.",
-          linkedIssueAc: ac,
-          verified: "none",
-          rejected: "none",
-          planToFix: "none",
-        },
-        revalidated: "none",
-      },
-    );
+    const body = acBody(ac);
     expect(body).toContain("> [!TIP]");
     expect(body).toContain("All 1 / 1 linked-issue ACs verified");
     expect(body).toContain(`> - ✅ ${ac.slice(2)}`);
@@ -1690,22 +1572,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
   });
 
   test("AC parsing leaves met prose as unknown", () => {
-    const body = buildReviewBody(
-      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
-      0,
-      {
-        report: {
-          schema: "mstar.report/v1",
-          headSha: "e7c109b",
-          overview: "Fixes it.",
-          linkedIssueAc: "- AC-1 — met the goal",
-          verified: "none",
-          rejected: "none",
-          planToFix: "none",
-        },
-        revalidated: "none",
-      },
-    );
+    const body = acBody("- AC-1 — met the goal");
     expect(body).not.toContain("> [!TIP]");
     expect(body).toContain("> [!WARNING]");
     expect(body).toContain("Linked-issue AC: 0 / 1 passed");
