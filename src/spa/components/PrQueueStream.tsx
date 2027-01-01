@@ -10,16 +10,18 @@ import { ReviewingBadge } from "../pages/ReviewingBadge";
 import { isShortcutSuppressed } from "../shortcuts";
 import { verdictTone } from "../pages/pullRequestDetailModel";
 import { insightsRepoOptions, type PullRequestRow } from "../pages/data";
+import { clearQueueView, patchQueueView, readQueueView } from "../pages/pr-queue-state";
 
-export type PrQueueGroupId = "reviewing" | "attention" | "ready" | "done";
+export type PrQueueGroupId = "attention" | "reviewing" | "pending" | "ready" | "done";
 export type PrQueueStateFilter = "all" | "active" | PrQueueGroupId;
 
-const GROUP_ORDER: readonly PrQueueGroupId[] = ["reviewing", "attention", "ready", "done"];
+const GROUP_ORDER: readonly PrQueueGroupId[] = ["attention", "reviewing", "pending", "ready", "done"];
 const STATE_FILTERS: readonly PrQueueStateFilter[] = [
   "all",
   "active",
-  "reviewing",
   "attention",
+  "reviewing",
+  "pending",
   "ready",
   "done",
 ];
@@ -27,15 +29,17 @@ const STATE_FILTERS: readonly PrQueueStateFilter[] = [
 const FILTER_LABEL_KEY = {
   all: "pullRequests.filterStateAll",
   active: "pullRequests.filterStateActive",
-  reviewing: "pullRequests.filterStateReviewing",
   attention: "pullRequests.filterStateAttention",
+  reviewing: "pullRequests.filterStateReviewing",
+  pending: "pullRequests.filterStatePending",
   ready: "pullRequests.filterStateReady",
   done: "pullRequests.filterStateDone",
 } as const;
 
 const GROUP_LABEL_KEY = {
-  reviewing: "pullRequests.groupReviewing",
   attention: "pullRequests.groupNeedsAttention",
+  reviewing: "pullRequests.groupReviewing",
+  pending: "pullRequests.groupPending",
   ready: "pullRequests.groupReady",
   done: "pullRequests.groupDone",
 } as const;
@@ -47,16 +51,20 @@ const NEUTRAL_BG_PILL = cn(BG_PILL_BASE, "bg-(--surface-inset) text-(--text-seco
 export function prQueueGroupOf(row: PullRequestRow): PrQueueGroupId {
   if (row.state !== "open") return "done";
   if (row.reviewing.state === "live") return "reviewing";
-  const verdict = (row.latest_review?.verdict ?? "").toLowerCase();
+  const review = row.latest_review;
+  const verdict = (review?.verdict ?? "").trim().toLowerCase();
   if (
     verdict.includes("blocked") ||
     verdict.includes("needs fixes") ||
     verdict.includes("needs-fixes") ||
+    verdict.includes("incomplete") ||
     row.failure_count > 0 ||
     row.reviewing.state === "unknown"
   ) {
     return "attention";
   }
+  // P4 fail-closed: missing review or empty verdict is never "ready".
+  if (review === null || verdict === "") return "pending";
   return "ready";
 }
 
@@ -93,7 +101,7 @@ function verdictBadgeClass(verdict: string): string {
 function verdictLabel(locale: Locale, verdict: string): string {
   switch (verdict.trim().toLowerCase()) {
     case "ship it":
-      return t(locale, "pullRequests.verdictShipIt");
+      return t(locale, "pullRequests.verdictPassed");
     case "needs fixes":
     case "needs-fixes":
       return t(locale, "pullRequests.verdictNeedsFixes");
@@ -140,6 +148,7 @@ export function PrQueueStream({
   loading,
   suppressResults = false,
   hideRepoFilter = false,
+  persistKey,
 }: {
   locale: Locale;
   rows: readonly PullRequestRow[];
@@ -152,14 +161,59 @@ export function PrQueueStream({
   loading: boolean;
   suppressResults?: boolean;
   hideRepoFilter?: boolean;
+  persistKey?: string;
 }) {
-  const [stateFilter, setStateFilter] = useState<PrQueueStateFilter>("all");
-  const [query, setQuery] = useState("");
-  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [stateFilter, setStateFilterState] = useState<PrQueueStateFilter>(() => {
+    if (persistKey === undefined) return "all";
+    const saved = readQueueView(persistKey).stateFilter;
+    return saved !== undefined && STATE_FILTERS.includes(saved) ? saved : "all";
+  });
+  const [query, setQueryState] = useState<string>(() =>
+    persistKey === undefined ? "" : (readQueueView(persistKey).query ?? ""),
+  );
+  const [activeKey, setActiveKeyState] = useState<string | null>(() =>
+    persistKey === undefined ? null : (readQueueView(persistKey).activeKey ?? null),
+  );
+  const rootRef = useRef<HTMLDivElement>(null);
+  const scrollRestored = useRef(false);
+  const previousPersistKey = useRef(persistKey);
   const rowElements = useRef(new Map<string, HTMLDivElement>());
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  const groupCounts: Record<PrQueueGroupId, number> = { reviewing: 0, attention: 0, ready: 0, done: 0 };
+  const setStateFilter = (next: PrQueueStateFilter): void => {
+    setStateFilterState(next);
+    if (persistKey !== undefined) patchQueueView(persistKey, { stateFilter: next });
+  };
+  const setQuery = (next: string): void => {
+    setQueryState(next);
+    if (persistKey !== undefined) patchQueueView(persistKey, { query: next });
+  };
+  const setActiveKey = (next: string | null): void => {
+    setActiveKeyState(next);
+    if (persistKey !== undefined) patchQueueView(persistKey, { activeKey: next });
+  };
+
+  useEffect(() => {
+    if (previousPersistKey.current === persistKey) return;
+    previousPersistKey.current = persistKey;
+    clearQueueView();
+    setStateFilterState("all");
+    setQueryState("");
+    setActiveKeyState(null);
+  }, [persistKey]);
+
+  useEffect(() => {
+    if (persistKey === undefined || scrollRestored.current || rows.length === 0) return;
+    scrollRestored.current = true;
+    const saved = readQueueView(persistKey).scrollTop;
+    if (typeof saved !== "number" || !Number.isFinite(saved) || saved <= 0) return;
+    patchQueueView(persistKey, { scrollTop: null });
+    const scroller = rootRef.current?.closest<HTMLElement>(".overflow-y-auto") ?? null;
+    if (scroller !== null) scroller.scrollTop = saved;
+    window.scrollTo(0, saved);
+  }, [persistKey, rows.length]);
+
+  const groupCounts: Record<PrQueueGroupId, number> = { attention: 0, reviewing: 0, pending: 0, ready: 0, done: 0 };
   let activeCount = 0;
   for (const row of rows) {
     groupCounts[prQueueGroupOf(row)] += 1;
@@ -247,13 +301,13 @@ export function PrQueueStream({
   );
 
   return (
-    <div data-slot="pr-queue-stream" data-overflow-probe className="flex min-w-0 flex-col gap-4">
-      <div data-overflow-probe className="flex flex-wrap items-center justify-between gap-2.5">
+    <div ref={rootRef} data-slot="pr-queue-stream" data-overflow-probe className="flex min-w-0 flex-col gap-4">
+      <div data-overflow-probe className="flex flex-wrap items-center justify-between gap-2.5 max-[850px]:gap-2">
         {suppressResults ? null : (
           <div
             role="group"
             aria-label={t(locale, "pullRequests.columnState")}
-            className="flex flex-wrap items-center gap-1"
+            className="flex flex-wrap items-center gap-1 max-[850px]:w-full max-[850px]:flex-nowrap max-[850px]:overflow-x-auto"
           >
             {STATE_FILTERS.map((id) => (
               <button
@@ -263,7 +317,7 @@ export function PrQueueStream({
                 aria-pressed={stateFilter === id}
                 onClick={() => setStateFilter(id)}
                 className={cn(
-                  "inline-flex items-center gap-1.5 rounded-md border border-(--border-subtle) px-2 py-1 text-xs whitespace-nowrap transition-colors duration-(--duration-fast) ease-(--ease-in-out)",
+                  "orbit-tab inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md border border-(--border-subtle) px-2 py-1 text-xs whitespace-nowrap transition-colors duration-(--duration-fast) ease-(--ease-in-out) max-[850px]:min-h-11",
                   stateFilter === id
                     ? "border-(--border-strong) bg-(--surface-raised) font-medium text-(--text-primary)"
                     : "text-(--text-muted) hover:border-(--border-default) hover:text-(--text-primary)",
@@ -277,13 +331,13 @@ export function PrQueueStream({
             ))}
           </div>
         )}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex w-full flex-wrap items-center gap-2 max-[850px]:flex-nowrap md:w-auto">
           {suppressResults ? null : (
             <>
               <span className="hidden text-xs text-(--text-faint) 2xl:inline">
                 {t(locale, "pullRequests.kbdHint")}
               </span>
-              <div className="relative">
+              <div className="orbit-field relative min-w-0 flex-1 rounded-full md:flex-none">
                 <Search
                   aria-hidden="true"
                   className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-(--text-faint)"
@@ -295,7 +349,7 @@ export function PrQueueStream({
                   onChange={(event) => setQuery(event.target.value)}
                   placeholder={t(locale, "pullRequests.searchPlaceholder")}
                   aria-label={t(locale, "pullRequests.searchPlaceholder")}
-                  className="w-48 max-w-full bg-(--surface-recessed) pl-8 text-xs md:text-xs"
+                  className="w-full max-w-full rounded-full border-0 bg-(--surface-recessed) pl-8 text-xs md:w-48 md:text-xs"
                 />
               </div>
             </>
@@ -309,7 +363,7 @@ export function PrQueueStream({
               allLabel={t(locale, "pullRequests.filterRepoAll")}
               ariaLabel={t(locale, "pullRequests.filterRepo")}
               placeholder={t(locale, "pullRequests.filterRepoAll")}
-              className="w-52 max-w-full"
+              className="orbit-picker w-0 min-w-0 flex-1 rounded-full [&>[data-slot=searchable-combobox-trigger]]:rounded-full md:w-52 md:flex-none"
             />
           )}
           {onRefresh === undefined ? null : (
@@ -451,8 +505,8 @@ export function PrQueueStream({
                           onOpen(row);
                         }}
                         className={cn(
-                          "flex min-w-0 cursor-pointer flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-(--border-subtle) px-3.5 py-2.5 transition-colors duration-(--duration-fast) ease-(--ease-in-out) last:border-b-0 hover:bg-(--surface-raised)",
-                          isActive ? "bg-(--surface-raised)" : "",
+                          "orbit-row flex min-w-0 cursor-pointer flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-(--border-subtle) px-3.5 py-2.5 transition-colors duration-(--duration-fast) ease-(--ease-in-out) last:border-b-0 hover:bg-(--surface-raised)",
+                          isActive ? "orbit-ticket-notch bg-(--surface-raised)" : "",
                         )}
                       >
                         <div data-slot="queue-zone-pr" className="flex min-w-0 flex-1 flex-col">

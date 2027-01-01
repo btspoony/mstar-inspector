@@ -149,7 +149,7 @@ describe("pull requests list face (static SSR)", () => {
     expect(markup).toContain("Add the export button");
     expect(markup).toContain("acme/web");
     expect(markup).toContain(t("en", "pullRequests.state.closed"));
-    expect(markup).toContain(t("en", "pullRequests.verdictShipIt"));
+    expect(markup).toContain(t("en", "pullRequests.verdictPassed"));
     expect(markup).toContain("Revert the cache change");
     expect(markup).toContain(t("en", "pullRequests.columnFailures"));
     expect(markup).toContain('data-group="ready"');
@@ -173,7 +173,7 @@ describe("pull requests list face (static SSR)", () => {
     expect(verdictTone("76 · Fix Prompt")).toBe("warn");
 
     const expectedClasses: readonly (readonly [string, string, string?])[] = [
-      ["Ship It", "text-(--tone-success-fg)", "Ship it"],
+      ["Ship It", "text-(--tone-success-fg)", "Passed"],
       ["Pass", "text-(--tone-success-fg)"],
       ["Fix Prompt", "text-(--tone-warn-fg)"],
       ["needs fixes", "text-(--tone-danger-fg)", "Needs fixes"],

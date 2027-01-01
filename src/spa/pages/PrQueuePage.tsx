@@ -242,6 +242,7 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
         deploymentMode={boot.deploymentMode}
         planId={membership?.planId ?? null}
         canManage={canManage}
+        viewScope={workspaceRef ?? undefined}
       />
     </div>
   );
