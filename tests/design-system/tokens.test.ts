@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 import {
   THEMES,
@@ -338,6 +340,16 @@ describe("Dawn Brass v1.0 surface and hairline ladder", () => {
     for (const [name, [darkHex, lightHex]] of Object.entries(expected)) {
       expect(dark[name], `dark ${name}`).toBe(darkHex);
       expect(light[name], `light ${name}`).toBe(lightHex);
+    }
+  });
+});
+
+describe("shadcn bridge hover fills", () => {
+  test("accent and sidebar-accent resolve to surface-raised, never surface-overlay", () => {
+    const css = readFileSync(join(import.meta.dir, "../../src/spa/styles/shadcn-theme.css"), "utf8");
+    for (const name of ["accent", "sidebar-accent"]) {
+      const match = new RegExp(`^\\s*--${name}:\\s*([^;]+);`, "m").exec(css);
+      expect(match?.[1]?.trim(), `--${name}`).toBe("var(--surface-raised)");
     }
   });
 });

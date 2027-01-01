@@ -60,7 +60,7 @@
   --secondary-foreground: var(--text-primary);
   --muted: var(--surface-inset);
   --muted-foreground: var(--text-secondary);
-  --accent: var(--surface-overlay);
+  --accent: var(--surface-raised);
   --accent-foreground: var(--text-primary);
   --destructive: var(--tone-danger-solid);
   /* Hover derives from the solid instead of naming a step: the palette
@@ -93,7 +93,7 @@
   /* The sidebar's active tint derives through this key (AD-641). */
   --sidebar-primary: var(--tone-accent-solid);
   --sidebar-primary-foreground: var(--on-brand);
-  --sidebar-accent: var(--surface-overlay);
+  --sidebar-accent: var(--surface-raised);
   --sidebar-accent-foreground: var(--text-primary);
   --sidebar-border: var(--border-default);
   /* Sidebar focus follows the app-wide focus duty (QC round 1 F-003: blue on
@@ -378,7 +378,7 @@ body {
 .orbit-checkbox,
 .orbit-toggle,
 .orbit-feedback,
-.orbit-capsule {
+.orbit-capsule:not(.border) {
   border: 1px solid transparent;
 }
 
@@ -553,11 +553,9 @@ body {
   }
 }
 
-/* Capsule 999px chrome: topbar controls, buttons, inputs, pickers, segmented
-   switches and feedback pills. Mobile keeps its 44px touch targets. */
-[data-slot="button"]:not([data-variant="link"]),
-[data-slot="input"],
-[data-slot="select-trigger"],
+/* Capsule 999px chrome: topbar controls, pickers, segmented switches,
+   feedback pills and pill tab lists. Ordinary controls keep the 6px control
+   radius; mobile keeps its 44px touch targets. */
 [data-slot="command-palette-trigger"],
 [data-slot="toggle-group"],
 [data-slot="toggle-group-item"],
@@ -571,15 +569,16 @@ body {
   border-radius: 999px;
 }
 
-/* Line tab indicator: 2px brass to lavender bar anchored at bottom 0. */
+/* Line tab indicator: 2px brass to lavender bar anchored at bottom 0. Scoped
+   to line tabs so default pill tabs never mix both tab vocabularies. */
 .orbit-tab,
-[data-slot="tabs-trigger"] {
+[data-slot="tabs-list"][data-variant="line"] [data-slot="tabs-trigger"] {
   position: relative;
   border-bottom-color: transparent;
 }
 
 .orbit-tab::after,
-[data-slot="tabs-trigger"]::after {
+[data-slot="tabs-list"][data-variant="line"] [data-slot="tabs-trigger"]::after {
   content: "";
   position: absolute;
   left: 0;
@@ -593,7 +592,7 @@ body {
 }
 
 .orbit-tab:hover::after,
-[data-slot="tabs-trigger"]:hover::after {
+[data-slot="tabs-list"][data-variant="line"] [data-slot="tabs-trigger"]:hover::after {
   opacity: 0.42;
   background: var(--orbit-tab-indicator-hover);
 }
@@ -601,7 +600,7 @@ body {
 .orbit-tab[aria-pressed="true"]::after,
 .orbit-tab[aria-selected="true"]::after,
 .orbit-tab[data-active="true"]::after,
-[data-slot="tabs-trigger"][data-state="active"]::after {
+[data-slot="tabs-list"][data-variant="line"] [data-slot="tabs-trigger"][data-state="active"]::after {
   opacity: 1;
   background: var(--orbit-tab-indicator);
 }

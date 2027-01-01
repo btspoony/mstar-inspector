@@ -341,7 +341,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                     // Keep the PR `#N` current crumb on mobile per the 375px
                     // contract; other trails collapse like p1 so the switcher
                     // never squeezes or clips the current crumb.
-                    className={`${breadcrumb[breadcrumb.length - 1]?.label.startsWith("#") ? "flex" : "hidden sm:flex"} min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs whitespace-nowrap sm:gap-1.5 md:text-sm`}
+                    className={`${breadcrumb[breadcrumb.length - 1]?.label.startsWith("#") ? "flex" : "hidden sm:flex"} min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs whitespace-nowrap max-sm:flex-none sm:gap-1.5 md:text-sm`}
                   >
                     {breadcrumb.map((segment, index) => (
                       <Fragment key={`${segment.label}-${index}`}>
@@ -376,7 +376,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                   <span
                     data-slot="reviewing-pulse"
                     title={t(boot.locale, "nav.reviewingCount", { count: reviewingCount })}
-                    className="inline-flex h-7 max-w-24 shrink-0 items-center gap-1.5 rounded-(--radius-pill) border border-(--tone-warn-border) bg-(--tone-warn-bg) px-2 text-(length:--typo-label-12-size) font-medium text-(--tone-warn-fg) sm:max-w-none"
+                    className="inline-flex h-7 max-w-24 max-sm:hidden shrink-0 items-center gap-1.5 rounded-(--radius-pill) border border-(--tone-warn-border) bg-(--tone-warn-bg) px-2 text-(length:--typo-label-12-size) font-medium text-(--tone-warn-fg) sm:max-w-none"
                   >
                     <span
                       aria-hidden="true"

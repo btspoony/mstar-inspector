@@ -488,8 +488,8 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   if (section !== "quality") {
                     const hLines = Array.from(doc.querySelectorAll(".recharts-cartesian-grid-horizontal line"));
                     if (hLines.length === 0) problems.push("missing horizontal chart grid lines");
-                    const expectedStroke = expected.theme === "dark" ? "rgb(31, 48, 70)" : "rgb(221, 214, 199)";
-                    const expectedToken = expected.theme === "dark" ? "#1f3046" : "#ddd6c7";
+                    const expectedStroke = expected.theme === "dark" ? "rgb(29, 39, 56)" : "rgb(227, 223, 215)";
+                    const expectedToken = expected.theme === "dark" ? "#1d2738" : "#e3dfd7";
                     const tokenHex = getComputedStyle(root).getPropertyValue("--border-subtle").trim().toLowerCase();
                     if (tokenHex !== expectedToken) {
                       problems.push(`--border-subtle=${tokenHex} expected=${expectedToken}`);

@@ -747,7 +747,11 @@ export function textContrastFailures(
   return measurements.filter(({ ratio }) => ratio < AA_CONTRAST_MIN);
 }
 
-const EDGE_BAR_PATTERNS = [/inset[_ ]2px[_ ]0\b/i, /border-left\s*:\s*[23]px\b/i] as const;
+const EDGE_BAR_PATTERNS = [
+  /inset[_ ]2px[_ ]0\b/i,
+  /inset[_ ]-2px[_ ]0\b/i,
+  /border-(?:left|right|inline-start|inline-end)\s*:\s*[23]px\b/i,
+] as const;
 
 export interface EdgeBarViolation {
   readonly file: string;

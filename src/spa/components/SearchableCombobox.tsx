@@ -259,8 +259,8 @@ export function SearchableCombobox({
                   data-slot="searchable-combobox-option"
                   data-active={String(activeIndex === index)}
                   className={cn(
-                    "flex w-full cursor-pointer items-center justify-between gap-2 rounded-xs bg-transparent px-2.5 py-1.5 text-left text-sm text-(--text-primary) transition-colors duration-(--duration-fast) ease-(--ease-out) hover:bg-(--surface-overlay)",
-                    activeIndex === index && "bg-(--surface-overlay)",
+                    "flex w-full cursor-pointer items-center justify-between gap-2 rounded-xs bg-transparent px-2.5 py-1.5 text-left text-sm text-(--text-primary) transition-colors duration-(--duration-fast) ease-(--ease-out) hover:bg-(--surface-raised)",
+                    activeIndex === index && "bg-(--surface-raised)",
                   )}
                   onMouseMove={() => setActiveIndex(index)}
                   onClick={() => choose(option.value)}
