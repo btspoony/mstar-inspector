@@ -443,7 +443,7 @@ function canSpend(budget: RunBudget, nowMs: number, cost: number, rowScoped: boo
  *
  * shortcut: one non-interruptible local DB statement can still overrun the
  * window; every step BOUNDARY yields, a single statement cannot be preempted.
- * Upgrade if a slow statement must be hard-bounded (needs a statement deadline).
+ * Upgrade: if a slow statement must be hard-bounded (needs a statement deadline).
  */
 function outOfOrdinaryTime(budget: RunBudget, nowMs: number): boolean {
   return budget.reservedMs > 0 && nowMs >= budget.deadline - budget.reservedMs;
