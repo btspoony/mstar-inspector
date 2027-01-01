@@ -156,6 +156,9 @@ describe("QualityMetricsSection static render", () => {
       await withMarkup(html, (container) => {
         const root = container.querySelector('[data-slot="insights-quality"]');
         expect(root).not.toBeNull();
+        expect(
+          container.querySelector('[data-slot="insights-quality-categories"]')?.getAttribute("class") ?? "",
+        ).toContain("rounded-(--radius-container)");
 
         const kpis = [...container.querySelectorAll('[data-slot="insights-quality-kpi"]')];
         expect(kpis).toHaveLength(4);
@@ -534,6 +537,53 @@ describe("AppInsightsTab workspace switch isolation", () => {
       ]);
       expect(container.querySelector('[data-slot="insights-quality"]')?.textContent).toContain("acme/ws2");
       expect(container.querySelector('[data-slot="insights-quality-kpi"]')?.textContent).toContain("80.0%");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("workspace title renders a header row with filter controls above a tab-only tabs row", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws1/insights");
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) =>
+      json(String(input).includes("token-usage") ? TOKEN_USAGE : { ...SUMMARY, quality_metrics: METRICS })) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const search: AppDetailSearch = { tab: "settings", window: "30", repo: "", pr: "" };
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInsightsTab, {
+            locale: "en",
+            scope: { kind: "workspace" },
+            search,
+            onSearch: () => {},
+            title: "Insights",
+            subtitle: "Throughput, hotspots, and model costs.",
+          }),
+        ),
+      );
+      await act(async () => {});
+      const region = container.querySelector('[role="region"]');
+      const header = region?.querySelector('[data-slot="insights-header"]');
+      expect(header?.querySelector("h1")?.textContent).toBe("Insights");
+      expect(header?.querySelector('[data-slot="page-header-subtitle"]')?.textContent).toContain(
+        "Throughput, hotspots, and model costs.",
+      );
+      expect(header?.querySelector('[data-slot="insights-window-segment"]')).not.toBeNull();
+      const combo = header?.querySelector('[data-slot="searchable-combobox"]');
+      expect(combo?.getAttribute("class") ?? "").toContain(
+        "[&_[data-slot=searchable-combobox-trigger]]:rounded-(--radius-pill)",
+      );
+      const tablist = region?.querySelector('[role="tablist"]');
+      expect(tablist).not.toBeNull();
+      expect(tablist?.parentElement?.querySelector('[data-slot="insights-window-segment"]')).toBeNull();
+      expect(
+        Boolean(header!.compareDocumentPosition(tablist!) & win.Node.DOCUMENT_POSITION_FOLLOWING),
+      ).toBe(true);
     } finally {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;

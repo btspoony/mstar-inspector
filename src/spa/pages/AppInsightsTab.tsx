@@ -48,7 +48,7 @@ import {
 import { StackedBarChart, type StackedSeries } from "@/components/charts/StackedBarChart";
 import { CHART_FRAME_HEIGHT } from "@/components/charts/chartMetrics";
 import { downloadCsv } from "@/components/charts/csv-export";
-import type { ChartSlot } from "@/components/charts/chartSlots";
+import { chartClasses, type ChartSlot } from "@/components/charts/chartSlots";
 import { MUST_FIX_SEVERITY, type FindingSeverity } from "../../contracts/finding-severity";
 import { TrendChart } from "@/components/charts/TrendChart";
 import { FeedbackPromotionCandidatesCard } from "./FeedbackPromotionCandidatesCard";
@@ -70,12 +70,16 @@ export function AppInsightsTab({
   search,
   onSearch,
   canManage,
+  title,
+  subtitle,
 }: {
   locale: SpaBoot["locale"];
   scope: ReadScope;
   search: AppDetailSearch;
   onSearch: (next: AppDetailSearch) => void;
   canManage?: boolean;
+  title?: string;
+  subtitle?: string;
 }) {
   const pathname = usePathname();
   const workspaceRef = workspaceRefOf(pathname);
@@ -132,27 +136,95 @@ export function AppInsightsTab({
     onSearch({ ...search, section });
   }
 
+  const filterControls = (
+    <>
+      <div
+        data-slot="insights-window-segment"
+        role="group"
+        aria-label={t(locale, "insights.windowSegment")}
+        className="inline-flex items-center gap-0.5 rounded-(--radius-pill) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
+      >
+        {INSIGHTS_WINDOWS.map((days) => {
+          const active = search.window === days;
+          return (
+            <button
+              key={days}
+              type="button"
+              aria-pressed={active}
+              onClick={() => onWindowChange(days)}
+              className={cn(
+                "orbit-segmented-item orbit-capsule inline-flex cursor-pointer items-center justify-center rounded-(--radius-pill) px-2.5 py-1 text-xs font-medium tabular-nums transition-colors",
+                active ? "text-(--text-primary)" : "text-(--text-muted) hover:text-(--text-primary)",
+              )}
+            >
+              {t(locale, "insights.daysShort", { count: Number(days) })}
+            </button>
+          );
+        })}
+      </div>
+      {!isTargetScope ? (
+        <SearchableCombobox
+          locale={locale}
+          options={repoChoices.map((choice) => ({ value: choice, label: choice }))}
+          value={repo}
+          onChange={onRepoChange}
+          allLabel={t(locale, "insights.filterRepoAll")}
+          ariaLabel={t(locale, "insights.filterRepo")}
+          placeholder={t(locale, "insights.filterRepoAll")}
+          disabled={repoSelectDisabled}
+          className="w-56 max-w-full [&_[data-slot=searchable-combobox-trigger]]:rounded-(--radius-pill)"
+        />
+      ) : null}
+    </>
+  );
+
   return (
     <div className="flex flex-col gap-4" aria-busy={state === "loading"}>
       <div
         role="region"
         aria-label={t(locale, "insights.toolbarLabel")}
-        className={cn(
-          "flex flex-wrap items-center justify-between gap-3",
-          !isTargetScope && "border-b border-(--border-subtle)",
-        )}
+        className="flex flex-col gap-3"
       >
+        {title !== undefined ? (
+          <div
+            data-slot="insights-header"
+            className="flex flex-wrap items-start justify-between gap-3"
+          >
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <h1
+                data-slot="page-header-title"
+                className="font-display font-semibold text-(length:--typo-display-24-size) leading-(--typo-display-24-line) tracking-(--typo-display-24-tracking)"
+              >
+                {title}
+              </h1>
+              {subtitle !== undefined ? (
+                <p data-slot="page-header-subtitle" className={cn(KPI_META_CLASS, "font-medium")}>
+                  {subtitle}
+                </p>
+              ) : null}
+            </div>
+            <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-2">
+              {filterControls}
+            </div>
+          </div>
+        ) : null}
         <div
-          role="tablist"
-          aria-label={t(locale, "insights.sectionLabel")}
-          data-variant={isTargetScope ? "segment" : "line"}
-          data-orientation="horizontal"
-          className={
-            isTargetScope
-              ? "flex max-w-full flex-wrap items-center gap-0.5 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
-              : cn(tabsListVariants({ variant: "line" }), "group/tabs max-w-full flex-wrap overflow-x-auto border-b-0")
-          }
+          className={cn(
+            "flex flex-wrap items-center justify-between gap-3",
+            !isTargetScope && "border-b border-(--border-subtle)",
+          )}
         >
+          <div
+            role="tablist"
+            aria-label={t(locale, "insights.sectionLabel")}
+            data-variant={isTargetScope ? "segment" : "line"}
+            data-orientation="horizontal"
+            className={
+              isTargetScope
+                ? "flex max-w-full flex-wrap items-center gap-0.5 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
+                : cn(tabsListVariants({ variant: "line" }), "group/tabs max-w-full flex-wrap overflow-x-auto border-b-0")
+            }
+          >
           {INSIGHTS_SECTIONS.map((section, index) => {
             const selected = activeSection === section;
             return (
@@ -196,44 +268,11 @@ export function AppInsightsTab({
               </button>
             );
           })}
-        </div>
-        <div className={cn("flex flex-wrap items-center gap-2", !isTargetScope && "pb-1.5")}>
-          <div
-            data-slot="insights-window-segment"
-            role="group"
-            aria-label={t(locale, "insights.windowSegment")}
-            className="inline-flex items-center gap-0.5 rounded-(--radius-pill) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
-          >
-            {INSIGHTS_WINDOWS.map((days) => {
-              const active = search.window === days;
-              return (
-                <button
-                  key={days}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onWindowChange(days)}
-                  className={cn(
-                    "orbit-segmented-item orbit-capsule inline-flex cursor-pointer items-center justify-center rounded-(--radius-pill) px-2.5 py-1 text-xs font-medium tabular-nums transition-colors",
-                    active ? "text-(--text-primary)" : "text-(--text-muted) hover:text-(--text-primary)",
-                  )}
-                >
-                  {t(locale, "insights.daysShort", { count: Number(days) })}
-                </button>
-              );
-            })}
           </div>
-          {!isTargetScope ? (
-            <SearchableCombobox
-              locale={locale}
-              options={repoChoices.map((choice) => ({ value: choice, label: choice }))}
-              value={repo}
-              onChange={onRepoChange}
-              allLabel={t(locale, "insights.filterRepoAll")}
-              ariaLabel={t(locale, "insights.filterRepo")}
-              placeholder={t(locale, "insights.filterRepoAll")}
-              disabled={repoSelectDisabled}
-              className="w-56 max-w-full"
-            />
+          {title === undefined ? (
+            <div className={cn("flex flex-wrap items-center gap-2", !isTargetScope && "pb-1.5")}>
+              {filterControls}
+            </div>
           ) : null}
         </div>
       </div>
@@ -426,7 +465,7 @@ export function formatTokenAxisTick(value: number): string {
 }
 
 const PANEL_CLASS =
-  "rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)";
+  "rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card)";
 const PANEL_PAD_CLASS = `flex h-full min-w-0 flex-col ${PANEL_CLASS} p-3.5`;
 
 const KPI_STRIP_CLASS =
@@ -468,6 +507,20 @@ function KpiCard({
       >
         {tc(locale, "insights.kpi.zeroDelta")}
       </span>
+    </div>
+  );
+}
+
+function ChartLegend({ items }: { items: readonly { label: string; swatch: string }[] }) {
+  if (items.length === 0) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+      {items.map((item) => (
+        <span key={item.label} className="chart-legend-item">
+          <span className={`chart-legend-swatch ${item.swatch}`} aria-hidden="true" />
+          <span className="chart-legend-label">{item.label}</span>
+        </span>
+      ))}
     </div>
   );
 }
@@ -571,6 +624,7 @@ function ChartCard({
   locale,
   title,
   subtitle,
+  legend,
   filename,
   csvRows,
   tooltip,
@@ -579,6 +633,7 @@ function ChartCard({
   locale: SpaBoot["locale"];
   title: string;
   subtitle?: string;
+  legend?: ReactNode;
   filename: string;
   csvRows: readonly (readonly (string | number | null | undefined)[])[];
   tooltip?: string;
@@ -587,26 +642,29 @@ function ChartCard({
   const csvLabel = t(locale, "insights.downloadCsv");
   return (
     <section className={PANEL_PAD_CLASS} title={tooltip}>
-      <div className="mb-2 flex items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-col gap-0.5">
+      <div className="mb-2 flex flex-col gap-1">
+        <div className="flex items-start justify-between gap-2">
           <h3 className="text-xs font-semibold text-(--text-primary)">{title}</h3>
-          {subtitle !== undefined ? (
-            <p data-slot="chart-subtitle" className={KPI_META_CLASS}>
-              {subtitle}
-            </p>
-          ) : null}
+          <div className="flex items-center gap-3 shrink-0">
+            {legend !== undefined ? legend : null}
+            <button
+              type="button"
+              data-slot="chart-csv"
+              aria-label={csvLabel}
+              title={csvLabel}
+              onClick={() => downloadCsv(filename, csvRows)}
+              className="orbit-capsule inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-(--radius-pill) border border-(--border-subtle) px-2 text-xs font-medium text-(--text-muted) hover:bg-(--surface-inset) hover:text-(--text-primary)"
+            >
+              <Download className="size-3.5" aria-hidden="true" />
+              CSV
+            </button>
+          </div>
         </div>
-        <button
-          type="button"
-          data-slot="chart-csv"
-          aria-label={csvLabel}
-          title={csvLabel}
-          onClick={() => downloadCsv(filename, csvRows)}
-          className="orbit-capsule inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-(--radius-pill) border border-(--border-subtle) px-2 text-xs font-medium text-(--text-muted) hover:bg-(--surface-inset) hover:text-(--text-primary)"
-        >
-          <Download className="size-3.5" aria-hidden="true" />
-          CSV
-        </button>
+        {subtitle !== undefined ? (
+          <p data-slot="chart-subtitle" className={KPI_META_CLASS}>
+            {subtitle}
+          </p>
+        ) : null}
       </div>
       {children}
     </section>
@@ -710,6 +768,14 @@ export function TokenUsageCharts({
     [dateHeader, t(locale, "insights.tokenUsage.cost")],
     ...usage.trend.buckets.map((point) => [point.bucket_start, point.cost_usd]),
   ];
+  const tokenLegendItems = tokenSeries.map((series) => ({
+    label: series.label,
+    swatch: chartClasses(series.slot).swatch,
+  }));
+  const costLegendItems = costSeries.map((series) => ({
+    label: series.label,
+    swatch: chartClasses(series.slot).swatch,
+  }));
 
   return (
     <div className="flex flex-col gap-3.5">
@@ -730,6 +796,7 @@ export function TokenUsageCharts({
         <ChartCard
           locale={locale}
           title={t(locale, "insights.tokenUsage.tokensHeading")}
+          legend={<ChartLegend items={tokenLegendItems} />}
           filename="token-usage.csv"
           csvRows={tokenCsvRows}
         >
@@ -741,11 +808,13 @@ export function TokenUsageCharts({
             formatValue={formatCount}
             allowDecimals={false}
             axisWidth={40}
+            hideLegend
           />
         </ChartCard>
         <ChartCard
           locale={locale}
           title={t(locale, "insights.tokenUsage.costHeading")}
+          legend={<ChartLegend items={costLegendItems} />}
           filename="token-cost.csv"
           csvRows={costCsvRows}
         >
@@ -757,6 +826,7 @@ export function TokenUsageCharts({
             formatValue={formatUsd}
             allowDecimals
             axisWidth={40}
+            hideLegend
           />
         </ChartCard>
       </div>
@@ -928,6 +998,14 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
     [dateHeader, trendSeriesLabels.reviews, trendSeriesLabels.findings],
     ...trendChartPoints.map((point) => [point.week, point.reviews, point.findings]),
   ];
+  const severityLegendItems = distributionSeries.map((series) => ({
+    label: series.label,
+    swatch: chartClasses(series.slot).swatch,
+  }));
+  const trendLegendItems = [
+    { label: trendSeriesLabels.reviews, swatch: chartClasses(5).swatch },
+    { label: trendSeriesLabels.findings, swatch: chartClasses(1).swatch },
+  ];
 
   return (
     <div className="flex flex-col gap-3.5">
@@ -950,6 +1028,9 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
         <ChartCard
           locale={locale}
           title={t(locale, "insights.findingsBySeverity")}
+          legend={
+            severityLegendItems.length > 0 ? <ChartLegend items={severityLegendItems} /> : undefined
+          }
           filename="severity-distribution.csv"
           csvRows={severityCsvRows}
         >
@@ -960,6 +1041,7 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
               ariaLabel={t(locale, "insights.findingsBySeverity")}
               buckets={distributionBuckets}
               series={distributionSeries}
+              hideLegend
             />
           )}
         </ChartCard>
@@ -967,6 +1049,9 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
           locale={locale}
           title={t(locale, "insights.trend")}
           subtitle={trendSummary}
+          legend={
+            trendPoints.length > 0 ? <ChartLegend items={trendLegendItems} /> : undefined
+          }
           filename="insights-trend.csv"
           csvRows={trendCsvRows}
           tooltip={trendSummary}
@@ -978,6 +1063,7 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
               ariaLabel={t(locale, "insights.trend")}
               seriesLabels={trendSeriesLabels}
               points={trendChartPoints}
+              hideLegend
             />
           )}
         </ChartCard>

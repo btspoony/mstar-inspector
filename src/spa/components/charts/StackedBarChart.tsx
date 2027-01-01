@@ -64,6 +64,7 @@ export function StackedBarChart({
   formatTick,
   allowDecimals,
   axisWidth = Y_AXIS_W,
+  hideLegend = false,
 }: {
   buckets: readonly StackedBucket[];
   series: readonly StackedSeries[];
@@ -76,6 +77,8 @@ export function StackedBarChart({
   allowDecimals?: boolean;
   /** Y-axis width in px. */
   axisWidth?: number;
+  /** Suppress the internal bottom legend when the host card renders it in its header. */
+  hideLegend?: boolean;
 }) {
   const [containerRef, width] = useContainerWidth();
 
@@ -143,17 +146,19 @@ export function StackedBarChart({
           />
         ))}
       </RBarChart>
-      <div className="chart-legend">
-        {series.map((s) => (
-          <span key={s.key} className="chart-legend-item">
-            <span
-              className={`chart-legend-swatch ${chartClasses(s.slot).swatch}`}
-              aria-hidden="true"
-            />
-            <span className="chart-legend-label">{s.label}</span>
-          </span>
-        ))}
-      </div>
+      {hideLegend ? null : (
+        <div className="chart-legend">
+          {series.map((s) => (
+            <span key={s.key} className="chart-legend-item">
+              <span
+                className={`chart-legend-swatch ${chartClasses(s.slot).swatch}`}
+                aria-hidden="true"
+              />
+              <span className="chart-legend-label">{s.label}</span>
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

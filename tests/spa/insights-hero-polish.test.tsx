@@ -176,7 +176,12 @@ describe("AC-6 Quality Insights hero polish", () => {
 
       const grid = container.querySelector('[data-slot="charts-grid"]')!;
       const costChart = grid.children[1]!;
+      expect(costChart.className).toContain("rounded-(--radius-container)");
       expect(costChart.querySelector(".chart-legend-swatch")?.className).toContain("chart-swatch-1");
+      expect(costChart.querySelector(".chart-legend")).toBeNull();
+      expect(costChart.querySelector('[data-slot="chart-csv"]')?.parentElement?.firstElementChild?.textContent).toContain(
+        "Cost",
+      );
       const costBars = [...costChart.querySelectorAll("path.recharts-rectangle")];
       expect(costBars.length).toBeGreaterThan(0);
       for (const bar of costBars) expect(bar.getAttribute("class")).toContain("chart-fill-1");
@@ -262,6 +267,7 @@ describe("AC-6 Quality Insights hero polish", () => {
     await withMarkup(zhHtml, (container) => {
       const labels = [...container.querySelectorAll(".chart-legend-label")].map((el) => el.textContent);
       expect(labels).toEqual(["必须修复", "建议修复", "可选改进", "细微提示", "审查", "发现"]);
+      expect(container.querySelectorAll(".chart-legend")).toHaveLength(0);
       expect(container.textContent).not.toContain("must-fix");
       expect(container.textContent).not.toContain("should-fix");
       expect(container.querySelector('[data-slot="chart-subtitle"]')?.textContent).toContain("窗口内共");

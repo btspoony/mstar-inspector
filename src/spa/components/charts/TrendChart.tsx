@@ -26,10 +26,12 @@ export function TrendChart({
   points,
   seriesLabels,
   ariaLabel,
+  hideLegend = false,
 }: {
   points: TrendPoint[];
   seriesLabels: { reviews: string; findings: string };
   ariaLabel: string;
+  hideLegend?: boolean;
 }) {
   const [containerRef, width] = useContainerWidth();
 
@@ -90,16 +92,18 @@ export function TrendChart({
           isAnimationActive={false}
         />
       </RLineChart>
-      <div className="chart-legend">
-        <span className="chart-legend-item">
-          <span className={`chart-legend-swatch ${REVIEWS.swatch}`} aria-hidden="true" />
-          <span className="chart-legend-label">{seriesLabels.reviews}</span>
-        </span>
-        <span className="chart-legend-item">
-          <span className={`chart-legend-swatch ${FINDINGS.swatch}`} aria-hidden="true" />
-          <span className="chart-legend-label">{seriesLabels.findings}</span>
-        </span>
-      </div>
+      {hideLegend ? null : (
+        <div className="chart-legend">
+          <span className="chart-legend-item">
+            <span className={`chart-legend-swatch ${REVIEWS.swatch}`} aria-hidden="true" />
+            <span className="chart-legend-label">{seriesLabels.reviews}</span>
+          </span>
+          <span className="chart-legend-item">
+            <span className={`chart-legend-swatch ${FINDINGS.swatch}`} aria-hidden="true" />
+            <span className="chart-legend-label">{seriesLabels.findings}</span>
+          </span>
+        </div>
+      )}
     </div>
   );
 }
