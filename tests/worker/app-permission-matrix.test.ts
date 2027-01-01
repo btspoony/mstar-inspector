@@ -311,6 +311,11 @@ describe("App write-route permission matrix (T1b, spec §2)", () => {
         for (const route of MATRIX_ROUTES) {
           const res = await postForm(route.path, actor.login, env, route.fields ?? {});
           expect(res.status, `${actor.name} × ${route.name}`).toBe(actor.expected);
+          if (!allowed && route.name === "disable") {
+            expect(await res.text(), `${actor.name} × disable copy`).toContain(
+              "restricted to dashboard admins",
+            );
+          }
         }
       } finally {
         fetchSpy.mockRestore();

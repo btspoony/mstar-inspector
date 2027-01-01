@@ -2552,19 +2552,6 @@ describe("POST /dashboard/default/apps/:appId/settings — add-key (op=add-key)"
     expect(row.key_enc).toMatch(/^v1\.primary\./);
   });
 
-  test("non-owner member → 403, zero mutation; owner of a DIFFERENT app → 403", async () => {
-    const { db } = await seededWorld();
-    for (const login of ["hubot", "ada"]) {
-      const res = await postForm(SETTINGS, `${SESSION_COOKIE}=${await sessionCookie(login)}`, makeEnv(db), {
-        op: "add-key",
-        provider: "opencode",
-        key: PLAIN_ANTHROPIC_KEY,
-      });
-      expect(res.status).toBe(403);
-    }
-    expect(rawCount(db, "bot_provider_keys")).toBe(0);
-  });
-
   test("admin (non-creator) may add a key — owner-or-admin", async () => {
     const { db } = await seededWorld();
     const res = await postForm(SETTINGS, `${SESSION_COOKIE}=${await sessionCookie("octocat")}`, makeEnv(db), {
@@ -2665,16 +2652,6 @@ describe("POST /dashboard/default/apps/:appId/settings — save-chain (op=save-c
     expect(res.status).toBe(400);
     expect(await res.text()).toContain("submitted more than once");
     expect(await configStore(db).getModelChain(app.id)).toBe("existing/model");
-  });
-
-  test("non-owner member → 403, zero mutation", async () => {
-    const { db } = await seededWorld();
-    const res = await postForm(SETTINGS, `${SESSION_COOKIE}=${await sessionCookie("hubot")}`, makeEnv(db), {
-      op: "save-chain",
-      model_chain: "ark/deepseek-v4-flash",
-    });
-    expect(res.status).toBe(403);
-    expect(rawCount(db, "bot_model_chains")).toBe(0);
   });
 
   test("unknown op → 400 with the reason (consistent with other validation failures)", async () => {
@@ -2998,16 +2975,6 @@ describe("POST /dashboard/default/apps/:appId/settings — named chains (op=add-
     expect(await store.getModelChain(app.id)).toBe("ark/deepseek-v4-flash");
   });
 
-  test("non-owner member → 403, zero mutation (add-chain)", async () => {
-    const { db } = await seededWorld();
-    const res = await postForm(SETTINGS, `${SESSION_COOKIE}=${await sessionCookie("hubot")}`, makeEnv(db), {
-      op: "add-chain",
-      name: "fast",
-      chain: "openai/gpt-5",
-    });
-    expect(res.status).toBe(403);
-    expect(rawCount(db, "bot_model_chains")).toBe(0);
-  });
 });
 
 describe("POST /dashboard/default/apps/:appId/settings/key/delete (per-key delete route)", () => {
