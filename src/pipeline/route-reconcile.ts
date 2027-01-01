@@ -817,7 +817,6 @@ async function readPublicationPhase(env: ReviewRouteEnv, publicationId: string):
   return row?.phase ?? null;
 }
 
-/** The adoption lane's quiet period: the same window every other lane waits. */
 const ADOPTION_RETRY_MS = HANDOFF_RECOVERY_AFTER_MS;
 
 /**

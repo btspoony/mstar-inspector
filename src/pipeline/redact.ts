@@ -58,7 +58,6 @@ const SUBSTRING_MIN_LENGTH = 8;
 
 const MIN_ENCODED_SUBSTRING_LENGTH = 6;
 
-/** A retained document whose host-written identity paths are protected. */
 type RetainedDocument = "run" | "recheck" | "report" | "text";
 
 const IDENTITY_PATHS: Record<RetainedDocument, readonly (readonly string[])[]> = {
