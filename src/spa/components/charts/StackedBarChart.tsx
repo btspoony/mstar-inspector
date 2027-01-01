@@ -1,4 +1,3 @@
-import { memo } from "react";
 import { Bar as RBar, BarChart as RBarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
 import { CHART_FRAME_HEIGHT } from "./chartMetrics";
@@ -57,7 +56,7 @@ export function stackedXAxisInterval(
   return step - 1;
 }
 
-export const StackedBarChart = memo(function StackedBarChart({
+export function StackedBarChart({
   buckets,
   series,
   ariaLabel,
@@ -121,7 +120,7 @@ export const StackedBarChart = memo(function StackedBarChart({
           tickLine={false}
         />
         <Tooltip
-          cursor={false}
+          cursor={{ stroke: "var(--border-strong)", strokeWidth: 1, fill: "transparent", strokeDasharray: "3 3" }}
           labelFormatter={(bucket) => formatDateLabel(String(bucket))}
           formatter={formatValue === undefined ? undefined : (value) => formatValue(Number(value))}
           contentStyle={{
@@ -157,4 +156,4 @@ export const StackedBarChart = memo(function StackedBarChart({
       </div>
     </div>
   );
-});
+}

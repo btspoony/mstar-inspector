@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, Download } from "lucide-react";
 import { t, type DictionaryKey } from "../../i18n";
-import { Skeleton, StatusBadge, ToggleGroup, ToggleGroupItem, cn, tabsListVariants, tabsTriggerClasses } from "@design-system";
+import { tc } from "../../i18n/insights-config-copy";
+import { Skeleton, StatusBadge, cn, tabsListVariants, tabsTriggerClasses } from "@design-system";
 import { fetchJson } from "../api";
 import { readBoot, type SpaBoot } from "../boot";
 import { apiBase } from "../workspace-base";
@@ -19,6 +20,7 @@ import {
   readScopeKey,
   scopedInsightsSummaryUrl,
   parseTokenUsage,
+  scopedPullRequestsUrl,
   scopedTokenUsageUrl,
   type TokenUsagePayload,
   type TokenUsageBucket,
@@ -193,21 +195,30 @@ export function AppInsightsTab({
           })}
         </div>
         <div className={cn("flex flex-wrap items-center gap-2", !isTargetScope && "pb-1.5")}>
-          <ToggleGroup
-            type="single"
-            variant="outline"
-            size="sm"
-            className="bg-(--surface-recessed)"
-            value={search.window}
-            onValueChange={onWindowChange}
+          <div
+            data-slot="insights-window-segment"
+            role="group"
             aria-label={t(locale, "insights.windowSegment")}
+            className="inline-flex items-center gap-0.5 rounded-(--radius-pill) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
           >
-            {INSIGHTS_WINDOWS.map((days) => (
-              <ToggleGroupItem key={days} value={days}>
-                {t(locale, "insights.daysShort", { count: Number(days) })}
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
+            {INSIGHTS_WINDOWS.map((days) => {
+              const active = search.window === days;
+              return (
+                <button
+                  key={days}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onWindowChange(days)}
+                  className={cn(
+                    "orbit-segmented-item orbit-capsule inline-flex cursor-pointer items-center justify-center rounded-(--radius-pill) px-2.5 py-1 text-xs font-medium tabular-nums transition-colors",
+                    active ? "text-(--text-primary)" : "text-(--text-muted) hover:text-(--text-primary)",
+                  )}
+                >
+                  {t(locale, "insights.daysShort", { count: Number(days) })}
+                </button>
+              );
+            })}
+          </div>
           {!isTargetScope ? (
             <SearchableCombobox
               locale={locale}
@@ -407,36 +418,33 @@ const PANEL_CLASS =
   "rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)";
 const PANEL_PAD_CLASS = `flex h-full min-w-0 flex-col ${PANEL_CLASS} p-3.5`;
 
-/** p1 `.kp` two-line centered card: label + value only, breakdown in hover `title`. */
+const KPI_STRIP_CLASS =
+  "grid auto-rows-fr gap-px border-y border-(--border-subtle) bg-(--border-subtle)";
+const KPI_CELL_CLASS =
+  "flex h-full flex-col items-center justify-center bg-(--surface-page) px-(--spacing-4) py-3 text-center";
+
+/** Dawn Brass hairline KPI cell: monochrome, label + numeral value, breakdown in hover `title`. */
 function KpiCard({
   slot,
   label,
   value,
-  valueClassName,
   title,
   ariaLabel,
 }: {
   slot: string;
   label: string;
   value: string | number;
-  valueClassName?: string;
   title?: string;
   ariaLabel?: string;
 }) {
   return (
-    <div
-      data-slot={slot}
-      title={title}
-      aria-label={ariaLabel}
-      className="flex h-full flex-col items-center justify-center rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card) px-(--spacing-4) py-3 text-center"
-    >
-      <span className="text-xs leading-4 text-(--text-muted)">{label}</span>
+    <div data-slot={slot} title={title} aria-label={ariaLabel} className={KPI_CELL_CLASS}>
+      <span className="typo-meta-12 text-(length:--typo-meta-12-size) leading-(--typo-meta-12-line) tracking-(--typo-meta-12-tracking) text-(--text-muted)">
+        {label}
+      </span>
       <span
         data-slot="metric-value"
-        className={cn(
-          "mt-1 text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) font-semibold tabular-nums",
-          valueClassName ?? "text-(--text-primary)",
-        )}
+        className="typo-numeral-28 mt-1 font-display font-semibold text-(length:--typo-numeral-28-size) leading-(--typo-numeral-28-line) tracking-(--typo-numeral-28-tracking) tabular-nums text-(--text-primary)"
       >
         {value}
       </span>
@@ -495,7 +503,7 @@ function InsightsCardTable<T>({
               {rows.map((row) => (
                 <tr
                   key={rowKey(row)}
-                  className="border-b border-(--border-subtle) last:border-b-0"
+                  className="border-b border-(--border-subtle) transition-colors last:border-b-0 hover:bg-(--surface-inset)"
                 >
                   {columns.map((column, index) => (
                     <td
@@ -565,9 +573,10 @@ function ChartCard({
           aria-label={csvLabel}
           title={csvLabel}
           onClick={() => downloadCsv(filename, csvRows)}
-          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-(--radius-control) text-(--text-muted) hover:bg-(--surface-inset) hover:text-(--text-primary)"
+          className="orbit-capsule inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-(--radius-pill) border border-(--border-subtle) px-2 text-xs font-medium text-(--text-muted) hover:bg-(--surface-inset) hover:text-(--text-primary)"
         >
-          <Download className="size-4" aria-hidden="true" />
+          <Download className="size-3.5" aria-hidden="true" />
+          CSV
         </button>
       </div>
       {children}
@@ -675,10 +684,7 @@ export function TokenUsageCharts({
 
   return (
     <div className="flex flex-col gap-3.5">
-      <div
-        data-slot="token-usage-kpis"
-        className="grid auto-rows-fr grid-cols-2 gap-3 lg:grid-cols-4"
-      >
+      <div data-slot="token-usage-kpis" className={cn(KPI_STRIP_CLASS, "grid-cols-2 lg:grid-cols-4")}>
         {kpis.map((cell) => (
           <KpiCard
             key={cell.label}
@@ -844,19 +850,16 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
     {
       label: t(locale, "insights.seriesReviews"),
       value: data.reviews_total,
-      danger: false,
       title: t(locale, "insights.window", { label: windowLabel }),
     },
     {
       label: t(locale, "insights.seriesFindings"),
       value: findingsTotal,
-      danger: false,
       title: verdictLine(data, locale),
     },
     {
       label: t(locale, "insights.severityMustFix"),
       value: mustFixCount,
-      danger: mustFixCount > 0,
       title: verdictLine(data, locale),
     },
   ];
@@ -898,14 +901,13 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
 
   return (
     <div className="flex flex-col gap-3.5">
-      <div data-slot="insights-kpi-strip" className="grid grid-cols-3 gap-3">
+      <div data-slot="insights-kpi-strip" className={cn(KPI_STRIP_CLASS, "grid-cols-3")}>
         {kpis.map((cell) => (
           <KpiCard
             key={cell.label}
             slot="insights-kpi"
             label={cell.label}
             value={cell.value}
-            valueClassName={cell.danger ? "text-(--tone-danger-fg)" : "text-(--text-primary)"}
             title={cell.title}
           />
         ))}
@@ -1173,20 +1175,17 @@ export function QualityMetricsSection({
       ? {
           label: t(locale, "insights.quality.medianFixCycle"),
           value: formatFixCycleMs(metrics.median_fix_cycle_ms),
-          valueClassName: undefined,
           title: `${formatFixCycleMs(metrics.median_fix_cycle_ms)} (${Math.round(metrics.median_fix_cycle_ms)} ms) · ${costBreakdown}`,
         }
       : {
           label: t(locale, "insights.quality.addressedRate"),
           value: formatRate(metrics.addressed_rate),
-          valueClassName: undefined,
           title: `${t(locale, "insights.quality.addressedContext", { addressed: metrics.addressed_count, total: metrics.total_findings })} · ${costBreakdown}`,
         },
     metrics.first_pass_rate != null
       ? {
           label: t(locale, "insights.quality.firstPassRate"),
           value: formatRate(metrics.first_pass_rate),
-          valueClassName: undefined,
           title:
             metrics.first_pass_reviews !== undefined
               ? t(locale, "insights.quality.firstPassContext", {
@@ -1198,26 +1197,22 @@ export function QualityMetricsSection({
       : {
           label: t(locale, "insights.quality.dismissalRate"),
           value: formatRate(metrics.dismissal_rate),
-          valueClassName: undefined,
           title: t(locale, "insights.quality.dismissalContext", { count: metrics.dismissed_count }),
         },
     {
       label: t(locale, legacyFallback ? "insights.quality.recheckTruthfulness" : "insights.quality.reverifyClosure"),
       value: formatRate(recheckRate),
-      valueClassName: !legacyFallback && recheckRate !== null ? "text-(--tone-success-fg)" : undefined,
       title: recheckContext,
     },
     legacyFallback
       ? {
           label: t(locale, "insights.quality.costPerAddressed"),
           value: formatMicrosAsCredits(metrics.cost_per_addressed_finding_micros),
-          valueClassName: undefined,
           title: costBreakdown,
         }
       : {
           label: t(locale, "insights.quality.unverifiable"),
           value: metrics.unverifiable_count,
-          valueClassName: metrics.unverifiable_count > 0 ? "text-(--tone-warn-fg)" : undefined,
           title:
             reasons.length === 0
               ? t(locale, "insights.quality.noUnverifiable")
@@ -1225,6 +1220,12 @@ export function QualityMetricsSection({
         },
   ];
 
+  const queueBase = apiBase();
+  const effectiveScope: ReadScope = scope ?? { kind: "workspace" };
+  const hotspotQueueHref = (row: QualityMetrics["hotspot_files"][number]): string => {
+    const repoFilter = scope?.kind === "target" ? "" : (row.repo ?? repo);
+    return scopedPullRequestsUrl(queueBase, effectiveScope, repoFilter || undefined);
+  };
   const hotspotRepoColumn: DataTableColumn<QualityMetrics["hotspot_files"][number]> = {
     header: t(locale, "insights.quality.repo"),
     cell: (row) => (
@@ -1237,7 +1238,21 @@ export function QualityMetricsSection({
     ...(showRepo ? [hotspotRepoColumn] : []),
     {
       header: t(locale, "insights.quality.file"),
-      cell: (row) => <span className="font-mono text-(--text-primary)">{row.file_path}</span>,
+      cell: (row) => {
+        const label = row.repo
+          ? tc(locale, "insights.hotspots.openQueue", { repo: row.repo })
+          : tc(locale, "insights.hotspots.openQueueAll");
+        return (
+          <a
+            href={hotspotQueueHref(row)}
+            aria-label={label}
+            title={label}
+            className="font-mono text-(--text-primary) underline-offset-2 hover:underline"
+          >
+            {row.file_path}
+          </a>
+        );
+      },
     },
     { header: t(locale, "insights.quality.findingsCount"), cell: (row) => row.total, align: "right" },
     {
@@ -1304,14 +1319,13 @@ export function QualityMetricsSection({
 
   return (
     <div data-slot="insights-quality" className="flex flex-col gap-3.5">
-      <div data-slot="insights-quality-kpis" className="grid auto-rows-fr grid-cols-2 gap-3 lg:grid-cols-4">
+      <div data-slot="insights-quality-kpis" className={cn(KPI_STRIP_CLASS, "grid-cols-2 lg:grid-cols-4")}>
         {kpis.map((cell) => (
           <KpiCard
             key={cell.label}
             slot="insights-quality-kpi"
             label={cell.label}
             value={cell.value}
-            valueClassName={cell.valueClassName}
             title={cell.title}
           />
         ))}

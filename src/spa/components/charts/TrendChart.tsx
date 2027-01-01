@@ -1,4 +1,3 @@
-import { memo } from "react";
 import { Bar as RBar, BarChart as RBarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
 import { CHART_FRAME_HEIGHT } from "./chartMetrics";
@@ -23,7 +22,7 @@ const Y_AXIS_W = 28;
 const REVIEWS = chartClasses(5);
 const FINDINGS = chartClasses(3);
 
-export const TrendChart = memo(function TrendChart({
+export function TrendChart({
   points,
   seriesLabels,
   ariaLabel,
@@ -60,7 +59,7 @@ export const TrendChart = memo(function TrendChart({
         />
         <YAxis width={Y_AXIS_W} allowDecimals={false} axisLine={false} tickLine={false} />
         <Tooltip
-          cursor={false}
+          cursor={{ stroke: "var(--border-strong)", strokeWidth: 1, fill: "transparent", strokeDasharray: "3 3" }}
           labelFormatter={(week) => formatDateLabel(String(week))}
           contentStyle={{
             backgroundColor: "var(--surface-card)",
@@ -91,4 +90,4 @@ export const TrendChart = memo(function TrendChart({
       </div>
     </div>
   );
-});
+}

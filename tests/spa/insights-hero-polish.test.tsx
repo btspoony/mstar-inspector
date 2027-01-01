@@ -183,8 +183,9 @@ describe("AC-6 Quality Insights hero polish", () => {
       expect(costChart.querySelectorAll(".chart-fill-4")).toHaveLength(0);
 
       for (const cell of cells) {
-        expect(cell.className).toContain("bg-(--surface-card)");
-        expect(cell.className).toContain("border-(--border-subtle)");
+        expect(cell.className).not.toContain("bg-(--surface-card)");
+        expect(cell.className).not.toContain("rounded-(--radius-control)");
+        expect(cell.querySelector(".typo-numeral-28")?.textContent?.trim()).not.toBe("");
         expect(cell.children).toHaveLength(2);
       }
       const text = container.textContent ?? "";
@@ -420,7 +421,8 @@ describe("AC-6 Quality Insights hero polish", () => {
       expect(trendCards).toHaveLength(3);
       for (const card of trendCards) {
         expect(card.children).toHaveLength(2);
-        expect(card.className).toContain("bg-(--surface-card)");
+        expect(card.className).not.toContain("bg-(--surface-card)");
+        expect(card.querySelector(".typo-numeral-28")?.textContent?.trim()).not.toBe("");
       }
 
       await page.clickTab("质量与热点");
