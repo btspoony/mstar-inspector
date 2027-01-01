@@ -1833,28 +1833,27 @@ describe("0180 pro unlimited members and catalog sellability", () => {
     const sqlStatements = statements.map((statement) =>
       statement.replace(/^(?:\s*--[^\n]*(?:\n|$))+/g, "").trimStart(),
     );
-    const dropPatterns: Record<string, RegExp> = {
-      plans: /^\s*DROP\s+TABLE\s+(?:"|`|\[)?plans(?:"|`|\[)?\s*$/i,
-      billing_catalog_versions:
-        /^\s*DROP\s+TABLE\s+(?:"|`|\[)?billing_catalog_versions(?:"|`|\[)?\s*$/i,
-    };
-    const stagingCreatePatterns: Record<string, RegExp> = {
-      plans_staging:
-        /^\s*CREATE\s+TABLE\s+(?:"|`|\[)?plans_staging(?:"|`|\[)?\s*\(/i,
-      billing_catalog_versions_staging:
-        /^\s*CREATE\s+TABLE\s+(?:"|`|\[)?billing_catalog_versions_staging(?:"|`|\[)?\s*\(/i,
-    };
-    const copyBackPatterns: Record<string, RegExp> = {
-      plans:
-        /^\s*INSERT\s+INTO\s+(?:"|`|\[)?plans(?:"|`|\[)?\s*\([\s\S]*\bFROM\s+(?:"|`|\[)?plans_staging(?:"|`|\[)?\s*$/i,
-      billing_catalog_versions:
-        /^\s*INSERT\s+INTO\s+(?:"|`|\[)?billing_catalog_versions(?:"|`|\[)?\s*\([\s\S]*\bFROM\s+(?:"|`|\[)?billing_catalog_versions_staging(?:"|`|\[)?\s*$/i,
-    };
-    const stagingDropPatterns: Record<string, RegExp> = {
-      plans_staging:
-        /^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"|`|\[)?plans_staging(?:"|`|\[)?\s*$/i,
-      billing_catalog_versions_staging:
-        /^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"|`|\[)?billing_catalog_versions_staging(?:"|`|\[)?\s*$/i,
+    const rebuilds = [
+      ["plans", "plans_staging"],
+      ["billing_catalog_versions", "billing_catalog_versions_staging"],
+    ] as const;
+    const fold = (sql: string): string =>
+      sql
+        .replace(/["`\[]/g, "")
+        .replace(/\s*\(/g, "(")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toUpperCase();
+    const shapeOf = (sql: string): [kind: string, table: string] | null => {
+      const s = fold(sql);
+      for (const [table, staging] of rebuilds) {
+        const [t, st] = [table.toUpperCase(), staging.toUpperCase()];
+        if (s === `DROP TABLE ${t}`) return ["drop", table];
+        if (s.startsWith(`CREATE TABLE ${st}(`)) return ["create", staging];
+        if (s.startsWith(`INSERT INTO ${t}(`) && s.endsWith(`FROM ${st}`)) return ["copy", table];
+        if (s === `DROP TABLE ${st}` || s === `DROP TABLE IF EXISTS ${st}`) return ["drop", staging];
+      }
+      return null;
     };
     const tempIndexDropPattern =
       /^\s*DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?(?:"|`|\[)?(_mig0180_[A-Za-z0-9_]+)(?:"|`|\[)?/i;
@@ -1897,92 +1896,51 @@ describe("0180 pro unlimited members and catalog sellability", () => {
           .all() as Array<{ name: string }>
       ).map((row) => row.name);
 
-    for (const [table, pattern] of Object.entries(dropPatterns)) {
-      expect(
-        sqlStatements.filter((sql) => pattern.test(sql)),
-        `DROP TABLE ${table}`,
-      ).toHaveLength(1);
-    }
-    for (const [table, pattern] of Object.entries(stagingCreatePatterns)) {
-      expect(
-        sqlStatements.filter((sql) => pattern.test(sql)),
-        `CREATE TABLE ${table}`,
-      ).toHaveLength(1);
-    }
-    for (const [table, pattern] of Object.entries(copyBackPatterns)) {
-      expect(
-        sqlStatements.filter((sql) => pattern.test(sql)),
-        `copy-back ${table}`,
-      ).toHaveLength(1);
-    }
-    for (const [table, pattern] of Object.entries(stagingDropPatterns)) {
-      expect(
-        sqlStatements.filter((sql) => pattern.test(sql)),
-        `DROP TABLE ${table}`,
-      ).toHaveLength(1);
-    }
-
     database.raw.run("PRAGMA foreign_keys = ON");
     database.raw.run("BEGIN");
-    const dropsObserved: string[] = [];
-    const stagingCreatesObserved: string[] = [];
-    const copyBacksObserved: string[] = [];
-    const stagingDropsObserved: string[] = [];
+    const tempIndexesAt: Record<string, string[]> = {
+      "copy plans": planTempIndexes,
+      "drop plans_staging": planTempIndexes,
+      "copy billing_catalog_versions": allTempIndexes,
+      "drop billing_catalog_versions_staging": allTempIndexes,
+    };
+    const observed: string[] = [];
     const droppedTempIndexes: string[] = [];
     for (let index = 0; index < statements.length; index += 1) {
       const statement = statements[index]!;
       const sql = sqlStatements[index]!;
-      const stagingCreate = Object.entries(stagingCreatePatterns).find(([, pattern]) =>
-        pattern.test(sql),
-      )?.[0];
-      const plansCopyBack = copyBackPatterns.plans!.test(sql);
-      const catalogCopyBack = copyBackPatterns.billing_catalog_versions!.test(sql);
-      const plansStagingDrop = stagingDropPatterns.plans_staging!.test(sql);
-      const catalogStagingDrop = stagingDropPatterns.billing_catalog_versions_staging!.test(sql);
+      const shape = shapeOf(sql);
+      const name = shape === null ? undefined : `${shape[0]} ${shape[1]}`;
       const tempDrop = tempIndexDropPattern.exec(sql);
-      if (plansCopyBack) {
-        expect(tempIndexes(), "immediately before plans copy-back").toEqual(planTempIndexes);
-      }
-      if (catalogCopyBack) {
-        expect(tempIndexes(), "immediately before billing_catalog_versions copy-back").toEqual(
-          allTempIndexes,
-        );
-      }
-      if (plansStagingDrop) {
-        expect(tempIndexes(), "immediately before DROP TABLE plans_staging").toEqual(
-          planTempIndexes,
-        );
-      }
-      if (catalogStagingDrop) {
-        expect(
-          tempIndexes(),
-          "immediately before DROP TABLE billing_catalog_versions_staging",
-        ).toEqual(allTempIndexes);
-      }
+      const checkTempIndexes = (phase: string) => {
+        const expected = name === undefined ? undefined : tempIndexesAt[name];
+        if (expected !== undefined) expect(tempIndexes(), `${phase} ${name}`).toEqual(expected);
+      };
+      checkTempIndexes("immediately before");
       if (tempDrop) {
         expect(
-          stagingDropsObserved.includes("billing_catalog_versions_staging"),
+          observed.includes("drop billing_catalog_versions_staging"),
           `DROP INDEX ${tempDrop[1]} before DROP TABLE billing_catalog_versions_staging`,
         ).toBe(true);
       }
-      for (const [table, pattern] of Object.entries(dropPatterns)) {
-        if (!pattern.test(sql)) continue;
-        dropsObserved.push(table);
+      if (shape?.[0] === "drop" && shape[1] in expectedChildren) {
+        const table = shape[1];
         const tables = database.raw
           .query(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
           )
           .all() as Array<{ name: string }>;
         const checkedTables = new Set<string>();
-        for (const { name } of tables) {
+        for (const tableRow of tables) {
+          const childName = tableRow.name;
           const foreignKeys = database.raw
-            .query(`PRAGMA foreign_key_list(${name})`)
+            .query(`PRAGMA foreign_key_list(${childName})`)
             .all() as Array<{ table: string; from: string }>;
           for (const fk of foreignKeys) {
             if (fk.table !== table) continue;
-            checkedTables.add(name);
+            checkedTables.add(childName);
             const indexes = database.raw
-              .query(`PRAGMA index_list(${name})`)
+              .query(`PRAGMA index_list(${childName})`)
               .all() as Array<{ name: string; partial: number }>;
             const covered = indexes.some((index) => {
               if (index.partial !== 0) return false;
@@ -1991,48 +1949,32 @@ describe("0180 pro unlimited members and catalog sellability", () => {
                 .all() as Array<{ seqno: number; name: string | null }>;
               return columns.some((column) => column.seqno === 0 && column.name === fk.from);
             });
-            expect(covered, `${name}.${fk.from} at DROP TABLE ${table}`).toBe(true);
+            expect(covered, `${childName}.${fk.from} at DROP TABLE ${table}`).toBe(true);
           }
         }
         expect([...checkedTables].sort()).toEqual([...expectedChildren[table]!].sort());
       }
       database.raw.run(statement);
-      if (stagingCreate) {
-        stagingCreatesObserved.push(stagingCreate);
-        assertLightweightBillingStagingTable(database, stagingCreate);
+      if (shape !== null) {
+        observed.push(`${shape[0]} ${shape[1]}`);
+        if (shape[0] === "create") assertLightweightBillingStagingTable(database, shape[1]);
       }
-      if (plansCopyBack) {
-        copyBacksObserved.push("plans");
-        expect(tempIndexes(), "immediately after plans copy-back").toEqual(planTempIndexes);
-      }
-      if (catalogCopyBack) {
-        copyBacksObserved.push("billing_catalog_versions");
-        expect(tempIndexes(), "immediately after billing_catalog_versions copy-back").toEqual(
-          allTempIndexes,
-        );
-      }
-      if (plansStagingDrop) {
-        stagingDropsObserved.push("plans_staging");
-        expect(tempIndexes(), "immediately after DROP TABLE plans_staging").toEqual(
-          planTempIndexes,
-        );
-      }
-      if (catalogStagingDrop) {
-        stagingDropsObserved.push("billing_catalog_versions_staging");
-        expect(
-          tempIndexes(),
-          "immediately after DROP TABLE billing_catalog_versions_staging",
-        ).toEqual(allTempIndexes);
-      }
+      checkTempIndexes("immediately after");
       if (tempDrop) {
         droppedTempIndexes.push(tempDrop[1]!);
       }
     }
     database.raw.run("COMMIT");
-    expect(dropsObserved).toEqual(["plans", "billing_catalog_versions"]);
-    expect(stagingCreatesObserved).toEqual(["plans_staging", "billing_catalog_versions_staging"]);
-    expect(copyBacksObserved).toEqual(["plans", "billing_catalog_versions"]);
-    expect(stagingDropsObserved).toEqual(["plans_staging", "billing_catalog_versions_staging"]);
+    expect(observed).toEqual([
+      "create plans_staging",
+      "drop plans",
+      "copy plans",
+      "drop plans_staging",
+      "create billing_catalog_versions_staging",
+      "drop billing_catalog_versions",
+      "copy billing_catalog_versions",
+      "drop billing_catalog_versions_staging",
+    ]);
     expect(droppedTempIndexes.sort()).toEqual(allTempIndexes);
 
     const leftovers = database.raw

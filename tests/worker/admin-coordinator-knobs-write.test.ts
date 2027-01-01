@@ -18,9 +18,19 @@ import {
   LIVENESS_HEARTBEAT_TIMEOUT_KEY,
   LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS,
   LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS,
+  LOST_REPLY_SETTLE_DEFAULT_MS,
+  LOST_REPLY_SETTLE_KEY,
+  LOST_REPLY_SETTLE_MAX_MS,
+  LOST_REPLY_SETTLE_MIN_MS,
+  PREEMPTION_GRACE_DEFAULT_MS,
+  PREEMPTION_GRACE_KEY,
+  PREEMPTION_GRACE_MAX_MS,
+  PREEMPTION_GRACE_MIN_MS,
   getCheckProgressIntervalMs,
   getLivenessHeartbeatTimeoutMs,
+  getLostReplySettleMs,
   getPreemptionDrainCushion,
+  getPreemptionGraceMs,
 } from "../../src/dashboard/runtime-config-store";
 import type { TestD1 } from "../store/helpers";
 
@@ -144,6 +154,38 @@ const KNOBS: readonly Knob[] = [
       return { value: read.progressIntervalMs, degraded: read.degraded, reason: read.reason };
     },
   },
+  {
+    name: "preemption grace window",
+    bodyKey: "preemptionGrace",
+    field: "graceMs",
+    key: PREEMPTION_GRACE_KEY,
+    action: "runtime.preemption_grace.set",
+    target: "review.preemption.grace",
+    defaultValue: PREEMPTION_GRACE_DEFAULT_MS,
+    min: PREEMPTION_GRACE_MIN_MS,
+    max: PREEMPTION_GRACE_MAX_MS,
+    saved: 2_500,
+    read: async (db: TestD1) => {
+      const read = await getPreemptionGraceMs(db as never);
+      return { value: read.graceMs, degraded: read.degraded, reason: read.reason };
+    },
+  },
+  {
+    name: "lost reply window",
+    bodyKey: "lostReplySettle",
+    field: "settleMs",
+    key: LOST_REPLY_SETTLE_KEY,
+    action: "runtime.lost_reply_settle.set",
+    target: LOST_REPLY_SETTLE_KEY,
+    defaultValue: LOST_REPLY_SETTLE_DEFAULT_MS,
+    min: LOST_REPLY_SETTLE_MIN_MS,
+    max: LOST_REPLY_SETTLE_MAX_MS,
+    saved: LOST_REPLY_SETTLE_MIN_MS,
+    read: async (db: TestD1) => {
+      const read = await getLostReplySettleMs(db as never);
+      return { value: read.settleMs, degraded: read.degraded, reason: read.reason };
+    },
+  },
 ];
 
 function patch(db: TestD1, bodyKey: string, field: string, value: unknown): Promise<Response> {
@@ -173,6 +215,18 @@ describe("the coordinator knobs' operator surface", () => {
       progressIntervalMs: CHECK_PROGRESS_DEFAULT_MS,
       min: CHECK_PROGRESS_MIN_MS,
       max: CHECK_PROGRESS_MAX_MS,
+      degraded: false,
+    });
+    expect(body.preemptionGrace).toEqual({
+      graceMs: PREEMPTION_GRACE_DEFAULT_MS,
+      min: PREEMPTION_GRACE_MIN_MS,
+      max: PREEMPTION_GRACE_MAX_MS,
+      degraded: false,
+    });
+    expect(body.lostReplySettle).toEqual({
+      settleMs: LOST_REPLY_SETTLE_DEFAULT_MS,
+      min: LOST_REPLY_SETTLE_MIN_MS,
+      max: LOST_REPLY_SETTLE_MAX_MS,
       degraded: false,
     });
     for (const knob of KNOBS) {

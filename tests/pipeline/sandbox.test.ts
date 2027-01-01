@@ -272,6 +272,21 @@ function makeDo(running = true): { sandbox: ReviewSandbox; container: FakeContai
   return { sandbox, container };
 }
 
+function bufferedAnswer(stdout: string, exitCode = 0) {
+  return {
+    stdin: null,
+    output: async () => ({ stdout: bytes(stdout), stderr: new ArrayBuffer(0), exitCode }),
+  };
+}
+
+function markerAnswer() {
+  return bufferedAnswer(MARKER);
+}
+
+function isMarkerCommand(line: string): boolean {
+  return line.includes("/tmp/mstar-review-attempt");
+}
+
 function reset() {
   startCalls.length = 0;
   inactivityCalls.length = 0;
@@ -369,9 +384,7 @@ describe("SandboxV1 Durable Object", () => {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
       const line = cmd[cmd.length - 1] ?? "";
-      if (line.includes("/tmp/mstar-review-attempt")) {
-        return { stdin: null, output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }) };
-      }
+      if (isMarkerCommand(line)) return markerAnswer();
       dispatched += 1;
       return Promise.withResolvers<{ output: () => Promise<ExecOutput>; stdin: null }>().promise;
     });
@@ -403,12 +416,7 @@ describe("SandboxV1 Durable Object", () => {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
       const line = cmd[cmd.length - 1] ?? "";
-      if (line.includes("/tmp/mstar-review-attempt")) {
-        return {
-          stdin: null,
-          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-        };
-      }
+      if (isMarkerCommand(line)) return markerAnswer();
       return {
         stdin: null,
         output: () => Promise.withResolvers<ExecOutput>().promise,
@@ -443,9 +451,7 @@ describe("SandboxV1 Durable Object", () => {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
       const line = cmd[cmd.length - 1] ?? "";
-      if (line.includes("/tmp/mstar-review-attempt")) {
-        return { stdin: null, output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }) };
-      }
+      if (isMarkerCommand(line)) return markerAnswer();
       return Promise.withResolvers<{ output: () => Promise<ExecOutput>; stdin: null }>().promise;
     });
 
@@ -470,12 +476,7 @@ describe("SandboxV1 Durable Object", () => {
       const { sandbox, container } = makeDo(true);
       container.exec = mock(async (cmd: string[]) => {
         execCalls.push({ cmd });
-        if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-          return {
-            stdin: null,
-            output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-          };
-        }
+        if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
         clock.now += 1_200;
         throw new Error("platform socket closed: ghs_abc123def456");
       });
@@ -502,12 +503,7 @@ describe("SandboxV1 Durable Object", () => {
       const credential = "unprefixed-custom-credential-9f3a";
       container.exec = mock(async (cmd: string[]) => {
         execCalls.push({ cmd });
-        if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-          return {
-            stdin: null,
-            output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-          };
-        }
+        if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
         clock.now += 1_200;
         throw new Error(`exec failed: ${command} (key ${credential})`);
       });
@@ -534,12 +530,7 @@ describe("SandboxV1 Durable Object", () => {
       const { sandbox, container } = makeDo(true);
       container.exec = mock(async (cmd: string[]) => {
         execCalls.push({ cmd });
-        if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-          return {
-            stdin: null,
-            output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-          };
-        }
+        if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
         clock.now += 1_200;
         throw new Error(`platform fault ${"z".repeat(900)}`);
       });
@@ -561,12 +552,7 @@ describe("SandboxV1 Durable Object", () => {
       const { sandbox, container } = makeDo(true);
       container.exec = mock(async (cmd: string[]) => {
         execCalls.push({ cmd });
-        if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-          return {
-            stdin: null,
-            output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-          };
-        }
+        if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
         clock.now += 1_200;
         throw new TypeError("");
       });
@@ -586,12 +572,7 @@ describe("SandboxV1 Durable Object", () => {
       const { sandbox, container } = makeDo(true);
       container.exec = mock(async (cmd: string[]) => {
         execCalls.push({ cmd });
-        if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-          return {
-            stdin: null,
-            output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-          };
-        }
+        if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
         clock.now += 1_200;
         // The platform reports the ARGUMENT, without the shell quoting.
         throw new Error("exec failed: acme-internal-slug-42 rejected");
@@ -618,12 +599,7 @@ describe("SandboxV1 Durable Object", () => {
       const stdin = JSON.stringify(deep(12));
       container.exec = mock(async (cmd: string[]) => {
         execCalls.push({ cmd });
-        if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-          return {
-            stdin: null,
-            output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-          };
-        }
+        if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
         clock.now += 1_200;
         throw new Error("exec failed: deep-credential-abc123");
       });
@@ -645,12 +621,7 @@ describe("SandboxV1 Durable Object", () => {
       const { sandbox, container } = makeDo(true);
       container.exec = mock(async (cmd: string[]) => {
         execCalls.push({ cmd });
-        if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-          return {
-            stdin: null,
-            output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-          };
-        }
+        if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
         clock.now += 1_200;
         throw new Error("runner rpc refused\n    at exec (sandbox.ts:1:1)\n    at run (worker.ts:2:2)");
       });
@@ -672,12 +643,7 @@ describe("SandboxV1 Durable Object", () => {
       const { sandbox, container } = makeDo(true);
       container.exec = mock(async (cmd: string[]) => {
         execCalls.push({ cmd });
-        if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-          return {
-            stdin: null,
-            output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-          };
-        }
+        if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
         clock.now += 1_200;
         const err = new Error("exec failed");
         err.name = "Leak: secret-token-abc123";
@@ -701,12 +667,7 @@ describe("SandboxV1 Durable Object", () => {
       const credential = "providerkey9a1fbc";
       container.exec = mock(async (cmd: string[]) => {
         execCalls.push({ cmd });
-        if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-          return {
-            stdin: null,
-            output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-          };
-        }
+        if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
         clock.now += 1_200;
         // Pattern-clean, so the character check alone would echo it.
         const err = new Error("exec failed");
@@ -735,12 +696,7 @@ describe("SandboxV1 Durable Object", () => {
       const stdin = `apikey=${credential}#comment`;
       container.exec = mock(async (cmd: string[]) => {
         execCalls.push({ cmd });
-        if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-          return {
-            stdin: null,
-            output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-          };
-        }
+        if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
         clock.now += 1_200;
         // The rejection reports the credential ALONE, and names itself after it.
         const err = new Error(`exec failed: ${credential}`);
@@ -1011,13 +967,6 @@ describe("SandboxV1 Durable Object", () => {
     };
   }
 
-  function bufferedAnswer(stdout: string, exitCode = 0) {
-    return {
-      stdin: null,
-      output: async () => ({ stdout: bytes(stdout), stderr: new ArrayBuffer(0), exitCode }),
-    };
-  }
-
   test("runMarked releases the exclusive gate once the exec is open: observeProcess answers while the paid run drains", async () => {
     reset();
     const { sandbox, container } = makeDo(true);
@@ -1029,7 +978,7 @@ describe("SandboxV1 Durable Object", () => {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
       const line = cmd[cmd.length - 1] ?? "";
-      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (isMarkerCommand(line)) return markerAnswer();
       if (line === "bun run runner.ts") {
         const open = () =>
           new ReadableStream<Uint8Array>({
@@ -1077,7 +1026,7 @@ describe("SandboxV1 Durable Object", () => {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
       const line = cmd[cmd.length - 1] ?? "";
-      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (isMarkerCommand(line)) return markerAnswer();
       if (line === "bun run runner.ts") return paidProcess(exitCode.promise, kill);
       if (line.includes("review-token-usage.json")) return bufferedAnswer(`${USAGE}\n0\n`);
       throw new Error(`unexpected command: ${line.slice(0, 60)}`);
@@ -1120,7 +1069,7 @@ describe("SandboxV1 Durable Object", () => {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
       const line = cmd[cmd.length - 1] ?? "";
-      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (isMarkerCommand(line)) return markerAnswer();
       if (line === "bun run runner.ts") return paidProcess(never, kill);
       if (line.includes("review-token-usage.json")) return bufferedAnswer(`${USAGE}\n0\n`);
       throw new Error(`unexpected command: ${line.slice(0, 60)}`);
@@ -1159,7 +1108,7 @@ describe("SandboxV1 Durable Object", () => {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
       const line = cmd[cmd.length - 1] ?? "";
-      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (isMarkerCommand(line)) return markerAnswer();
       if (line === preemptSignalCommand(ATTEMPT, "TERM")) {
         return bufferedAnswer("pid=4242 pgid=4242\nsignalled\n");
       }
@@ -1196,7 +1145,7 @@ describe("SandboxV1 Durable Object", () => {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
       const line = cmd[cmd.length - 1] ?? "";
-      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (isMarkerCommand(line)) return markerAnswer();
       if (line === preemptSignalCommand(ATTEMPT, "TERM")) {
         return bufferedAnswer("pid=4242 pgid=4242\nsignalled\n");
       }
@@ -1790,12 +1739,7 @@ describe("SandboxV1 paid exec observer", () => {
   function installPaidExec(container: FakeContainer, paid: () => StreamedProcess): void {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
-      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-        return {
-          stdin: null,
-          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-        };
-      }
+      if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
       return paid();
     });
   }
@@ -2108,12 +2052,7 @@ describe("SandboxV1 paid exec observer", () => {
     });
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
-      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-        return {
-          stdin: null,
-          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-        };
-      }
+      if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
       return {
         stdin,
         stdout: streamOf([]),
@@ -2160,12 +2099,7 @@ describe("SandboxV1 paid exec observer", () => {
       });
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
-      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-        return {
-          stdin: null,
-          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-        };
-      }
+      if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
       return {
         stdin: null,
         stdout: stalled(),
@@ -2590,12 +2524,7 @@ describe("SandboxV1 paid exec observer", () => {
     ]);
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
-      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-        return {
-          stdin: null,
-          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-        };
-      }
+      if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
       return {
         stdin,
         stdout: streamOf([]),
@@ -2660,12 +2589,7 @@ describe("SandboxV1 paid exec observer", () => {
     markerBytes = MARKER;
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
-      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-        return {
-          stdin: null,
-          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-        };
-      }
+      if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
       return new Promise<never>(() => {});
     });
     const lines: string[] = [];
@@ -2697,12 +2621,7 @@ describe("SandboxV1 paid exec observer", () => {
     markerBytes = MARKER;
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
-      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-        return {
-          stdin: null,
-          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-        };
-      }
+      if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
       throw new Error("dispatch socket closed");
     });
     const lines: string[] = [];
@@ -2732,12 +2651,7 @@ describe("SandboxV1 paid exec observer", () => {
     markerBytes = MARKER;
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
-      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-        return {
-          stdin: null,
-          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-        };
-      }
+      if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
       return {
         stdin: null,
         stdout: streamOf([]),
@@ -3469,12 +3383,7 @@ describe("SandboxV1 paid exec observer", () => {
     });
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
-      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-        return {
-          stdin: null,
-          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-        };
-      }
+      if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
       return {
         stdin,
         stdout: stalled(),
@@ -3674,12 +3583,7 @@ describe("SandboxV1 paid exec observer", () => {
       });
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
-      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-        return {
-          stdin: null,
-          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-        };
-      }
+      if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
       return {
         stdin,
         stdout: stalled(),
@@ -3737,12 +3641,7 @@ describe("SandboxV1 paid exec observer", () => {
     let outputCalls = 0;
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
-      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
-        return {
-          stdin: null,
-          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
-        };
-      }
+      if (isMarkerCommand(cmd[cmd.length - 1] ?? "")) return markerAnswer();
       return {
         stdin: null,
         output: async () => {
@@ -4010,13 +3909,6 @@ describe("SandboxV1 detached paid exec", () => {
     output: () => Promise<never>;
   };
 
-  function bufferedAnswer(stdout: string, exitCode = 0) {
-    return {
-      stdin: null,
-      output: async () => ({ stdout: bytes(stdout), stderr: new ArrayBuffer(0), exitCode }),
-    };
-  }
-
   let pending: Promise<unknown>[] = [];
 
   function makeDetachedDo(
@@ -4076,7 +3968,7 @@ describe("SandboxV1 detached paid exec", () => {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
       const line = cmd[cmd.length - 1] ?? "";
-      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (isMarkerCommand(line)) return markerAnswer();
       if (line === "bun run runner.ts") {
         return gatedProcess(gate.promise, exitCode.promise, kill, {
           stdout: [encoder.encode('{"schema":"mstar.review/v1"}')],
@@ -4182,7 +4074,7 @@ describe("SandboxV1 detached paid exec", () => {
       container.exec = mock(async (cmd: string[]) => {
         execCalls.push({ cmd });
         const line = cmd[cmd.length - 1] ?? "";
-        if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+        if (isMarkerCommand(line)) return markerAnswer();
         throw new Error("exec transport closed");
       });
       const result = await sandbox.runDetached!(
@@ -4211,7 +4103,7 @@ describe("SandboxV1 detached paid exec", () => {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
       const line = cmd[cmd.length - 1] ?? "";
-      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (isMarkerCommand(line)) return markerAnswer();
       if (line === "bun run runner.ts") return gatedProcess(gate.promise, exitCode.promise, kill);
       if (line.includes("review-token-usage.json")) return bufferedAnswer(`${USAGE}\n0\n`);
       throw new Error(`unexpected command: ${line.slice(0, 60)}`);
@@ -4238,7 +4130,7 @@ describe("SandboxV1 detached paid exec", () => {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
       const line = cmd[cmd.length - 1] ?? "";
-      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (isMarkerCommand(line)) return markerAnswer();
       if (line === "bun run runner.ts") {
         return {
           stdin: null,
@@ -4290,7 +4182,7 @@ describe("SandboxV1 detached paid exec", () => {
     container.exec = mock(async (cmd: string[]) => {
       execCalls.push({ cmd });
       const line = cmd[cmd.length - 1] ?? "";
-      if (line.includes("/tmp/mstar-review-attempt")) return bufferedAnswer(MARKER);
+      if (isMarkerCommand(line)) return markerAnswer();
       if (line === "bun run runner.ts") {
         return gatedProcess(gate.promise, exitCode.promise, kill, { stdout: [encoder.encode("ok")] });
       }

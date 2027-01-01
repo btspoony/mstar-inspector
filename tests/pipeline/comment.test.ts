@@ -2185,52 +2185,6 @@ describe("prepared publication wiring (mock octokit, SG-001 — spec §7.7)", ()
     appLogin: "acme-inspector[bot]",
   };
 
-  type Calls = {
-    listRoute?: unknown;
-    listParams?: Record<string, unknown>;
-    updateParams?: Record<string, unknown>;
-    createParams?: Record<string, unknown>;
-  };
-
-  type MockComment = {
-    id: number;
-    body?: string | null;
-    user?: { type?: string; login?: string } | null;
-    /** The RAW REST shape the provider returns (snake_case). */
-    performed_via_github_app?: { id?: number } | null;
-  };
-
-  function mockOctok(comments: MockComment[], updateError?: unknown, scanDelayMs = 0) {
-    const calls: Calls = {};
-    const octokit: PostOctokit = {
-      paginate: mock(
-        async (route: unknown, params: Record<string, unknown>): Promise<MockComment[]> => {
-          calls.listRoute = route;
-          calls.listParams = params;
-          if (scanDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, scanDelayMs));
-          return comments;
-        },
-      ),
-      rest: {
-        issues: {
-          listComments: mock(async (_params: Record<string, unknown>) => {
-            throw new Error("unexpected: listComments is driven through paginate");
-          }),
-          updateComment: mock(async (params: Record<string, unknown>) => {
-            calls.updateParams = params;
-            if (updateError) throw updateError;
-            return {};
-          }),
-          createComment: mock(async (params: Record<string, unknown>) => {
-            calls.createParams = params;
-            return { data: { id: 101 } };
-          }),
-        },
-      },
-    };
-    return { calls, octokit };
-  }
-
   test("plan: paginates the full comment list with the issues.listComments call shape (WF-001)", async () => {
     const { calls, octokit } = mockOctok([]);
     await planReviewUpsertWithOctokit(octokit, target);
@@ -2353,8 +2307,7 @@ describe("prepared publication wiring (mock octokit, SG-001 — spec §7.7)", ()
   test("send: the frozen instant is checked AFTER the scan, at the mutation itself", async () => {
     const { calls, octokit } = mockOctok(
       [{ id: 7, body: "<!-- mstar-inspector:review:v1 round=2 -->\nRound 2", user: { type: "Bot" } }],
-      undefined,
-      40,
+      { scanDelayMs: 40 },
     );
     await expect(
       postPreparedReviewWithOctokit(octokit, { ...sendInput, notAfterMs: Date.now() + 20 }),
@@ -2429,7 +2382,7 @@ describe("prepared publication wiring (mock octokit, SG-001 — spec §7.7)", ()
     const notFound = Object.assign(new Error("not found"), { status: 404 });
     const { calls, octokit } = mockOctok(
       [{ id: 7, body: "<!-- mstar-inspector:review:v1 round=2 -->\nRound 2", user: { type: "Bot" } }],
-      notFound,
+      { updateError: notFound },
     );
     await postPreparedReviewWithOctokit(octokit, sendInput);
     expect(calls.updateParams).toMatchObject({ comment_id: 7 });
@@ -2440,7 +2393,7 @@ describe("prepared publication wiring (mock octokit, SG-001 — spec §7.7)", ()
     const forbidden = Object.assign(new Error("forbidden"), { status: 403 });
     const { calls, octokit } = mockOctok(
       [{ id: 7, body: "<!-- mstar-inspector:review:v1 round=2 -->\nforeign bot", user: { type: "Bot" } }],
-      forbidden,
+      { updateError: forbidden },
     );
     await postPreparedReviewWithOctokit(octokit, sendInput);
     expect(calls.createParams!.body).toBe(preparedBody);
@@ -2453,7 +2406,7 @@ describe("prepared publication wiring (mock octokit, SG-001 — spec §7.7)", ()
     });
     const { calls, octokit } = mockOctok(
       [{ id: 7, body: "<!-- mstar-inspector:review:v1 round=2 -->\nReview 2", user: { type: "Bot" } }],
-      limited,
+      { updateError: limited },
     );
     await expect(postPreparedReviewWithOctokit(octokit, sendInput)).rejects.toBe(limited);
     expect(calls.updateParams).toMatchObject({ comment_id: 7 });
@@ -2463,7 +2416,7 @@ describe("prepared publication wiring (mock octokit, SG-001 — spec §7.7)", ()
   test("non-403/404 updateComment errors rethrow (no fallback)", async () => {
     const { octokit } = mockOctok(
       [{ id: 7, body: "<!-- mstar-inspector:review:v1 round=2 -->\nReview 2", user: { type: "Bot" } }],
-      new Error("rate limited"),
+      { updateError: new Error("rate limited") },
     );
     await expect(postPreparedReviewWithOctokit(octokit, sendInput)).rejects.toThrow("rate limited");
   });
@@ -2562,13 +2515,6 @@ describe("certified recovery dispatch (QC2-01/QC2-02: one certified operation)",
     operation: "create" as const,
     evidenceDigest: "e".repeat(64),
     targetBodySha256: null,
-  };
-
-  type MockComment = {
-    id: number;
-    body?: string | null;
-    user?: { type?: string; login?: string } | null;
-    performed_via_github_app?: { id?: number } | null;
   };
 
   function certifiedOctok(options: {
@@ -2953,15 +2899,86 @@ type Calls = {
   listParams?: Record<string, unknown>;
   updateParams?: Record<string, unknown>;
   createParams?: Record<string, unknown>;
+  deleteParams: Record<string, unknown>[];
 };
 
-type MockComment = { id: number; body?: string | null; user?: { type?: string } | null };
+type MockComment = {
+  id: number;
+  body?: string | null;
+  user?: { type?: string; login?: string } | null;
+  performed_via_github_app?: { id?: number } | null;
+};
 
 const degradedBotMarker = (id: number, round: number) => ({
   id,
   body: `<!-- mstar-inspector:review-degraded:v1 round=${round} -->\n**Review degraded: output failed schema validation**`,
   user: { type: "Bot" },
 });
+
+function mockOctok(
+  comments: MockComment[],
+  opts: { updateError?: unknown; createdId?: number; scanDelayMs?: number } = {},
+) {
+  const calls: Calls = { deleteParams: [] };
+  const octokit: PostOctokit = {
+    paginate: mock(
+      async (route: unknown, params: Record<string, unknown>): Promise<MockComment[]> => {
+        calls.listRoute = route;
+        calls.listParams = params;
+        if (opts.scanDelayMs) await new Promise((resolve) => setTimeout(resolve, opts.scanDelayMs));
+        return comments;
+      },
+    ),
+    rest: {
+      issues: {
+        listComments: mock(async (_params: Record<string, unknown>) => {
+          throw new Error("unexpected: listComments is driven through paginate");
+        }),
+        updateComment: mock(async (params: Record<string, unknown>) => {
+          calls.updateParams = params;
+          if (opts.updateError) throw opts.updateError;
+          return {};
+        }),
+        createComment: mock(async (params: Record<string, unknown>) => {
+          calls.createParams = params;
+          return { data: { id: opts.createdId ?? 101 } };
+        }),
+      },
+    },
+  };
+  return { calls, octokit };
+}
+
+function mockDeleteOctok(comments: MockComment[], deleteError?: unknown) {
+  const calls: Calls = { deleteParams: [] };
+  const octokit: PostOctokit = {
+    paginate: mock(
+      async (_route: unknown, params: Record<string, unknown>): Promise<MockComment[]> => {
+        calls.listParams = params;
+        return comments;
+      },
+    ),
+    rest: {
+      issues: {
+        listComments: mock(async () => {
+          throw new Error("unexpected: listComments is driven through paginate");
+        }),
+        updateComment: mock(async () => {
+          throw new Error("unexpected: no update on the delete path");
+        }),
+        createComment: mock(async () => {
+          throw new Error("unexpected: no create on the delete path");
+        }),
+        deleteComment: mock(async (params: Record<string, unknown>) => {
+          calls.deleteParams.push(params);
+          if (deleteError && calls.deleteParams.length === 1) throw deleteError;
+          return {};
+        }),
+      },
+    },
+  };
+  return { calls, octokit };
+}
 
 describe("parseDegradedRound / findDegradedComment / planDegradedUpsert", () => {
   test("parses a well-formed degraded marker; null on malformed / absent", () => {
@@ -3083,38 +3100,8 @@ describe("prepared degraded publication wiring (mock octokit, spec §7.7)", () =
     publicationId: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
   };
 
-  function mockOctok(comments: MockComment[], updateError?: unknown) {
-    const calls: Calls = {};
-    const octokit: PostOctokit = {
-      paginate: mock(
-        async (route: unknown, params: Record<string, unknown>): Promise<MockComment[]> => {
-          calls.listRoute = route;
-          calls.listParams = params;
-          return comments;
-        },
-      ),
-      rest: {
-        issues: {
-          listComments: mock(async (_params: Record<string, unknown>) => {
-            throw new Error("unexpected: listComments is driven through paginate");
-          }),
-          updateComment: mock(async (params: Record<string, unknown>) => {
-            calls.updateParams = params;
-            if (updateError) throw updateError;
-            return {};
-          }),
-          createComment: mock(async (params: Record<string, unknown>) => {
-            calls.createParams = params;
-            return { data: { id: 202 } };
-          }),
-        },
-      },
-    };
-    return { calls, octokit };
-  }
-
   test("no degraded marker → createComment with the EXACT prepared degraded body", async () => {
-    const { calls, octokit } = mockOctok([{ id: 1, body: "a human comment" }]);
+    const { calls, octokit } = mockOctok([{ id: 1, body: "a human comment" }], { createdId: 202 });
     const result = await postPreparedDegradedWithOctokit(octokit, { ...sendInput, targetCommentId: null });
     expect(result).toEqual({ posted: true, commentId: 202 });
     expect(calls.createParams).toMatchObject({ owner: "acme", repo: "widgets", issue_number: 42 });
@@ -3122,14 +3109,14 @@ describe("prepared degraded publication wiring (mock octokit, spec §7.7)", () =
   });
 
   test("a REAL review marker does not satisfy the degraded scan — still creates", async () => {
-    const { calls, octokit } = mockOctok([botReviewMarker(7, 3)]);
+    const { calls, octokit } = mockOctok([botReviewMarker(7, 3)], { createdId: 202 });
     await postPreparedDegradedWithOctokit(octokit, { ...sendInput, targetCommentId: null });
     expect(calls.updateParams).toBeUndefined();
     expect(calls.createParams!.body).toBe(preparedDegradedBody);
   });
 
   test("degraded marker hit → the expected previous version is verified then patched with the exact body", async () => {
-    const { calls, octokit } = mockOctok([degradedBotMarker(7, 2)]);
+    const { calls, octokit } = mockOctok([degradedBotMarker(7, 2)], { createdId: 202 });
     const result = await postPreparedDegradedWithOctokit(octokit, sendInput);
     expect(result).toEqual({ posted: true, commentId: 7 });
     expect(calls.updateParams).toMatchObject({ comment_id: 7 });
@@ -3138,7 +3125,7 @@ describe("prepared degraded publication wiring (mock octokit, spec §7.7)", () =
 
   test("404 on the planned target → create fallback with the SAME prepared body (round preserved)", async () => {
     const notFound = Object.assign(new Error("not found"), { status: 404 });
-    const recovery = mockOctok([degradedBotMarker(7, 2)], notFound);
+    const recovery = mockOctok([degradedBotMarker(7, 2)], { updateError: notFound, createdId: 202 });
     const result = await postPreparedDegradedWithOctokit(recovery.octokit, sendInput);
     expect(result).toEqual({ posted: true, commentId: 202 });
     expect(recovery.calls.createParams!.body).toBe(preparedDegradedBody);
@@ -3149,14 +3136,14 @@ describe("prepared degraded publication wiring (mock octokit, spec §7.7)", () =
       status: 403,
       response: { headers: { "retry-after": "60" } },
     });
-    const throttled = mockOctok([degradedBotMarker(7, 2)], limited);
+    const throttled = mockOctok([degradedBotMarker(7, 2)], { updateError: limited, createdId: 202 });
     await expect(postPreparedDegradedWithOctokit(throttled.octokit, sendInput)).rejects.toBe(limited);
     expect(throttled.calls.updateParams).toMatchObject({ comment_id: 7 });
     expect(throttled.calls.createParams).toBeUndefined();
   });
 
   test("a changed target (non-degraded body / wrong round) is a definitive rejection", async () => {
-    const newer = mockOctok([{ id: 7, body: "<!-- mstar-inspector:review-degraded:v1 round=9 -->\nnewer", user: { type: "Bot" } }]);
+    const newer = mockOctok([{ id: 7, body: "<!-- mstar-inspector:review-degraded:v1 round=9 -->\nnewer", user: { type: "Bot" } }], { createdId: 202 });
     await expect(postPreparedDegradedWithOctokit(newer.octokit, sendInput)).rejects.toThrow(/newer round/);
   });
 });
@@ -3172,44 +3159,8 @@ describe("deleteDegradedComment wiring (mock octokit, Bugbot lifecycle)", () => 
     rawOutput: "",
   };
 
-  type DeleteCalls = {
-    listParams?: Record<string, unknown>;
-    deleteParams: Array<Record<string, unknown>>;
-  };
-
-  function mockOctok(comments: MockComment[], deleteError?: unknown) {
-    const calls: DeleteCalls = { deleteParams: [] };
-    const octokit: PostOctokit = {
-      paginate: mock(
-        async (_route: unknown, params: Record<string, unknown>): Promise<MockComment[]> => {
-          calls.listParams = params;
-          return comments;
-        },
-      ),
-      rest: {
-        issues: {
-          listComments: mock(async () => {
-            throw new Error("unexpected: listComments is driven through paginate");
-          }),
-          updateComment: mock(async () => {
-            throw new Error("unexpected: no update on the delete path");
-          }),
-          createComment: mock(async () => {
-            throw new Error("unexpected: no create on the delete path");
-          }),
-          deleteComment: mock(async (params: Record<string, unknown>) => {
-            calls.deleteParams.push(params);
-            if (deleteError && calls.deleteParams.length === 1) throw deleteError;
-            return {};
-          }),
-        },
-      },
-    };
-    return { calls, octokit };
-  }
-
   test("a bot-authored degraded comment is deleted via the Issues comments API", async () => {
-    const { calls, octokit } = mockOctok([degradedBotMarker(7, 2)]);
+    const { calls, octokit } = mockDeleteOctok([degradedBotMarker(7, 2)]);
     const outcome = await deleteDegradedCommentWithOctokit(octokit, degradeInput);
     expect(calls.listParams).toEqual({ owner: "acme", repo: "widgets", issue_number: 42, per_page: 100 });
     expect(calls.deleteParams).toEqual([{ owner: "acme", repo: "widgets", comment_id: 7 }]);
@@ -3217,14 +3168,14 @@ describe("deleteDegradedComment wiring (mock octokit, Bugbot lifecycle)", () => 
   });
 
   test("no degraded comment → no delete call, zero outcome", async () => {
-    const { calls, octokit } = mockOctok([{ id: 1, body: "a human comment", user: { type: "User" } }]);
+    const { calls, octokit } = mockDeleteOctok([{ id: 1, body: "a human comment", user: { type: "User" } }]);
     const outcome = await deleteDegradedCommentWithOctokit(octokit, degradeInput);
     expect(calls.deleteParams).toEqual([]);
     expect(outcome).toEqual({ deleted: 0, skipped: 0, errors: [], rateLimited: { primary: 0, secondary: 0 } });
   });
 
   test("a human-planted degraded marker is never deleted (bot-authorship gate)", async () => {
-    const { calls, octokit } = mockOctok([
+    const { calls, octokit } = mockDeleteOctok([
       { id: 9, body: "<!-- mstar-inspector:review-degraded:v1 round=5 -->\nplanted", user: { type: "User" } },
     ]);
     const outcome = await deleteDegradedCommentWithOctokit(octokit, degradeInput);
@@ -3233,7 +3184,7 @@ describe("deleteDegradedComment wiring (mock octokit, Bugbot lifecycle)", () => 
   });
 
   test("foreign-first ordering: first match 403, second ours → ours deleted, no throw", async () => {
-    const { calls, octokit } = mockOctok(
+    const { calls, octokit } = mockDeleteOctok(
       [degradedBotMarker(7, 2), degradedBotMarker(8, 1)],
       Object.assign(new Error("forbidden"), { status: 403 }),
     );
@@ -3250,7 +3201,7 @@ describe("deleteDegradedComment wiring (mock octokit, Bugbot lifecycle)", () => 
       status: 403,
       response: { headers: { "retry-after": "60" } },
     });
-    const { calls, octokit } = mockOctok([degradedBotMarker(7, 2), degradedBotMarker(8, 1)], limited);
+    const { calls, octokit } = mockDeleteOctok([degradedBotMarker(7, 2), degradedBotMarker(8, 1)], limited);
     const outcome = await deleteDegradedCommentWithOctokit(octokit, degradeInput);
     expect(calls.deleteParams).toEqual([
       { owner: "acme", repo: "widgets", comment_id: 7 },
@@ -3261,7 +3212,7 @@ describe("deleteDegradedComment wiring (mock octokit, Bugbot lifecycle)", () => 
 
   test("a 429 is counted as rateLimited.primary and never inflates the secondary count", async () => {
     const limited = Object.assign(new Error("API rate limit exceeded for installation"), { status: 429 });
-    const { calls, octokit } = mockOctok([degradedBotMarker(7, 2), degradedBotMarker(8, 1)], limited);
+    const { calls, octokit } = mockDeleteOctok([degradedBotMarker(7, 2), degradedBotMarker(8, 1)], limited);
     const outcome = await deleteDegradedCommentWithOctokit(octokit, degradeInput);
     expect(calls.deleteParams).toEqual([
       { owner: "acme", repo: "widgets", comment_id: 7 },
@@ -3271,7 +3222,7 @@ describe("deleteDegradedComment wiring (mock octokit, Bugbot lifecycle)", () => 
   });
 
   test("multiple own markers → all deleted", async () => {
-    const { calls, octokit } = mockOctok([degradedBotMarker(7, 2), degradedBotMarker(8, 1)]);
+    const { calls, octokit } = mockDeleteOctok([degradedBotMarker(7, 2), degradedBotMarker(8, 1)]);
     const outcome = await deleteDegradedCommentWithOctokit(octokit, degradeInput);
     expect(calls.deleteParams).toEqual([
       { owner: "acme", repo: "widgets", comment_id: 7 },
@@ -3281,7 +3232,7 @@ describe("deleteDegradedComment wiring (mock octokit, Bugbot lifecycle)", () => 
   });
 
   test("non-403 error on one match → others still attempted, error surfaced in the outcome", async () => {
-    const { calls, octokit } = mockOctok(
+    const { calls, octokit } = mockDeleteOctok(
       [degradedBotMarker(7, 2), degradedBotMarker(8, 1)],
       new Error("rate limited"),
     );
