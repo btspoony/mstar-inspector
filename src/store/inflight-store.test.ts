@@ -724,7 +724,6 @@ describe("post-deadline succession", () => {
     const allStates = ["pending", "done", "remote-unconfirmed", "local-error", "suspended"];
     const succession = priorHardStopSql("r", "?2");
     const settlement = remoteObservedCheckPairSql("review_attempt_handoffs");
-    // The succession fragment is exactly the settlement one under its own alias.
     expect(succession).toContain(settlement.replaceAll("review_attempt_handoffs", "r"));
     const accepted: readonly string[] = REMOTE_OBSERVED_RECOVERY_STATES;
     for (const state of allStates) {

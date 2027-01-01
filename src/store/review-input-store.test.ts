@@ -160,7 +160,6 @@ describe("review input objects", () => {
 
     expect(await store(db, bucket, '{"v":1}')).toBe("missing");
     expect(await readWorkflowInput(bucket.bucket, db, ATTEMPT)).toEqual({ kind: "absent" });
-    // Nothing is written for an attempt that owns no row.
     expect(bucket.keys()).toEqual([]);
   });
 
@@ -300,8 +299,6 @@ describe("legacy inline rows", () => {
     admit(db, '{"v":2}');
     const bucket = createFakeReviewInputBucket();
 
-    // Readable for a caller that must conclude about the attempt; a row that
-    // never recorded a digest is the pre-admission case and stays verified.
     expect(await readWorkflowInput(bucket.bucket, db, ATTEMPT)).toEqual({
       kind: "ok",
       json: '{"v":1}',
@@ -1015,7 +1012,6 @@ describe("claim retirement is a bounded progressing page", () => {
         limit: 25,
         after: cursor,
       });
-      // Every pass is bounded: no page ever exceeds its limit.
       expect(pass.scanned).toBeLessThanOrEqual(25);
       retired += pass.retired;
       passes += 1;
