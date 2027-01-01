@@ -83,13 +83,6 @@ import { writeWorkerLog } from "../observability/workers-log";
 import { APP_VERSION } from "../version";
 
 const app = new Hono<{ Bindings: Env }>();
-/**
- * Registered before the mounted sub-apps so their terminal responses pass
- * through it. Any response that still lacks a CSP gets the strict headers
- * here. HTML is the dashboard SSR shell (static theme script only), so it gets
- * the static hash CSP with no body rewrite. Responses that already carry a CSP
- * (SPA/admin nonce CSP) are left untouched.
- */
 app.use("*", async (c, next) => {
   await next();
   if (c.res.headers.has("content-security-policy")) return;
@@ -100,11 +93,6 @@ app.use("*", async (c, next) => {
   }
   applySecurityHeaders(c.res.headers, { scriptHashes: [DASHBOARD_THEME_SCRIPT_SHA256] });
 });
-/**
- * The signed billing surface rides the SaaS app BEFORE the SPA fallback: the
- * canonical event intake and the inbound catalog webhook. Each answers 404 on
- * its own in self-hosted mode, so every other deployment shape is untouched.
- */
 app.route("/", billingApp);
 app.route("/", billingCatalogApp);
 app.route("/", opsCommercialApp);
@@ -112,8 +100,6 @@ app.route("/", mcpApp);
 app.use("*", trailingSlashRedirect());
 app.use("/dashboard/*", dashboardTenantGate);
 app.use("/dashboard/*", dashboardMaintenanceGate);
-// Exact "/" and "/index.html" only: both root SPA shell entries share the
-// maintenance gate; other paths are answered by spaDispatch below.
 app.use("/", dashboardMaintenanceGate);
 app.use("/index.html", dashboardMaintenanceGate);
 app.use("*", spaDispatch());
@@ -308,7 +294,6 @@ function webhookInfo(event: string, detail: string, msg: string): void {
   defaultLog.info({ event, reason: event, detail }, msg);
 }
 
-/** One best-effort bookkeeping write: a fault is a warn, never the response. */
 async function bestEffortBookkeeping(event: string, msg: string, work: () => Promise<unknown>): Promise<void> {
   try {
     await work();
@@ -486,16 +471,7 @@ export async function settleRefusedAfterAttach(input: {
 
 app.get("/healthz", (c) => c.json({ ok: true, version: `v${APP_VERSION}` }));
 app.route("/dashboard", dashboardApp);
-/**
- * The manifest's `setup_url` target: GitHub returns a fresh installation here
- * with `installation_id`. One GitHub App has ONE setup URL, so this path names
- * the App only — every consumer installing the shared App arrives here, and the
- * route resolves the claiming workspace from the signed-in manager. It sits
- * OUTSIDE `/dashboard/*` on purpose (no workspace segment to classify), and
- * the maintenance window still closes it, exactly as it closes the dashboard.
- */
 app.get("/setup/:appId", dashboardMaintenanceGate, installationSetupRoute);
-/** The explicit confirmation: the only half that starts the install's OAuth. */
 app.post("/setup/:appId", dashboardMaintenanceGate, installationSetupConfirmRoute);
 app.post("/webhook/:workspaceId/:appId", async (c) => {
   const contentLength = Number(c.req.header("content-length") ?? "0");
@@ -615,20 +591,11 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     async ({ installationId, repository }) => {
       delivery.installationId = installationId;
       const repo = repository!;
-      // Read the candidate WITHOUT binding any identity: an unauthorized
-      // delivery must never write a repo_id onto a row — not even onto the
-      // all-null placeholder of another installation's future claimant.
       const candidate = await targetsStore.selectByRepo(row.id, repo);
       if (candidate === null) return null;
       delivery.target = candidate.target;
       const target = delivery.target;
       if (target === null) return null;
-      // The delivery seam of the admission predicate: a target row alone is not
-      // admission. The target's workspace must hold that target for THIS
-      // repository and still admit the delivery installation (an attachment, a
-      // live legacy binding of it, or App ownership) — otherwise the delivery
-      // is dropped exactly like an unknown repository: no identity binding, no
-      // effective read, no job, no ledger row.
       if (!(await appsStore.canUseRepo(row.id, target.workspace_id, repo, delivery.installationId))) {
         delivery.unclaimed = true;
         delivery.target = null;
@@ -636,8 +603,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       }
       const bound = await targetsStore.bindRepoIdentity(row.id, candidate, repo, delivery.installationId);
       if (bound === null) {
-        // The binding lost its race (another row took the identity): the
-        // delivery resolves to nothing rather than attributing it.
         delivery.target = null;
         return null;
       }
@@ -742,7 +707,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
           waitUntil,
         },
         "webhook_delivery_refused",
-        // The refusal precedes bot/target resolution: those key slots are null.
         deliveryKeyOf({ ...settled.payload, botRef: undefined, targetId: undefined } as unknown as ReviewJobPayload),
         {
           outcome: "skipped",
@@ -932,10 +896,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     return c.text("accepted", 200);
   }
 
-  // The bookkeeping writes are ONE grouped database operation (QC wave: a
-  // store-owned batch). The group is a transaction, so a fault leaves every
-  // part unwritten — each pending write reports under its own warn event and
-  // none of it can change the response.
   const bookkeepingEvents = [
     { event: "delivery_record_failed", msg: "webhook delivery record failed — webhook response unaffected" },
   ];
@@ -1054,9 +1014,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
   }
   const skipSettlement = refusalSkipSettlement({ db, target: target! });
   const selectedBotIdOrRefused = selectedBotId;
-  // ONE payload identity for the rerun guard and admission: the guard's
-  // abandonment read must name the same delivery admission does, so `botRef`,
-  // `targetId` and the delivery header are stamped before either looks it up.
   const jobPayload: ReviewJobPayload = {
     ...settled.payload,
     botRef: { appId: row.id, botId: selectedBotIdOrRefused ?? row.id },
@@ -1072,9 +1029,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     outcome.kind === "check_rerun" && githubDeliveryId !== null
       ? `check-rerun-delivery:${row.github_app_id}:${githubDeliveryId}`
       : null;
-  // Admission runs on the delivery's ADMITTED identity. For a rerun redelivery
-  // the marker is authoritative: the request resolves its head again, and a
-  // watermark fault/advance would otherwise name another delivery (F-021).
   let admittedPayload: ReviewJobPayload = jobPayload;
   if (rerunDeliveryKey !== null) {
     let raw: string | null;
@@ -1091,9 +1045,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     if (raw !== null) {
       const admitted = admittedRerunPayload(raw);
       if (admitted !== null) {
-        // The marker names the ADMITTED delivery; the current request supplies
-        // the execution policy. Any identity field that disagrees means the
-        // marker does not describe this delivery, so nothing may be sent.
         const currentBot = jobPayload.botRef;
         if (
           admitted.installation_id !== jobPayload.installation_id ||
@@ -1102,8 +1053,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
           admitted.pr_number !== jobPayload.pr_number ||
           admitted.botRef.appId !== currentBot.appId ||
           admitted.targetId !== jobPayload.targetId ||
-          // A replay may reuse the stored id only when it IS this event's id;
-          // a mismatched id names another rerun's claim key (F-025).
           admitted.rerun_check_run_id !== jobPayload.rerun_check_run_id
         ) {
           webhookWarn(
@@ -1113,9 +1062,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
           );
           return c.text("admission fault — redeliver this event", 503);
         }
-        // Keep the admitted head/attachment identity (F-021) but execute with
-        // the bot selected for THIS redelivery: `botId` is not part of the
-        // delivery key, so the replacement still claims the admitted delivery.
         admittedPayload = {
           ...admitted,
           botRef: { appId: admitted.botRef.appId, botId: currentBot.botId },
@@ -1274,16 +1220,6 @@ const saasApp = new Hono<{ Bindings: Env }>()
  */
 export const CHECK_RECOVERY_CRON = "* * * * *";
 
-/**
- * Apply the deferred billing events that have come due. SaaS only: a
- * self-hosted deployment has no billing inbox, and the free workspace never
- * needs one.
- *
- * ONE scan per tick, capped at `BILLING_DUE_ROW_CAP` rows: a backlog drains
- * across ticks, and a row whose application keeps failing is retried on a
- * later tick rather than being re-scanned in the same invocation. A failure is
- * logged and swallowed — the rows keep their `applied_at` unset.
- */
 async function reconcileDueBillingEvents(db: D1Database): Promise<void> {
   const result = await applyDueBillingEvents(db, new Date(), BILLING_DUE_ROW_CAP);
   if (result.examined === 0) return;
@@ -1464,9 +1400,6 @@ export default {
       try {
         await materializeCatalogForActiveQuota(db, new Date());
       } catch {
-        // A materialization fault can carry SQL text or tenant identifiers in
-        // its driver message; log only a closed reason code. Never throw out of
-        // lane: the Check lane and every sibling cron lane must still run.
         writeWorkerLog(
           "warn",
           { event: "ops_catalog_crossing_failed", detail: "catalog crossing failed" },
@@ -1489,10 +1422,6 @@ export default {
       try {
         await reconcileDueBillingEvents(db);
       } catch {
-        // A scan fault can carry SQL text or tenant identifiers in its driver
-        // message; log only a closed reason code. Error level is what native
-        // Cloudflare Observability / Issues capture. Never throw out of lane:
-        // the sibling cron lanes below must still run.
         writeWorkerLog(
           "error",
           { event: "ops_billing_due_reconcile_failed", detail: "due-event scan failed" },
@@ -1505,8 +1434,6 @@ export default {
         alertUrl: env.ALERT_WEBHOOK_URL,
         queue: env.REVIEW_QUEUE,
         mode: (env as Env).DEPLOYMENT_MODE === "saas" ? "saas" : "self-hosted",
-        // A missing producer binding turns the review-result signal lane off:
-        // the deployment still works and the outbox rows accumulate harmlessly.
         ...(env.REVIEW_SIGNAL_QUEUE !== undefined
           ? { signal: { queue: env.REVIEW_SIGNAL_QUEUE } }
           : {}),
@@ -1539,8 +1466,6 @@ export default {
         IDEMPOTENCY_KV: routeKv,
         log: defaultSweepLog,
         waitUntil,
-        // The persisted-adoption lane needs the same pipeline bindings the
-        // consumer uses; it builds its own deps and never prepares or pays.
         pipeline: env as never,
       });
     } catch (error) {
