@@ -183,7 +183,6 @@ const SETTINGS_PAGE = "src/spa/pages/SettingsPage.tsx";
 const WORKSPACE_BILLING_CARD = "src/spa/pages/WorkspaceBillingCard.tsx";
 const ZH_DICTIONARY = "src/i18n/zh-CN.ts";
 
-/** One stable id per M1–M3, Q1–Q10, C1–C9 baseline artifact (22 maximum). */
 const CORE_ADMIN_NOISE_PATTERNS: readonly CoreAdminNoisePattern[] = [
   { id: "M1", page: "members", file: MEMBERS_PAGE, tokens: ["members.planLabel"] },
   { id: "M2", page: "members", file: MEMBERS_PAGE, tokens: ["members.reviewAttemptsLabel"] },
@@ -267,8 +266,6 @@ const ALLOWED_SAVE_VALUES: Record<string, true> = {
   Save: true,
   "Saving…": true,
 };
-// `Saved.` is status copy, not a save button label; a save label starts with
-// the standalone verb "Save" or with 保存.
 const SAVE_LABEL_START = /^(?:保存|Save(?![A-Za-z]))/;
 const SELECT_ITEM = /<SelectItem(?=[\s/>])/g;
 const SELECT_ITEM_CLOSE = "</SelectItem>";
@@ -314,7 +311,6 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Token match: identifier edges get boundaries so `nameSave` misses `nameSaved`. */
 function tokenPattern(token: string): RegExp {
   const leading = /^[A-Za-z0-9_$]/.test(token) ? "\\b" : "";
   const trailing = /[A-Za-z0-9_$]$/.test(token) ? "\\b" : "";
@@ -346,7 +342,6 @@ function stripBlockComments(text: string): string {
     );
 }
 
-/** Comment stripper for `.ts` dictionaries; preserves offsets and newlines. */
 function stripTsComments(text: string): string {
   let out = "";
   let i = 0;
