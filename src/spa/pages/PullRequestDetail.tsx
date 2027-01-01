@@ -202,7 +202,6 @@ function useRecordSection<K extends RecordSection>(
         if (mine === ticket.current) inFlight.current = null;
       });
   };
-  /** Start the request unless it is in flight or its answer already landed. */
   const ensure = (request: PageRequest): void => {
     const key = requestKey(request);
     if (inFlight.current === key || settled.current === key) return;
