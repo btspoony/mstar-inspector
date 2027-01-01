@@ -274,20 +274,6 @@ function stripFactEcho(
   return narrative.split("\n").filter((line) => !echo.has(line)).join("\n");
 }
 
-/**
- * Assemble the overall review body: the engine's own layout, then the two
- * facts it has no vocabulary for — the omitted-findings footer (merge-class
- * cap) and the report sections — clamped to `limit` (qc2 F-003 / qc3 F-304 —
- * the API never sees an over-limit body).
- * `omittedFindings` is the count dropped by the consumer's merge-class cap
- * (B4): the footer tells readers the review is a Top-N subset.
- *
- * The omitted-findings footer and the report tail are reserved BEFORE the
- * clamp: the clamp keeps the head, so a part appended first would be the first
- * thing lost on a long body. The core is what gets shortened; the tail is only
- * degraded when it cannot fit alone. `limit` lets the prepared body pass its
- * marker-reserved ceiling, so the two clamps agree on what the tail may consume.
- */
 type CardRenderOptions = RenderReviewMarkdownOptions;
 
 export function buildReviewBody(
@@ -416,7 +402,6 @@ export type ClosureCoverage = {
   contextCoverage: Coverage;
 };
 
-/** Human-readable wording for one prior-assessment reason (no internal jargon). */
 function humanPriorReason(reason: Assessment["reason"], evidenceKind: string | null): string {
   switch (reason) {
     case "verified-fix":
@@ -447,7 +432,6 @@ function humanPriorReason(reason: Assessment["reason"], evidenceKind: string | n
 const FINDINGS_HEADING = "### Findings";
 const REVALIDATED_TITLE = "Revalidated findings & rejected leads";
 
-/** Collapse plain multi-line Why prose into one bullet line; keep fenced blocks intact. */
 function singleLineWhy(body: string): string {
   const lines = body.replace(/\r\n?/g, "\n").split("\n");
   if (lines.some((line) => /^ {0,3}(`{3,}|~{3,})/.test(line))) return body;
@@ -457,7 +441,6 @@ function singleLineWhy(body: string): string {
     .join(" ");
 }
 
-/** Plain-text fold body lines for prior findings; no internal labels leak. */
 function buildRevalidatedFoldBody(coverage: ClosureCoverage, rows: ClosureRow[]): {
   summary: string;
   body: string;
@@ -588,7 +571,6 @@ function neutralizeReportText(text: string): string {
       if (bullet !== null && !thematicBreak && bullet[1]!.trim() !== "") {
         return `- ${escapeStructureLine(bullet[1]!)}`;
       }
-      // Only column-0 `- ` bullets are preserved; indented bullets fall through to inert text.
       return escapeStructureLine(line);
     })
     .join("\n");
@@ -648,11 +630,6 @@ function classifyAcSegment(segment: string): AcStatus {
   return "unknown";
 }
 
-/**
- * Scan left to right and return the first explicit status segment (`;` never
- * splits). Criterion prose and reasons are skipped, so no explicit status
- * segment means unknown, never met.
- */
 function acLineStatus(line: string): AcStatus {
   for (const segment of line.split(AC_SEPARATOR_RE)) {
     const status = classifyAcSegment(segment);
@@ -669,7 +646,6 @@ function decorateAcLine(line: string): string {
   return `❌ ${bare}`;
 }
 
-/** Linked-issue AC Alert plus the Verified checks fold, rendered above the overview. */
 function buildLinkedIssueBlocks(report: ReportDoc | null, review: ReviewOutput): string[] {
   if (report === null) return [];
   const blocks: string[] = [];
@@ -763,8 +739,6 @@ function insertReportFields(
   if (extras.fixPromptSection !== "") sections.push(extras.fixPromptSection);
   if (extras.actionBar !== "") sections.push(extras.actionBar);
   if (sections.length > 0) {
-    // Gate Card V1.1: insert directly after the Score breakdown (tally fallback)
-    // and before summary_md / Findings.
     const head = renderVerdictHead(review, options);
     const tally = renderTallyTable(review.tally);
     let end = -1;
@@ -980,18 +954,9 @@ export type ReviewComment = {
   id: number;
   body?: string | null;
   user?: { type?: string; login?: string } | null;
-  /** The provider's `performed_via_github_app.id`, normalized from the raw REST
-   *  response. It is the ONLY exact App fact GitHub states per comment; a login
-   *  claim cannot override it. */
   performedViaGithubAppId?: number | null;
 };
 
-/**
- * Normalize one raw `issues.listComments` item. REST states the authoring App
- * as the snake_case `performed_via_github_app.id`; keeping it (instead of
- * dropping the field) is what lets an adoption prove the EXACT App rather than
- * trusting a bot login that another App can share.
- */
 function normalizedComment(raw: ReviewComment | { performed_via_github_app?: { id?: unknown } | null }): ReviewComment {
   const stated = "performed_via_github_app" in raw ? raw.performed_via_github_app?.id : undefined;
   const comment = raw as ReviewComment;
@@ -1326,9 +1291,7 @@ export type CommenterTargetInput = {
  */
 export type AuthorizedDispatch = {
   operation: "create" | "update";
-  /** The certificate's evidence digest; the send's fence re-checks it. */
   evidenceDigest: string;
-  /** SHA-256 of the target body the certificate observed (null: absent). */
   targetBodySha256: string | null;
 };
 
@@ -1348,10 +1311,8 @@ export type PostPreparedReviewInput = CommenterTargetInput & {
   notAfterMs?: number;
   attemptId?: string;
   journalClaim?: Lease;
-  /** Exact App identity of the sender, for verifying a no-mutation adoption. */
   githubAppId?: number;
   appLogin?: string;
-  /** Recovery sends bind the certified operation and re-verify head/target. */
   authorizedDispatch?: AuthorizedDispatch;
 };
 
@@ -1365,10 +1326,8 @@ export type PostPreparedDegradedInput = CommenterTargetInput & {
   notAfterMs?: number;
   attemptId?: string;
   journalClaim?: Lease;
-  /** Exact App identity of the sender, for verifying a no-mutation adoption. */
   githubAppId?: number;
   appLogin?: string;
-  /** Recovery sends bind the certified operation and re-verify head/target. */
   authorizedDispatch?: AuthorizedDispatch;
 };
 
@@ -1387,10 +1346,6 @@ export type ObservePublicationInput = CommenterTargetInput & {
   body: string;
   bodySha256: string;
   deadlineMs?: number;
-  /**
-   * A certificate authorized a CREATE for this publication: its unique exact
-   * body at a NEW comment id is the authorized publication, not a conflict.
-   */
   authorizedCreate?: boolean;
 };
 
@@ -1591,7 +1546,6 @@ export type PublicationSendGuard =
       nowMs: () => number;
       publicationId: string;
       claim: Lease;
-      /** Recovery sends: the certificate whose live authorization this fence re-checks. */
       evidenceDigest?: string;
     };
 
@@ -1613,18 +1567,8 @@ export class PublicationAuthorityUnavailable extends PreparedSendRejected {}
  * before any new send is authorized.
  */
 export class PublicationDispatchDrift extends PreparedSendRejected {
-  /**
-   * Whether a request reached GitHub before the drift was proven. A refused
-   * update (403/404) did; a head/target/operation check did not, so its
-   * dispatch fact is `zero-dispatch`, never `possibly-sent`.
-   */
   readonly dispatched: boolean;
 
-  /**
-   * The HTTP status that refused the dispatch, or undefined for a drift proven
-   * before any request left the Worker. Carried so the generic dispatch-fact
-   * classifier reads the completed exchange off the error itself.
-   */
   readonly status: number | undefined;
 
   constructor(message: string, status?: number) {
@@ -1635,7 +1579,6 @@ export class PublicationDispatchDrift extends PreparedSendRejected {
   }
 }
 
-/** The HTTP status carried by `error`, its `response`, or its `cause` chain. */
 function httpStatusOfError(error: unknown): number | null {
   let status: number | null = null;
   let current: unknown = error;
@@ -1695,14 +1638,6 @@ export function dispatchFactOfSendFailure(
   return { state: "possibly-sent", evidence: `no completed exchange observed: ${message}` };
 }
 
-/**
- * Build a send's authority from what the caller presents (spec §7.9/§7.7).
- * THE rule every prepared send uses, exported so a test drives the real one:
- * a named Check attempt wins (its per-action lease), else the caller's journal
- * claim, else a refusal — absence of a Check handle is not authority.
- */
-/** A no-mutation adoption that cannot be attributed: nothing is sent and the
- *  caller must rediscover rather than record a proof. */
 function adoptionUnverifiable(publicationId: string): PublicationAuthorityUnavailable {
   return new PublicationAuthorityUnavailable(
     `an existing comment already carries this publication body but its exact App/marker/target identity cannot be verified — nothing was sent; rediscovery is required (publication ${publicationId})`,
@@ -1770,9 +1705,6 @@ function journalClaimFence(
           row.lease_epoch === guard.claim.epoch &&
           row.lease_until_ms === guard.claim.untilMs &&
           guard.nowMs() < guard.claim.untilMs &&
-          // A recovery send is authorized by its certificate, not by the lease
-          // alone: a refund, a drift rediscovery or a rollback that moved the
-          // action must stop the dispatch here.
           (guard.evidenceDigest === undefined ||
             (row.recovery_action === "sending" && row.action_evidence_digest === guard.evidenceDigest))
         );
@@ -1805,16 +1737,6 @@ async function underPublicationFence<T>(
   }
 }
 
-/**
- * Whether an existing comment that already carries the EXACT prepared body may
- * be ADOPTED without a mutation (§5 step 5: "the existing adapter may adopt an
- * already-exact body and return its id without mutation"). Adoption is a
- * publication claim, so it needs the exact App provenance, the publication
- * marker's identity, the staged target and the byte-identical body. Only when
- * every one verifies is the id trustworthy; an unverifiable match is refused so
- * the caller returns to discovery instead of recording a proof it cannot
- * attribute.
- */
 function adoptionIsVerifiable(
   comment: ReviewComment,
   input: {
@@ -1822,7 +1744,6 @@ function adoptionIsVerifiable(
     publicationId: string;
     headSha: string;
     kind: "review" | "degraded";
-    /** The staged target, or null for a create plan (no target to match). */
     targetCommentId: number | null;
     githubAppId?: number | undefined;
     appLogin?: string | undefined;
@@ -1841,14 +1762,10 @@ function adoptionIsVerifiable(
   }
   const statedAppId = comment.performedViaGithubAppId;
   if (typeof statedAppId === "number") {
-    // The provider stated the authoring App: a matching login never rescues a
-    // different App id (another App can share a bot login pattern).
     return input.githubAppId !== undefined && statedAppId === input.githubAppId;
   }
   const login = comment.user?.login;
   if (input.appLogin !== undefined && typeof login === "string") return login === input.appLogin;
-  // Neither an App id nor the App login is known for this comment: the body may
-  // have been copied by a human or another App, so it is not this publication.
   return false;
 }
 
@@ -1879,11 +1796,6 @@ export async function postPreparedReviewWithOctokit(
   );
 }
 
-/**
- * Re-read the PR head immediately before an AUTHORIZED recovery dispatch
- * (§5 step 6). A send certified for one head must never land on another: a
- * moved head is drift, and an unreadable head cannot prove agreement.
- */
 async function verifyAuthorizedHead(
   octokit: PostOctokit,
   input: { owner: string; repo: string; prNumber: number; headSha: string; publicationId: string },
@@ -1956,15 +1868,10 @@ async function publishPreparedReview(
   }
   const authorized = input.authorizedDispatch;
   const comments = await scanCommentsWithOctokit(octokit, input, "review");
-  // The head is re-read AFTER the scan: the certificate must still describe the
-  // PR the scan just saw, not the PR it described a moment earlier.
   if (authorized !== undefined) await verifyAuthorizedHead(octokit, input);
   const issues = guardMutations(surface, input.notAfterMs, fence);
   const parsedRound = (body: string | null | undefined): number | null =>
     body ? parseReviewRound(body) : null;
-  // A2: classify EVERY candidate before the target branch runs, so the exact
-  // branch, the update branch and the create branch all claim under the same
-  // uniqueness/conflict decision. A1: any author counts, never only `Bot`.
   const candidates = classifyPreparedCandidates(comments, {
     body: input.body,
     publicationId: input.publicationId,
@@ -1972,8 +1879,6 @@ async function publishPreparedReview(
     roundOf: parsedRound,
   });
   const target = input.targetCommentId === null ? undefined : comments.find((c) => c.id === input.targetCommentId);
-  // A certified conflict is DRIFT (rediscovery under a fresh certificate), not
-  // a definitive rejection of the publication itself.
   const refuse = (message: string): never => {
     throw authorized === undefined ? new PreparedSendRejected(message) : new PublicationDispatchDrift(message);
   };
@@ -1992,8 +1897,6 @@ async function publishPreparedReview(
       `comment ${candidates.conflicts[0]!.id} carries this publication id or a newer round than ${input.round} — refusing to publish over it (publication ${input.publicationId})`,
     );
   }
-  // The first-send spec refuses ANY other family marker; a certified send only
-  // refuses the conflicts the certificate itself promised absent.
   const createOrAdopt = async (): Promise<{ commentId: number }> => {
     if (authorized === undefined && candidates.foreignMarkers.length > 0) {
       refuse(
@@ -2026,10 +1929,6 @@ async function publishPreparedReview(
       );
     }
     if (authorized !== undefined) {
-      // A1: the certificate binds the target's App, content and the marker set
-      // it certified. A same-round rewrite, a foreign App at the target or a
-      // conflicting marker since then means this send would write over a state
-      // nobody certified.
       const statedAppId = target.performedViaGithubAppId;
       const ours =
         typeof statedAppId === "number"
@@ -2059,8 +1958,6 @@ async function publishPreparedReview(
       if (classifyGithubRateLimit(err) !== null) throw err;
       const status = typeof err === "object" && err !== null ? (err as { status?: unknown }).status : undefined;
       if (status === 404 || status === 403) {
-        // A certified update may never become a create: the refusal proves the
-        // target changed or left our control after certification.
         if (authorized?.operation === "update") {
           throw new PublicationDispatchDrift(
             `certified update of comment ${target.id} was refused (HTTP ${status}) — a recovery certificate never falls back to a create (publication ${input.publicationId}); nothing was written`,
@@ -2134,7 +2031,6 @@ async function publishPreparedDegraded(
     if (!body || !body.startsWith(DEGRADED_MARKER_PREFIX)) return null;
     return parseDegradedRound(body);
   };
-  // Same full classification as the review chain: every author, before any claim.
   const candidates = classifyPreparedCandidates(comments, {
     body: input.body,
     publicationId: input.publicationId,
@@ -2871,34 +2767,6 @@ export async function recoverLineCommentsWithOctokit(
   return captured.captured ? captured : { ...captured, failure: "comment-gone" };
 }
 
-/**
- * Production commenter: createAppAuth (APP_ID + normalized PRIVATE_KEY) —
- * the ONLY createAppAuth construction point in the pipeline (architect lock
- * L4): every credential enters through the `CommenterEnv`
- * parameter — every per-App instance (consumer-side bot resolution,
- * src/pipeline/consumer.ts) is built here, one instance per credential so
- * each App keeps its own installation-token cache. Octokit construction
- * stays inside this module; call sites never duplicate it.
- *
- * Purpose-scoped clients (§7.6): every octokit is built from a
- * minted grant — `auth({type:"installation", repositoryNames:[repo],
- * permissions})` through the memoized auth object, then a token-
- * authenticated `Octokit({auth: grant.token})` for that exact
- * purpose/repository. The old unrestricted factory auto-auth
- * (`factory: (options) => new Octokit({authStrategy: createAppAuth, …})`)
- * is deleted — no client refreshes or widens its own grant, and a token
- * client never leaves the Worker. auth-app's cache is keyed by
- * installation/repository/permissions, so the two purpose families never
- * cross-reuse tokens.
- */
-/**
- * `@octokit/rest` bundles `@octokit/plugin-request-log`, whose default logger
- * emits raw `console.error` request-failure lines
- * (`<METHOD> <path> - <status> with id <requestId> in <ms>ms`) on every HTTP
- * 4xx/5xx — including expected or recovered 422s during line fallback —
- * bypassing structured logging and redaction and triggering false error-log
- * alerts. Callers receive every thrown error directly.
- */
 const OCTOKIT_SILENT_LOG = {
   debug: () => {},
   info: () => {},
@@ -3158,12 +3026,6 @@ export function createReviewCommenter(env: CommenterEnv, options?: ReviewComment
         clearTimeout(timer);
       }
     },
-    /**
-     * Exact observation over the same purpose-scoped client (recovery §5.3).
-     * The PR head is re-read from the provider for the stability check; an
-     * unreadable head yields `null`, which the classifier treats as
-     * `head-unverified` — never as agreement.
-     */
     async observePublication(input) {
       const octokit = await getOctokit({ installationId: input.installationId, repo: input.repo });
       const surface = octokit as unknown as PublicationOctokit;
@@ -3201,8 +3063,6 @@ export function createReviewCommenter(env: CommenterEnv, options?: ReviewComment
             }
           },
           readTargetComment: octokitPublicationTargetReader(surface),
-          // The observer's budget must be read on the run's own clock, not
-          // the wall clock, or a frozen/lagging invocation expires instantly.
           nowMs: clock,
           ...(input.deadlineMs === undefined ? {} : { deadlineMs: input.deadlineMs }),
         },

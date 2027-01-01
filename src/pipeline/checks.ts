@@ -240,7 +240,6 @@ export type ChecksAdapter = {
     checkRunId: number;
     desired: CheckConclusion["desired"];
     updateBudgetMs?: number;
-    /** The settlement replayer concluding its own Check: no recovery fence. */
     recovery?: boolean;
   }): Promise<
     | { kind: "completed"; remote: CheckRemote }
@@ -733,13 +732,6 @@ async function markQueuedBehindInflightWith(
   return outcome;
 }
 
-/**
- * The live Check row of a delivery's attached run, as the periodic progress
- * relabel addresses it: by the delivery's own attach id plus scope and head,
- * carrying the row's persisted ownership lease so the adapter's in-progress
- * update still runs through the ownership store. A row held by nobody, or one
- * that already froze a terminal intent, is not a run this caller owns.
- */
 async function findAttachedCheckForProgress(
   db: D1Like,
   input: { scope: Scope; headSha: string; attachDeliveryId: string | undefined },
@@ -1026,7 +1018,6 @@ export async function openPublicationFence(
 export type ReviewGate = {
   minScore: number;
   passVerdicts: readonly string[];
-  /** Optional confidence floor, integer 0..100. undefined or null = disabled (legacy behavior). */
   minConfidence?: number | null;
 };
 
@@ -1048,19 +1039,8 @@ export type CheckExecutor = {
   botName: string | null;
 };
 
-/** The summary cap the store enforces (`CHECK_SUMMARY_MAX_CHARS`, spec §7.9). */
 const SUMMARY_MAX_CHARS = 2_000;
 
-/**
- * The ONE order every verdict-bearing summary uses: the frozen facts, then the
- * partial-coverage line, then the executor sentence. Composed structurally —
- * never located by searching the facts, which carry repository-controlled text.
- *
- * The sentence is REQUIRED output, so it is reserved inside the cap before the
- * coverage text is added: a long seat list gives way, never the Bot/App names.
- * The executor sentence itself is bounded (`boundedText` caps each name at 240),
- * so the reserve always fits; the facts are short fixed templates.
- */
 function verdictSummary(
   facts: string,
   seatLine: string | undefined,
@@ -1070,12 +1050,10 @@ function verdictSummary(
   const sentence = executorLine(executor);
   const raw = seatLine === undefined || seatLine === "" ? "" : ` ${seatLine}`;
   if (confidenceNote === "") {
-    // Exact legacy behavior — zero change to existing summary strings.
     const budget = Math.max(0, SUMMARY_MAX_CHARS - facts.length - sentence.length);
     const coverage = raw.length <= budget ? raw : raw.slice(0, budget).trimEnd();
     return `${facts}${coverage}${sentence}`;
   }
-  // Priority order: facts + executorLine > seatLine > confidenceNote.
   const head = facts.endsWith(".") ? facts.slice(0, -1) : facts;
   const fixedBudget = Math.max(0, SUMMARY_MAX_CHARS - head.length - 1 - sentence.length);
   const coverage = raw.length <= fixedBudget ? raw : raw.slice(0, fixedBudget).trimEnd();
@@ -1085,8 +1063,6 @@ function verdictSummary(
 }
 
 function executorLine(executor: CheckExecutor | null): string {
-  // `null` is the one documented omission: the attempt has no recorded executor
-  // row, so there is no id to name.
   if (executor === null) return "";
   const bot = boundedText(executor.botName ?? "", executor.botId ?? "unknown");
   const app = boundedText(executor.appName ?? "", executor.appId);
@@ -1136,7 +1112,6 @@ export const CHECK_SUMMARIES = {
       confidenceNote ?? "",
     ),
   inProgress: (sha7: string) => `Review started for ${sha7} — this run reports the review of this commit.`,
-  /** The periodic in-progress relabel (spec §7.9): the head and the time spent so far, nothing else. */
   progress: (sha7: string, elapsedMs: number) => {
     const seconds = Math.max(0, Math.floor(elapsedMs / 1000));
     return `Review in progress for ${sha7} — ${Math.floor(seconds / 60)}m ${seconds % 60}s elapsed; this run reports the review of this commit.`;
@@ -1207,7 +1182,6 @@ export const CHECK_SUMMARIES = {
     ),
   superseded: (sha7: string) =>
     `Review attempt was superseded by a newer commit; no review was published for ${sha7}.`,
-  /** A coordinator preemption: the newer commit's own review takes over, so the author owes nothing. */
   preempted: (sha7: string, latest7: string | null) =>
     `This review was superseded by a newer commit before it finished, so nothing was published for ${sha7}. The latest commit${latest7 === null ? "" : ` (${latest7})`} is being reviewed; no action is needed from you.`,
   skippedByDelivery: (reason: string) =>
@@ -1381,22 +1355,9 @@ export function decideConclusion(input: {
   review: PublishedReview | null;
   inherited?: { headSha: string; reviewedHeadSha: string };
   headSha?: string;
-  /**
-   * The newer commit that preempted this attempt (`outcome: "preempted"`):
-   * its sha7 is named as being reviewed. `null`/absent when the coordinator
-   * could not name one — the sentence then names "the latest commit" alone.
-   */
   supersededByHeadSha?: string | null;
   budgetExhaustion?: BudgetExhaustedOutcome;
   failureDetail?: string;
-  /**
-   * Required, never optional: a new caller must state which attempt it is
-   * describing. `null` is the ONE documented absence — the attempt has no
-   * recorded executor row (written before 0126; the column is nullable), so
-   * there is no id to name and the sentence is omitted. A recorded id always
-   * produces the sentence, on every verdict-bearing branch, including an
-   * inherited one.
-   */
   executor: CheckExecutor | null;
 }): CheckConclusion {
   const { proof, outcome, gate, review, inherited } = input;
@@ -1408,9 +1369,6 @@ export function decideConclusion(input: {
     }
     return terminalFailure(STOP_CATEGORY[input.budgetExhaustion.limitedBy], input.budgetExhaustion);
   }
-  // A deterministic refusal before any paid step: the input never became a
-  // review, so no proof can exist and no detail is appended — the approved
-  // sentence is the whole public record.
   if (outcome === "input-refused") return terminalFailure("input-refused");
   if (proof !== null) {
     if (proof.kind === "degraded") return terminalFailure("unknown-failure");
@@ -1569,7 +1527,6 @@ export function createCheckBeginLatch(): CheckBeginLatch & { abandon(): void } {
  */
 export type CheckLifecycleHandle = {
   attemptId: string;
-  /** The REVIEW attempt this Check belongs to (distinct from the Check row id). */
   reviewAttemptId?: string;
   scope: Scope;
   githubAppId: number;
@@ -1592,34 +1549,10 @@ export type CheckLifecycle = {
     expect?: { key: string; generation: number };
     latch?: CheckBeginLatch;
     botId?: string;
-    /**
-     * Refuse to mint over a TERMINAL generation of this attempt key (the late
-     * settlement's exclusive claim). Enforced in the claim INSERT itself; every
-     * other caller keeps the ordinary rerun behavior.
-     */
     noTerminal?: boolean;
-    /**
-     * A caller that persisted the intended Check identity BEFORE this call
-     * (the owed-Check lane) claims exactly that id, so a crash replays it
-     * instead of minting a second run.
-     */
     attemptId?: string;
-    /**
-     * The review attempt this begin belongs to. When present, the consumer
-     * holder is the deterministic `consumer:attempt:${reviewAttemptId}` so a
-     * resumed invocation of the SAME attempt can re-adopt its own live lease;
-     * absent callers keep the random fallback.
-     */
     reviewAttemptId?: string;
   }): Promise<CheckLifecycleHandle | null>;
-  /**
-   * The post-deadline claim (spec §7.9): the execution lease is capped at the
-   * attempt's frozen deadline, so after that instant the settlement exchanges
-   * its OWN spent claim for the settlement lease — or, when the stop came
-   * before any claim, takes the row this delivery attached. Never assigns
-   * `execution_deadline_ms`; `null` means no settlement authority was available
-   * and the row stays with the recovery lane.
-   */
   beginForSettlement(input: {
     scope: Scope;
     githubAppId: number;
@@ -1637,15 +1570,10 @@ export type CheckLifecycle = {
     publicationId: string | null;
     outcome: CheckTerminalOutcome;
     inheritedHeadSha?: string;
-    /** The newer commit a `preempted` attempt names as being reviewed (see `decideConclusion`). */
     supersededByHeadSha?: string | null;
     budgetExhaustion?: BudgetExhaustedOutcome;
     failureDetail?: string;
     updateBudgetMs?: number;
-    /**
-     * The settlement replayer concluding its OWN Check. It may pass the
-     * recovery-owned skip and the recovery fence; a live collector never may.
-     */
     recovery?: boolean;
   }): Promise<void>;
   markInProgress(input: {
@@ -1838,13 +1766,6 @@ function retryableOverlap(attempt: CheckAttempt): boolean {
   return attempt.lease !== null && attempt.lease.holder.startsWith("delivery:") && attempt.desired === "in_progress";
 }
 
-/**
- * The REVIEW attempt a Check row belongs to. `handle.attemptId` is the
- * `review_checks.id` (a per-Check UUID), never the settlement's attempt id;
- * the frozen `(attempt_key, generation)` pair is what links them to
- * `review_launches`. The handle normally carries the id already (stamped by
- * `createCheckSettlement`); this join is the fallback for a caller-built handle.
- */
 async function reviewAttemptIdOfCheck(db: D1Like, checkId: string): Promise<string | null> {
   const row = await db
     .prepare(
@@ -2187,7 +2108,6 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
               gate,
               review,
               inherited: { headSha: input.headSha, reviewedHeadSha: input.headSha },
-              // An inherited verdict is settled by the Bot the attach recorded.
               executor: await readCheckExecutor(deps.db, input.scope, claimed.attempt.executorBotId),
             })
           : input.paused === true
@@ -2226,8 +2146,6 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
       });
       if (completed.kind !== "completed") {
         if (completed.requests === 0) {
-          // The skip lane's completion never dispatched, so it must not spend a
-          // recovery attempt (spec §7.11.2 step 5, F-025).
           const zeroFence = fenceFor(claimed.lease);
           await releaseExpiredCheckClaim(deps.db, identity.attemptId, zeroFence.lease, zeroFence.nowMs);
           return false;
@@ -2302,14 +2220,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
 
     async terminalize(input) {
       const { handle } = input;
-      // A recovery pass owns this attempt's settlement: it alone may conclude
-      // the Check, so a live claimant that lost the row sends nothing. The LIVE
-      // settlement starts with `settling_ms` alone, never the recovery stamp,
-      // so its own inline terminalization keeps working. The guard reads the
-      // REVIEW attempt (`reviewAttemptId`), never the Check row's own id.
       const reviewAttemptId = handle.reviewAttemptId ?? (await reviewAttemptIdOfCheck(deps.db, handle.attemptId));
-      // Only a LIVE caller yields to the recovery take; the replayer concluding
-      // its own Check (`recovery`) is the owner the take belongs to.
       if (input.recovery !== true && reviewAttemptId !== null && (await isSettlementRecoveryOwned(deps.db, reviewAttemptId))) return;
       const ownPublicationId = input.publicationId ?? undefined;
       const readProof =
@@ -2346,9 +2257,6 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         input.inheritedHeadSha === undefined
           ? undefined
           : { headSha: handle.headSha, reviewedHeadSha: input.inheritedHeadSha };
-      // The attempt's own recorded executor, read only where a verdict can carry
-      // the sentence: a row with no recorded id resolves to `null` (the
-      // documented omission), and the cause-bearing branches never read one.
       const executor =
         proof !== null || inherited !== undefined
           ? await readCheckExecutor(deps.db, handle.scope, handle.executorBotId)
@@ -2408,10 +2316,6 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         return;
       }
       if (completed.requests === 0) {
-        // A proven zero-request refusal never dispatched, so it must not spend
-        // a recovery attempt: release the exact lease under its identity fence
-        // and leave every other column (attempts, due time, last_error) as it
-        // was (spec §7.11.2 step 5, F-023).
         const zeroFence = fenceFor(handle.lease);
         await releaseExpiredCheckClaim(deps.db, attemptId, zeroFence.lease, zeroFence.nowMs);
         return;
@@ -2436,11 +2340,6 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
                 ? {}
                 : { inherited: { headSha: handle.headSha, reviewedHeadSha: input.inheritedHeadSha } }),
               headSha: handle.headSha,
-              // Same rule as `terminalize`, and only where it can matter: the
-              // inherited verdict is the one branch here that prints the
-              // sentence, so the give-up path stays read-free for the rest.
-              // `null`, `undefined` and `""` are ONE case — no recorded id —
-              // and that translation lives in `readCheckExecutor`.
               executor:
                 input.inheritedHeadSha === undefined
                   ? null

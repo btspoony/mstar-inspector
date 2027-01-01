@@ -314,7 +314,6 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     await this.ctx.storage.put("state", state);
   }
 
-  /** Load, mutate synchronously, save. External I/O must happen before calling this. */
   private async updateState<T>(mutate: (state: PrState) => T): Promise<T> {
     const state = await this.load();
     const result = mutate(state);
@@ -441,8 +440,6 @@ export class PrReviewCoordinator extends DurableObject<CoordinatorEnv> {
     try {
       await this.env.REVIEW_QUEUE.send({ ...payload, generation });
     } catch (err) {
-      // Nothing is recorded as enqueued yet: re-arm the debounce so the next
-      // alarm retries the same generation instead of dropping the push.
       const sameGeneration = await this.updateState(
         (fresh) =>
           fresh.latest !== null && fresh.latest.generation === generation && !fresh.latest.enqueued,

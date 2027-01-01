@@ -380,26 +380,13 @@ export type PipelineEnv = {
   DB: D1Database;
   IDEMPOTENCY_KV: KVNamespace;
   SANDBOX: unknown;
-  /** The per-PR review coordinator (issue: multi-push preemption). Absent in fetch-face unit tests. */
   PR_COORDINATOR?: DurableObjectNamespace;
-  /**
-   * The private bucket holding the full prepared review input. D1 keeps the
-   * pointer; the object alone proves neither admission nor payment.
-   */
   REVIEW_INPUT_BUCKET: R2Bucket;
-  /** R2 S3 endpoint account id — a deployment-shape var, not a secret. */
   REVIEW_INPUT_ACCOUNT_ID?: string;
-  /** The bucket's own name (the binding does not expose it) — deployment shape. */
   REVIEW_INPUT_BUCKET_NAME?: string;
-  /** Object Read Only for the one bucket: presigned GETs, never the API token. */
   R2_PRESIGN_ACCESS_KEY_ID?: string;
   R2_PRESIGN_SECRET_ACCESS_KEY?: string;
   DASHBOARD_ENCRYPTION_KEY?: string;
-  /**
-   * The deployment shape the delivery runs in. Absent reads as self-hosted, the
-   * same fallback the ops sweep uses: only the commercial shape ever authorizes
-   * Credits, and a deployment that never declared itself commercial is not one.
-   */
   DEPLOYMENT_MODE?: string;
 };
 
@@ -621,7 +608,6 @@ export async function releaseManualRerunClaimForPayload(
     }
   }
   const detail = lastError instanceof Error ? lastError.message : String(lastError);
-  // ConsumerLogFields' event union is closed; keep this structured warning local to the helper.
   const fields = {
     ...payloadIdentityFields(payload),
     event: "manual_rerun_claim_release_failed",
@@ -660,20 +646,15 @@ export async function settleSkippedRow(
     announceNoOp?: boolean;
     paused?: boolean;
     attemptId?: string;
-    /** Manual rerun claim state for this skip event; omitted maps to `"superseded"`. */
     claimState?: "superseded" | "failed";
   } = {},
 ): Promise<void> {
-  // Released BEFORE the early-return guards: a missing Check attachment still
-  // concludes the manual rerun's claim.
   await releaseManualRerunClaimForPayload(
     deps.env.DB,
     payload,
     opts.claimState ?? "superseded",
     deps.log,
   );
-  // Pre-attempt callers hold no attempt id; the delivery key is the correlation
-  // identity the read path and the backfill can still resolve.
   const deliveryKey = opts.attemptId === undefined ? deliveryKeyOf(payload) : undefined;
   const emitOutcome = (outcome: AttemptEventOutcome, detail: string): void =>
     emitCheckUpdate(deps, opts.attemptId ?? null, "settle", outcome, detail, deliveryKey);
@@ -692,8 +673,6 @@ export async function settleSkippedRow(
     }
     return;
   }
-  // A warning is the only failure fact: the returned boolean may also be false
-  // after it, and a second event would double-report the same decision.
   let failed = false;
   const failOnce = (detail: string): void => {
     if (failed) return;
@@ -795,8 +774,6 @@ export function enqueueDiagnostic(
   queue: DiagnosticQueue,
   write: () => Promise<unknown>,
 ): Promise<unknown> {
-  // A rejected write is recovered by invoking the next write from the rejection
-  // handler, so one fault never stops the facts behind it.
   const next = queue.tail.then(write, write);
   queue.tail = next;
   const settled = next.then(
@@ -806,14 +783,6 @@ export function enqueueDiagnostic(
   return settled;
 }
 
-/**
- * Every direct diagnostic write is submitted in fact order and never awaited:
- * a slow or blocked store must not spend the review's deadline or delay
- * settlement. `attempt_id` is always the REVIEW attempt id, never a Check
- * handle's own id. Attempt-correlated facts are stamped by the attempt's shared
- * logical clock, so they cannot sort before an observer or step fact that
- * already advanced it beyond wall time.
- */
 type ExecutionEventSink = {
   env: { DB: D1Database };
   background?: CheckBackgroundSink;
@@ -836,8 +805,6 @@ function queueExecutionEvents(
   secrets?: readonly string[],
 ): void {
   if (events.length === 0) return;
-  // One stamp per batch, issued at submission by the attempt's shared clock.
-  // A pre-attempt fact has no clock to share and keeps wall time.
   const submittedAt = attemptId === null ? Date.now() : nextAttemptEventMs(attemptId);
   const stamped = events.map((event) => ({
     ...event,
@@ -884,7 +851,6 @@ function emitCheckUpdate(
       event: "check_update_finished",
       attempt_id: attemptId,
       delivery_key: deliveryKey ?? null,
-      // The Workflow instance IS the attempt; a pre-attempt fact has neither.
       workflow_instance: attemptId,
       outcome,
       data: { action, outcome, detail: redactSecrets(detail) },
@@ -1179,13 +1145,6 @@ export async function rearmPublicationForTrigger(
   });
 }
 
-/**
- * §7.1/§7.2: the ONE handoff both trigger kinds share. It links the Check to
- * the exact publication, routes an explicit mention into the bounded re-arm,
- * concludes visibly on refusal, and records the durable owed-Check obligation
- * whenever this delivery cannot itself give the user a truthful Check. An
- * automatic delivery keeps its old behavior: link + defer, no trigger budget.
- */
 async function settlePublicationHandoff(input: {
   deps: ProcessDeps;
   ref: AttemptRef;
@@ -1217,9 +1176,6 @@ async function settlePublicationHandoff(input: {
   const triggerId = explicit ? triggerIdentityOf(payload) : `delivery:${attemptId}`;
   const debtId = explicit ? checkRecoveryOwedId(scope.appId, triggerId) : null;
   const reliableHeadSha = payload.head_sha ?? null;
-  // §7.2: an owed row is the record of what this trigger may retry. It must be
-  // checked BEFORE any re-arm: a different (or unverifiable) target is never
-  // re-armed, and an unreadable row cannot grant that authority either.
   let debtBlocked = false;
   if (debtId !== null) {
     try {
@@ -1233,8 +1189,6 @@ async function settlePublicationHandoff(input: {
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      // Without the row we cannot tell "no debt" from "another target": the
-      // handoff must NOT complete silently. A throw keeps the step retryable.
       throw new Error(
         `owed Check ${debtId} could not be read before re-arm (${detail}) — no recovery was authorised and the delivery is retried`,
       );
@@ -1291,8 +1245,6 @@ async function settlePublicationHandoff(input: {
             ? "publication retrigger armed"
             : "publication journal handoff";
   const nextAttemptMs = trigger?.kind === "deferred" ? trigger.nextMs : nowMs + CHECK_BACKOFF_MS[0]!;
-  // An applied publication is one answer for the publication, not for this
-  // trigger: without a Check of its own the request still owes one.
   const cause: CheckRecoveryOwedCause | null =
     !explicit
       ? null
@@ -1309,9 +1261,6 @@ async function settlePublicationHandoff(input: {
               : null;
 
   let linkRefused = false;
-  // A THROW from the link/handoff write is not a refusal: the assignment never
-  // ran, so the debt below must carry this exact trigger, head, publication and
-  // Check attempt for the recovery lane to replay.
   let linkFault: string | null = null;
   if (check.handle !== null) {
     const handoffFields = {
@@ -1336,9 +1285,6 @@ async function settlePublicationHandoff(input: {
         emitCheckUpdate(deps, attemptId, "abandon", "failed", "publication link refused by the check lease fence");
       }
       if (refused !== null || triggerFault !== null) {
-        // A refused retrigger or a failed re-arm is a visible failure, never a
-        // deferral into a recovery nothing armed. The row keeps its
-        // publication link, so late proof can still correct it.
         await check.abandon(check.handle, handoffReason, {
           outcome: "local-error",
           failureDetail: triggerFault === null ? handoffReason : `${handoffReason} (${triggerFault})`,
@@ -1358,8 +1304,6 @@ async function settlePublicationHandoff(input: {
         );
         emitCheckUpdate(deps, attemptId, "abandon", "failed", "claim release refused by the check lease fence");
       } else if (!linkRefused) {
-        // The Check is now precisely linked to this trigger's publication and
-        // the recovery lane owns it, so this trigger's obligation is discharged.
         await resolveCompatibleOwedCheck(
           deps,
           fields,
@@ -1415,12 +1359,7 @@ async function settlePublicationHandoff(input: {
     );
   };
   if (debtBlocked) {
-    // Nothing is written for a target this trigger does not own or cannot
-    // prove: the existing row (if any) stays exactly as it is.
   } else if (explicit && triggerFault !== null && linkFault !== null) {
-    // TWO distinct faults: the action debt keeps its own row (priority) and
-    // the link fault is persisted separately, so one can never overwrite the
-    // other's cause or retry path.
     await recordDebt(
       triggerId,
       "store-fault",
@@ -1688,7 +1627,6 @@ type ParsedDiffFile = {
 const MAX_PR_CHANGED_PATHS = 2_000;
 const MAX_PR_CHANGED_PATH_CHARS = 500;
 
-/** Decode git's C-quoted path form (`"a/ren\tamed.txt"`, octal UTF-8 bytes). */
 function unquoteGitPath(raw: string): string {
   const text = raw.endsWith("\t") ? raw.slice(0, -1) : raw;
   if (!text.startsWith('"') || !text.endsWith('"') || text.length < 2) return text;
@@ -1836,7 +1774,6 @@ export function expandNumstatChangedPaths(numstatLines: readonly string[]): stri
   return paths;
 }
 
-/** Parse only complete lines of a bounded diff prefix; a clipped last line is dropped. */
 function parseDiffPrefixPaths(prefix: string | undefined): string[] {
   if (prefix === undefined) return [];
   const lastNewline = prefix.lastIndexOf("\n");
@@ -2344,14 +2281,6 @@ function refusePublicationPastDeadline(deadlineMs: number): void {
   );
 }
 
-/**
- * Persist what one publication send durably proved (§7.7 step 8 /
- * recovery §3.2) — the same facts the recovery lane records, so the first
- * send's row can later be certified absent instead of staying unprovable. The
- * fact never changes this caller's own outcome: a store fault is swallowed on
- * purpose, because no fact only means absence can never be certified for this
- * row (fail closed, adopt-only).
- */
 async function recordPublicationDispatch(
   db: PipelineEnv["DB"],
   publicationId: string,
@@ -2361,7 +2290,6 @@ async function recordPublicationDispatch(
   try {
     await settlePublicationDispatch(db, publicationId, lease, fact, Date.now());
   } catch {
-    // No durable fact: recovery stays observation-only for this row.
   }
 }
 
@@ -2376,7 +2304,6 @@ async function publishDegradedPublication(input: {
   redactedError: string;
   redactedStdout: string;
   notAfterMs: number;
-  /** This host's adoption token: the live attempt id + its frozen deadline. */
   adoptionToken: { owner: string; untilMs: number | null };
 }): Promise<DegradedPublicationOutcome> {
   const { commenter } = input;
@@ -2422,10 +2349,6 @@ async function publishDegradedPublication(input: {
         nowMs: Date.now(),
       });
       if (targetLease === null) {
-        // Recovery owns the attempt: the held target is irrelevant, and this
-        // caller must write no Check conclusion, publication effect or KV
-        // claim. The `settlement-owned` outcome is the same early exit the
-        // staging fence uses.
         if (await isSettlementRecoveryOwned(input.db, input.admittedAttemptId)) {
           return { phase: "settlement-owned" };
         }
@@ -2443,9 +2366,6 @@ async function publishDegradedPublication(input: {
       adoptionToken: input.adoptionToken,
     });
     if (staged === null) {
-      // Another owner (the settlement lane) has this attempt. That is NOT a
-      // failed publication: this caller must write no Check conclusion, no
-      // publication effect and no KV claim — the settlement owns the outcome.
       return { phase: "settlement-owned" };
     }
     if (staged.id !== publicationId) {
@@ -2475,9 +2395,6 @@ async function publishDegradedPublication(input: {
         ...(input.checkAttemptId === undefined ? {} : { attemptId: input.checkAttemptId }),
       });
     } catch (err) {
-      // Record what the dispatch proved BEFORE any row transition: a typed
-      // pre-send stop is zero-dispatch, a received response (any status, a 502
-      // included) is completed, and everything else may already have landed.
       const refusal = (message: string) =>
         recordPublicationDispatch(input.db, staged.id, lease, {
           state: "zero-dispatch",
@@ -2587,9 +2504,7 @@ export type ProcessDeps = {
   runnerConfigs: Map<string, RunnerConfig>;
   checkSettlements: Map<string, CheckSettlement>;
   credentials: Map<string, string>;
-  /** This invocation's diagnostic write queue; never shared across invocations. */
   eventQueue?: DiagnosticQueue;
-  /** Test seam for the private URL signer; production resolves it from env. */
   reviewInputUrls?: ReviewInputUrlSigner;
 };
 
@@ -2904,19 +2819,8 @@ type PhaseFailureBase = {
   rateLimited?: "primary" | "secondary" | null;
   lastStage?: string;
   errorClass?: string;
-  /**
-   * The recovery lane's final observation and stop reason, when the throw site
-   * observed the process. It rides EVERY class: a recovered exit can classify
-   * as `budget`, an ordinary `failure`, or an `unknown`, and teardown still
-   * needs to record what that exit proved.
-   */
   observation?: SandboxTeardownObservation;
   stopReason?: SandboxStopReason;
-  /**
-   * Buckets read from TOKEN_USAGE_PATH at the throw site (runner exited,
-   * document valid, nonce matched); absent when none was readable. Rides
-   * every class like `observation`.
-   */
   tokenUsage?: TokenUsageBucket[];
 };
 
@@ -2927,31 +2831,11 @@ export type PhaseFailure =
       outcome: BudgetExhaustedOutcome;
       sendAttemptPublicationId: string | null;
     })
-  /**
-   * The outcome could not be observed. `containerStateUnknown` says WHICH kind:
-   * true means a paid step may be running on a slot nobody can read (hold
-   * capacity); false means the attempt never got far enough to pay and the
-   * launch row proves it (release and fence). `code` is the throw site's own
-   * operator-facing classification — `containerStateUnknown` keeps driving
-   * capacity alone.
-   */
   | (PhaseFailureBase & {
       class: "unknown";
       containerStateUnknown: boolean;
       code: FailureCode;
-      /**
-       * THIS invocation issued the PAID exec and lost its reply, so a live
-       * child may still be running: cleanup may stop the container before
-       * releasing capacity. Absent for every other unknown — a store fault, a
-       * concurrent invocation, or a replay fence may still own an active paid
-       * child, so those keep the retention veto.
-       */
       paidChildMayRun?: true;
-      /**
-       * The recovery lane's final observation and why it stopped, carried to
-       * cleanup as plain data so teardown records it instead of probing a
-       * container it is about to destroy.
-       */
       observation?: SandboxTeardownObservation;
       stopReason?: SandboxStopReason;
     })
@@ -2961,17 +2845,7 @@ export type PhaseFailure =
   | (PhaseFailureBase & {
       class: "failure";
       sendAttemptPublicationId: string | null;
-      /**
-       * A definitive classification the throw site already owns. Absent means
-       * the outcome is unproven, and `failureCodeOf` uses the closed set's
-       * unclassified record instead of inventing one.
-       */
       code?: FailureCode;
-      /**
-       * The newer commit a coordinator preemption names (`code:
-       * "review.superseded.preempted"`): the Check's neutral sentence names it
-       * as being reviewed. Rides the record unchanged across the step boundary.
-       */
       supersededByHeadSha?: string | null;
     });
 
@@ -3021,12 +2895,6 @@ export class PhaseTransientError extends Error {
   ) {
     super(cause instanceof Error ? cause.message : safeStringify(cause));
     this.name = "PhaseTransientError";
-    // The error's class is captured HERE, while the prototype still exists: a
-    // rebuild across the retry boundary keeps `facts` as plain data but cannot
-    // be asked for the constructor again. A NESTED transient error answers for
-    // itself: when its facts exist they are authoritative — including their
-    // absence of a class, because the wrapper's own name is not a class that
-    // threw anything.
     const nestedFacts = transientFactsOf(cause);
     const nested = nestedFacts === undefined ? errorClassOf(cause) : nestedFacts.errorClass;
     this.facts = nested === undefined ? facts : { ...facts, errorClass: nested };
@@ -3053,20 +2921,9 @@ export type CheckSettlement = {
     headSha: string,
     expect?: AttemptIdentity,
     options?: {
-      /**
-       * The late settlement's exclusive claim: the mint's own predicate refuses
-       * a TERMINAL generation, so a terminalization racing the read cannot be
-       * overwritten. Ordinary claims keep the rerun behavior.
-       */
       noTerminal?: boolean;
     },
   ): Promise<CheckHandle | null>;
-  /**
-   * Take the settlement lease a spent execution window leaves behind: this
-   * attempt's own claim (its lease IS the frozen deadline) or, before any
-   * claim, the row this delivery attached. `null` when the deadline is still
-   * open or nothing settlement-shaped is available.
-   */
   beginForSettlement(scope: Scope, githubAppId: number, headSha: string): Promise<CheckHandle | null>;
   abandon(
     handle: CheckHandle,
@@ -3182,22 +3039,17 @@ export type PreparedAttempt = {
   observedChangedLines: number | null;
   seatSelection?: AttemptSeatSelection;
   reviewPolicy?: ReviewPolicyInput;
-  /** Effective Check gate floor resolved during prepare; omitted when unavailable. */
   gateFloor?: number;
-  /** Effective Check gate resolved during prepare; `null` when unreadable, omitted on legacy snapshots. */
   reviewGate?: ReviewGate | null;
   reconFacts: string[];
   recheckInput: RecheckInput | undefined;
   recheckAssignmentMaxBytes: number | undefined;
   prContext: PrContext | undefined;
   priorFindings?: PriorFinding[];
-  /** Full-PR changed paths (mergeBase..head), independent of the increment diff. */
   prChangedPaths?: string[];
-  /** Non-self CI status of the reviewed head, collected Worker-side. */
   ciStatus?: CiStatus;
   sinceSha: string | null;
   diffText: string;
-  /** Bounded diff prefix retained on overflow; proves only the hunks it contains. */
   lineCommentDiffPrefix?: string;
   targets: RecheckTarget[];
   totalOpen: number;
@@ -3230,7 +3082,6 @@ export type ReviewExecutionSummary = {
   recheckRowIds?: string[];
   seats?: number;
   recheckAssignmentMaxBytes?: number;
-  /** The manifest object's own identity when the stored input is chunked. */
   manifestBytes?: number;
   manifestDigest?: string;
 };
@@ -3318,7 +3169,6 @@ export type CollectStep =
 /** What `cleanup` concluded about the container, from durable facts only. */
 export type CleanupOutcome = {
   retention: "no-paid-work" | "retained" | "unknown";
-  /** Both teardown and this attempt's admission release are proven. */
   released?: boolean;
 };
 
@@ -3487,9 +3337,6 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
             `terminalize budget exceeded (${budgets.terminalizeMs}ms)`,
           );
           giveUpRelease = abandonCheck(handle, `terminalize budget exceeded (${budgets.terminalizeMs}ms)`, {
-            // The give-up freeze derives its category from the SAME outcome the
-            // send carried: dropping it would freeze `unknown-failure` over a
-            // refusal the settlement already classified.
             outcome,
             ...(inheritedHeadSha === undefined ? {} : { inheritedHeadSha }),
             ...(outcome === "budget-exhausted" && budgetExhaustion !== undefined ? { budgetExhaustion } : {}),
@@ -3550,8 +3397,6 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
   const promoteCheckInProgress = async (handle: CheckHandle): Promise<CheckPromotion["kind"]> => {
     if (deps.checks?.markInProgress === undefined) return "settled";
     const budgetMs = checkBudgets?.updateMs ?? CHECK_UPDATE_DEFAULT;
-    // A warning already states the failure; the returned result must not add a
-    // second, contradictory event for the same decision.
     let warned = false;
     const warn = (detail: string) => {
       deps.log.warn(
@@ -3583,8 +3428,6 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
       );
       if (waited === null) {
         if (!warned) {
-          // The detached operation is still live: its later warning or
-          // rejection must log, never emit a second event for this decision.
           warned = true;
           emitCheckUpdate(deps, attemptId, "in_progress", "failed", `promotion budget spent (${budgetMs}ms)`);
         }
@@ -3643,11 +3486,6 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
   ): Promise<CheckHandle | null> => {
     if (deps.checks === undefined) return null;
     settlement.promotionAbandoned = null;
-    // The deadline is admission's frozen instant; a spent one claims nothing
-    // rather than minting a fresh settlement window over it. A resumed
-    // settlement holding the frozen identity may still exchange this attempt's
-    // own expired execution lease for the settlement lease, never a new
-    // generation; every other deadline-boundary begin refuses deterministically.
     if (deadlineMs <= Date.now()) {
       if (expect === undefined) return null;
       const reclaimed = await reclaimFrozenCheck(expect);
@@ -3690,8 +3528,6 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
       emitCheckUpdate(deps, attemptId, "begin", "failed", detail);
       return null;
     }
-    // The review attempt id is what the settlement record is keyed by; the
-    // Check row's own id never names it. Stamp it for the ownership guard.
     if (handle !== null) {
       handle = { ...handle, reviewAttemptId: attemptId };
       emitCheckUpdate(deps, attemptId, "begin", "ok", `check ${handle.attemptId}`);
@@ -3708,8 +3544,6 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     headSha: string,
   ): Promise<CheckHandle | null> => {
     const hook = deps.checks?.beginForSettlement;
-    // An open execution window still owns its claim; the settlement claim is
-    // for the instant the attempt's frozen deadline has already spent.
     if (hook === undefined || deadlineMs > Date.now()) return null;
     const owned = settlement.handle;
     try {
@@ -3785,17 +3619,6 @@ function maybeSettlement(deps: ProcessDeps, attemptId: string): CheckSettlement 
   return deps.checkSettlements.get(attemptId);
 }
 
-/**
- * Ensure the stop fact will be readable through THIS attempt's exact Check:
- * recovery joins the Check row to the launch on the frozen
- * `(attempt_key, generation)` pair, while the fact itself is keyed by attempt
- * id. When settlement owns a Check, its own row identity is the exact
- * association (never a head SHA or "the latest generation") and it is frozen
- * with the same CAS every other writer uses, so a losing writer can never
- * overwrite another call's pair. Without an owned Check, an already frozen pair
- * is the only association there is. `false` means the fact must not be relied
- * on: writing it would attribute the stop to a Check this attempt does not own.
- */
 async function establishStopAssociation(
   deps: ProcessDeps,
   attemptId: string,
@@ -4015,12 +3838,6 @@ export function safeStringify(value: unknown): string {
   }
 }
 
-/**
- * One property read that can never throw: a hostile getter or a revoked proxy
- * must not turn the classification of a failure into a second failure. Any
- * fault reads as `undefined`, which the composition renders as "no class
- * survived" rather than as an unsettled attempt.
- */
 function safeStringProp(value: object, key: string): unknown {
   try {
     if (!(key in value)) return undefined;
@@ -4093,16 +3910,10 @@ export function internalFailureDetail(input: {
   attemptId: string;
 }): string {
   const phaseClause = `internal error in phase ${input.phase} (stage ${input.stage})`;
-  // The traced stage is structural, ours, and must survive a flood of runner
-  // diagnostics: the clause's room is reserved BEFORE the free-text message is
-  // shortened, so no length of stderr can push it out of the row again.
   const stageToken =
     input.lastStage === undefined || input.lastStage.trim() === ""
       ? undefined
       : input.lastStage.replace(/\s+/g, " ").trim().slice(0, 60);
-  // The structural clause is the ONLY one the row carries: the runner's detail
-  // text appends its own in-text suffix for lanes that never thread the data,
-  // so a short enough message would otherwise read the stage twice.
   const rawMessage = input.message.trim() === "" ? "(no message recorded)" : input.message;
   const stripped =
     stageToken === undefined ? rawMessage : rawMessage.replace(/\s*\(last stage: [^()]*\)\s*$/, "").trim();
@@ -4151,7 +3962,6 @@ export type PhaseFailureContext = {
   runnerReturned: boolean;
   tier: ReviewLevel;
   budgetMs: number;
-  /** The anchor verdict: which limit set the runner window (defaults to the derived cap). */
   limitedBy?: LimitedBy;
   changedLines: number | null;
   sendAttemptPublicationId: string | null;
@@ -4170,11 +3980,6 @@ export type TransientFacts = {
   errorClass?: string;
 };
 
-/**
- * Required keys: every one of these must be present for the record to be
- * trusted. `lastStage` is deliberately absent — it is optional evidence, and an
- * older build (or a phase with no runner) legitimately carries none.
- */
 const TRANSIENT_FACTS_KEYS: ReadonlyArray<keyof TransientFacts> = [
   "stage",
   "headSha",
@@ -4190,8 +3995,6 @@ const TRANSIENT_FACTS_KEYS: ReadonlyArray<keyof TransientFacts> = [
  * would otherwise lose the evidence that its paid command returned.
  */
 export function transientFactsOf(err: unknown): TransientFacts | undefined {
-  // Every read is guarded once: a hostile getter or a primitive `facts` must
-  // degrade the classification, never abort the settlement that depends on it.
   if (err === null || typeof err !== "object") return undefined;
   const rawFacts = safeStringProp(err, "facts");
   if (rawFacts === null || rawFacts === undefined || typeof rawFacts !== "object") return undefined;
@@ -4203,9 +4006,6 @@ export function transientFactsOf(err: unknown): TransientFacts | undefined {
     if (typeof facts.runnerReturned !== "boolean") return undefined;
     if (typeof facts.headSha !== "string" && facts.headSha !== null) return undefined;
     if (typeof facts.stage !== "string") return undefined;
-    // Optional fields are validated inside the SAME guard: a `has` trap that
-    // throws only on `errorClass` must degrade the classification, never abort
-    // the settlement. Garbage-shaped values are rejected either way.
     if ("errorClass" in facts && typeof facts.errorClass !== "string") return undefined;
     if ("lastStage" in facts && typeof facts.lastStage !== "string") return undefined;
   } catch {
@@ -4214,12 +4014,6 @@ export function transientFactsOf(err: unknown): TransientFacts | undefined {
   return facts as TransientFacts;
 }
 
-/**
- * The teardown evidence a lost paid reply carries as own properties: the
- * nonce-free projection, so no launch comparison value crosses a durable
- * boundary. Only its shape is validated here, and anything unreadable is
- * dropped rather than repaired.
- */
 const SANDBOX_STOP_REASONS: readonly SandboxStopReason[] = [
   "exited",
   "lost",
@@ -4286,20 +4080,12 @@ export function teardownEvidenceOf(err: object): {
 export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): PhaseFailure | null {
   const cause = err === null || typeof err !== "object" ? undefined : safeStringProp(err, "cause");
   const facts = transientFactsOf(err);
-  // A plain throw carries the stage the same way it carries `cause`: as an own
-  // property on the error, which the platform preserves across a step boundary.
   const ownStage = err === null || typeof err !== "object" ? undefined : safeStringProp(err, "lastStage");
   const lastStage =
     facts?.lastStage ??
     (typeof ownStage === "string" && ownStage !== "" ? ownStage : undefined) ??
     ctx.lastStage;
-  // A throw site's own process evidence rides EVERY class it can classify into:
-  // a recovered exit can become a budget stop, an ordinary failure, or unknown.
   const evidence = err !== null && typeof err === "object" ? teardownEvidenceOf(err) : {};
-  // A decision / launch / refusal error can only be raised BEFORE the paid
-  // runner starts. Whatever the caller derived from `prepared !== null`, the
-  // runner did NOT return: settlement's paid-unknown guard must keep a live
-  // launch (and its container) instead of releasing or terminalizing it.
   const preRunnerDecision =
     err instanceof ConfigDecisionMovedError ||
     err instanceof WorkflowInputConfigChangedError ||
@@ -4348,8 +4134,6 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
     return { ...base, class: "config-unresolved" };
   }
   if (err instanceof InsufficientCreditsError) {
-    // Consumption refusal: the quota stage, reusing the delivery-time quota
-    // record's definitive "nothing was charged" classification.
     return {
       ...base,
       class: "failure",
@@ -4359,9 +4143,6 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
     };
   }
   if (err instanceof BillingAuthorizationError) {
-    // Capability, billing-period or price refusal — or an unproven debit. The
-    // entitlement stage keeps it apart from consumption, and an absent `code`
-    // records an outcome this build cannot prove.
     return {
       ...base,
       class: "failure",
@@ -4371,15 +4152,6 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
     };
   }
   if (err instanceof AttemptUnknownError || err instanceof AttemptRetiredError) {
-    // `AttemptRetiredError` is a slot that can never start, so nothing paid can
-    // be lost. For the rest, the code is the throw site's own classification,
-    // never an inference from the phase: a retired slot in `prepare` must not
-    // render as a retryable environment fault, and a read that may hide a live
-    // paid child must not render as "nothing was paid". The record must not
-    // infer liveness from the phase either: `ctx.runnerReturned === false` with
-    // the row already `launched` is exactly the case that may hide a live child.
-    // The settlement re-checks the row, so this flag is only the record's own
-    // observation.
     const code: FailureCode = err instanceof AttemptUnknownError ? err.code : "review.container.retired";
     const containerStateUnknown = !(err instanceof AttemptRetiredError) && (ctx.runnerReturned || ctx.phase !== "prepare");
     return {
@@ -4397,9 +4169,6 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
     return { ...base, class: "moved-head", phase: "prepare" };
   }
   if (err instanceof ConfigDecisionMovedError) {
-    // The launch-time CAS lost to a competing decision: the paid step never
-    // started. The public classification follows the DURABLE charge evidence the
-    // throw site proved — never the admission, and never a guessed payment.
     return {
       ...base,
       class: "failure",
@@ -4408,8 +4177,6 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
     };
   }
   if (err instanceof WorkflowInputConfigChangedError) {
-    // The attempt was charged before this decision: the record must say the
-    // configuration changed, never that nothing was charged.
     return {
       ...base,
       headSha: ctx.headSha ?? err.headSha,
@@ -4419,9 +4186,6 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
     };
   }
   if (err instanceof WorkflowInputOverflowError) {
-    // A deterministic refusal, so it is a TERMINAL record rather than a throw:
-    // the platform's retry policy never sees it, and nothing paid was started.
-    // The head rides the error because a replayed prepare hands no `prepared`.
     return {
       ...base,
       headSha: ctx.headSha ?? err.headSha,
@@ -4501,13 +4265,6 @@ export class BillingAuthorizationError extends Error {
   }
 }
 
-/**
- * The one pre-start reservation a prepare owns. `authorization` is the pinned
- * Credit hold, `consumed` whether the final charge settled it, and the identity
- * beside them (`reviewId`, `executionToken`, `usageNow`, `multiplier`) is what
- * the preflight priced — so the charge settles exactly that pin instead of
- * re-deriving a second price.
- */
 type PrepareCredit = {
   reviewId: string;
   executionToken: string;
@@ -4517,15 +4274,6 @@ type PrepareCredit = {
   consumed: boolean;
 };
 
-/**
- * Reserve this execution's Credits BEFORE the sandbox exists, or refuse.
- *
- * Self-hosted (and an undeclared deployment shape) performs no billing read at
- * all: the operator's non-commercial mode records RP on the unchanged path. The
- * SaaS preflight prices from server-pinned state only and its refusals are
- * typed, so `phaseFailureRecord` can land them on the `quota` / `entitlement`
- * stages instead of the non-blocking usage catch.
- */
 async function preflightPrepareCredit(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -4535,12 +4283,6 @@ async function preflightPrepareCredit(
   if (llmProxy.enabled) return;
   if (deps.env.DEPLOYMENT_MODE !== "saas") return;
   const { payload, level, usageWorkspaceId, usageSource } = ref;
-  // The pinned price factor: read once here so the authorization and the final
-  // charge settle the same multiplier even if the bot's row changes meanwhile.
-  // A missing row or a read fault is NOT refused here: the store classifies the
-  // execution first, and only a commercial plan needs a factor — the
-  // non-commercial tiers must keep the RP-only path, whose own metering gate
-  // treats the same fault as the non-blocking `review.metering.unrecorded`.
   let multiplier: number | null = null;
   let readFault: unknown = null;
   try {
@@ -4562,15 +4304,11 @@ async function preflightPrepareCredit(
       now: credit.usageNow,
     });
   } catch (err) {
-    // A preflight that cannot answer (a store or catalogue fault) is a refusal:
-    // a financial fail-closed execution may not start unpaid.
     throw new BillingAuthorizationError(
       `the Credit preflight could not answer: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
   if (decision.kind === "authorized") {
-    // The reservation is authoritative: a replay (including one whose bot row
-    // can no longer be read) settles the factor it pinned.
     credit.multiplier = decision.multiplier;
     credit.authorization = decision;
     return;
@@ -4579,23 +4317,14 @@ async function preflightPrepareCredit(
     if (decision.refusal === "insufficient-credits") {
       throw new InsufficientCreditsError(`the workspace has no Credits left for this ${level} review`);
     }
-    // A price refusal caused by a READ fault is not "unpriceable": retry it
-    // transiently instead of turning a store fault into a terminal refusal.
     if (decision.refusal === "price-out-of-domain" && readFault !== null) throw readFault;
     throw new BillingAuthorizationError(
       `the workspace's commercial state does not authorize this ${level} review (${decision.refusal})`,
       "review.config.unresolved",
     );
   }
-  // `unlimited` is the operator's non-commercial tier: RP only, no reservation,
-  // no debit — the unchanged path the charge below still takes.
 }
 
-/**
- * Surrender a reservation the prepare never charged. Only an `active` hold is
- * flipped, so a consumed reservation is untouched and a repeat is a no-op; a
- * failed release is left to the sweep's TTL rather than masking the outcome.
- */
 async function releaseUnconsumedCredit(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -4668,8 +4397,6 @@ export async function prepareAttempt(deps: ProcessDeps, ref: AttemptRef): Promis
       err,
     );
     if (failure === null) {
-      // A retryable step failure: the same-token retry must reuse the
-      // reservation this attempt already won, so it is NOT surrendered here.
       retryable = true;
       throw new PhaseTransientError(
         {
@@ -4685,10 +4412,6 @@ export async function prepareAttempt(deps: ProcessDeps, ref: AttemptRef): Promis
     }
     return { kind: "failed", failure };
   } finally {
-    // Terminal outcomes (a classified failure, a cancel/skip, a consumed
-    // charge) release; a retry keeps the hold so the next same-token prepare
-    // replays the authorization it already won. The sweep's TTL surrenders a
-    // reservation whose attempt never comes back.
     if (!retryable) await releaseUnconsumedCredit(deps, ref, credit);
   }
 }
@@ -4900,9 +4623,6 @@ async function preparePhase(
       );
     }
   }
-  // §7.1: an explicit mention resolves its exact publication (and gets its
-  // Check at the checked-out head) BEFORE generic review idempotency — the
-  // stored publication is what the user is retrying, not a new review.
   let checkCreate: { state: CheckRecoveryOwedCreateState; fault: string | null } = {
     state: check.handle === null ? "not-sent" : "known",
     fault: null,
@@ -4912,14 +4632,9 @@ async function preparePhase(
       const begun = await check.begin(lifecycleScope, githubAppId, headSha);
       checkCreate = { state: begun === null ? "not-sent" : "known", fault: null };
     } catch (err) {
-      // A throwing begin may have created a remote run: the Check lane must
-      // adopt before creating, so the obligation records uncertainty.
       checkCreate = { state: "unknown", fault: err instanceof Error ? err.message : String(err) };
     }
   }
-  // A manual rerun is a NEW round, never a retry of an earlier publication: an
-  // applied publication must not hand it off. An unresolved non-terminal
-  // publication still hands off below via the active-only `journalHandoffRow`.
   if (isExplicitTrigger(payload) && payload.rerun_request_id === undefined) {
     const exact = await findPublicationJournal(deps.env.DB, {
       scope: lifecycleScope,
@@ -5666,8 +5381,6 @@ async function preparePhase(
     }
   }
 
-  // Bound the whole base-rules fetch to ONE aggregate window before anchoring
-  // the runner budget, so slow/failed fetches cannot eat anchored runner time.
   const fetchDeadlineMs = Math.min(Date.now() + EXEC_TIMEOUT_GIT_MS, roundBudget.runnerCutoffMs);
   const repoBaseRules = await fetchRepoBaseRules(sandbox, {
     owner: payload.owner,
@@ -5715,10 +5428,7 @@ async function preparePhase(
     seats_reason: seatSelection.reason,
   };
   check.fields = fields;
-  // The runner configuration the document will carry beside the artifact: read
-  // once here, measured into the admission below.
   const runnerConfig = requireRunnerConfig(deps, payload);
-  // Policy comes from the reviewed target's own workspace, never the usage tenant.
   const targetRow = await deps.targets.getForExecution(payload.targetId);
   const effectiveReviewRules =
     targetRow === null
@@ -5817,8 +5527,6 @@ async function preparePhase(
     }
     proxySnapshot = { ...llmProxy, plan: planResult.plan };
   }
-  // Input admission is decided BEFORE any billing or paid step: a deterministic
-  // refusal must cost nothing and record itself once.
   const providerConfig = await measureProviderConfig(
     runnerConfig.modelOverrides,
     runnerConfig.customProviders,
@@ -5826,17 +5534,12 @@ async function preparePhase(
   );
   const admission = await admitAttemptInput(deps, ref, admittedSnapshot, providerConfig);
   if (admission.kind === "refused") return { kind: "failed", failure: admission.failure };
-  // Proxy mode bills per serving segment inside the DO, so no upfront
-  // `usage-attempt` row or Credit reservation belongs to prepare.
   if (!llmProxy.enabled) {
     const { reviewId, executionToken, authorization } = credit;
     const usageNow = new Date();
     const usageOccurredAt = usageNow.toISOString();
     const usageMonth = quotaMonth(usageNow);
     try {
-      // A SaaS execution settles the multiplier the preflight pinned, so a bot
-      // row that changed while the container was provisioned cannot split the
-      // reservation from the charge that must settle it.
       const multiplier =
         credit.multiplier ?? (await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId));
       if (multiplier === null) {
@@ -5853,12 +5556,6 @@ async function preparePhase(
         source: usageSource,
         botId: payload.botRef.botId,
         ...(authorization === null ? {} : { creditAuthorization: authorization }),
-        // The binding, the settlement and the no-charge refusal are ONE decision:
-        // a charge that no longer matches them writes no usage row at all. The
-        // expected digest is THIS caller's measured configuration (the one the
-        // admission was just decided on), never a fresh competitor read. A bare
-        // pipeline call owns no handoff row and carries no durable decision, so
-        // it is exempt exactly like every other handoff-backed guard.
         ...((await readAttemptHandoffByAttempt(deps.env.DB as unknown as D1Like, ref.attemptId)) === null
           ? {}
           : {
@@ -5867,8 +5564,6 @@ async function preparePhase(
       });
       if (!charged) {
         if (authorization !== null && refused !== undefined) {
-          // A settlement that did not land is a FINANCIAL answer: it blocks here
-          // instead of degrading to the RP-only "review continues" rule.
           throw refused === "insufficient-credits"
             ? new InsufficientCreditsError(`the workspace's Credits no longer cover this ${level} review`)
             : new BillingAuthorizationError(
@@ -5904,14 +5599,9 @@ async function preparePhase(
           reason: "already_charged",
         });
       }
-      // The usage fact holds (this charge or a replay), so the reservation is
-      // settled: `prepareAttempt`'s `finally` must not surrender it.
       if (authorization !== null) credit.consumed = true;
     } catch (err) {
       if (authorization !== null) {
-        // Financial fail-closed: a refused or unproven SaaS debit ends the
-        // attempt terminally. The hold is surrendered by `prepareAttempt`'s
-        // `finally`, and nothing here may log a degraded usage row.
         throw err instanceof InsufficientCreditsError || err instanceof BillingAuthorizationError
           ? err
           : new BillingAuthorizationError(
@@ -5987,12 +5677,6 @@ export type PaidFence =
   | { kind: "payable" }
   | { kind: "unpayable"; code: FailureCode };
 
-/**
- * The operator-facing code for a verdict that leaves this attempt permanently
- * unpayable. Three different histories share "cannot be paid again": one where
- * the paid step was SENT and its reply was lost, one where it ran and failed,
- * and one where nothing was ever charged and a fresh attempt is the answer.
- */
 function unpayableCodeOf(kind: "never-claimed" | "never-paid" | "owned-by-cleanup" | "unrecognised" | "paid-unknown" | "paid-failed"): FailureCode {
   switch (kind) {
     case "paid-unknown":
@@ -6131,16 +5815,9 @@ export async function launchReviewAttempt(
     (admission === null
       ? { attemptId, headSha: summary.headSha, bytes: 0, digest: "" }
       : { attemptId, headSha: admission.headSha, bytes: admission.bytes, digest: admission.digest });
-  // A callback replayed after this attempt's paid result became durable owns
-  // nothing here: the credentials the model saw are sealed on the row, and a
-  // set derived from today's config would be a DIFFERENT one. Return the row's
-  // state before minting a token, resolving a config or caching anything.
   const fence = await readDurablePaid(deps, attemptId);
   if (fence.kind === "persisted") return { state: "persisted", persistedAtMs: fence.persistedAtMs };
   if (fence.kind === "unpayable") {
-    // Nothing may be paid or collected from this row, and today's config must not
-    // be consulted to say so (a broken config would turn an unpayable replay into
-    // an ordinary failure).
     throw new AttemptUnknownError(
       `attempt ${attemptId}: the launch row records a non-payable outcome — no paid step may be taken`,
       fence.code,
@@ -6159,10 +5836,6 @@ export async function launchReviewAttempt(
     }
   }
   const runner = requireRunnerConfig(deps, payload);
-  // The provider configuration is part of the ADMITTED decision: a replay that
-  // resolves a different one (or one that no longer fits beside the admitted
-  // artifact) must not take a new paid step. The typed refusal classifies as
-  // `review.input.oversized`, so the settlement states it cost nothing.
   const admittedDecision = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
   let launchDecision: string | undefined;
   if (admittedDecision !== null) {
@@ -6172,12 +5845,7 @@ export async function launchReviewAttempt(
       llmProxy?.plan,
     );
     const binding = configBindingState(admittedDecision, providerConfig);
-    // The decision is resolved on the CHARGE, not on the binding: a cached
-    // prepare replay with the ORIGINAL configuration is just as uncharged as one
-    // with a changed configuration.
     if (await chargeEvidenceForReview(deps, attemptId, toBaseFields(ref.payload))) {
-      // After payment the decision is frozen: an admission without a REAL digest
-      // never proves which configuration was billed, and nothing may rebind it.
       const boundDigest = admittedDecision.providerConfigDigest;
       const proofsMatch =
         boundDigest !== undefined &&
@@ -6317,16 +5985,9 @@ export async function reviewAttempt(
     (admission === null
       ? { attemptId, headSha: summary.headSha, bytes: 0, digest: "" }
       : { attemptId, headSha: admission.headSha, bytes: admission.bytes, digest: admission.digest });
-  // A callback replayed after this attempt's paid result became durable owns
-  // nothing here: the credentials the model saw are sealed on the row, and a
-  // set derived from today's config would be a DIFFERENT one. Return the row's
-  // state before minting a token, resolving a config or caching anything.
   const fence = await readDurablePaid(deps, attemptId);
   if (fence.kind === "persisted") return { state: "persisted", persistedAtMs: fence.persistedAtMs };
   if (fence.kind === "unpayable") {
-    // Nothing may be paid or collected from this row, and today's config must not
-    // be consulted to say so (a broken config would turn an unpayable replay into
-    // an ordinary failure).
     throw new AttemptUnknownError(
       `attempt ${attemptId}: the launch row records a non-payable outcome — no paid step may be taken`,
       fence.code,
@@ -6345,10 +6006,6 @@ export async function reviewAttempt(
     }
   }
   const runner = requireRunnerConfig(deps, payload);
-  // The provider configuration is part of the ADMITTED decision: a replay that
-  // resolves a different one (or one that no longer fits beside the admitted
-  // artifact) must not take a new paid step. The typed refusal classifies as
-  // `review.input.oversized`, so the settlement states it cost nothing.
   const admittedDecision = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
   let launchDecision: string | undefined;
   if (admittedDecision !== null) {
@@ -6358,12 +6015,7 @@ export async function reviewAttempt(
       llmProxy?.plan,
     );
     const binding = configBindingState(admittedDecision, providerConfig);
-    // The decision is resolved on the CHARGE, not on the binding: a cached
-    // prepare replay with the ORIGINAL configuration is just as uncharged as one
-    // with a changed configuration.
     if (await chargeEvidenceForReview(deps, attemptId, toBaseFields(ref.payload))) {
-      // After payment the decision is frozen: an admission without a REAL digest
-      // never proves which configuration was billed, and nothing may rebind it.
       const boundDigest = admittedDecision.providerConfigDigest;
       const proofsMatch =
         boundDigest !== undefined &&
@@ -6565,14 +6217,11 @@ async function settleGateRefusal(
       sendAttemptPublicationId: null,
     },
     prepared,
-    // The refusal IS the collect phase's conclusion: re-entering adoption here
-    // would collect the same persisted row again.
     { adoptPersisted: false },
   );
   return settlement.kind === "unknown" ? "unknown" : "settled";
 }
 
-/** The handoff's own completion fact: a durable receipt, never a phase guess. */
 async function readHandoffSettledMs(db: ProcessDeps["env"]["DB"], attemptId: string): Promise<number | null> {
   const row = await db
     .prepare(`SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?`)
@@ -6581,12 +6230,6 @@ async function readHandoffSettledMs(db: ProcessDeps["env"]["DB"], attemptId: str
   return row?.settled_ms ?? null;
 }
 
-/**
- * Finish a definitively rejected pre-send publication: conclude the Check on
- * the JOURNAL's identity, record the publication effect, and report what is
- * actually durable. The same helper serves the live publish phase and an
- * adoption replay that finds a `failed` journal with no settlement yet.
- */
 async function finalizeRejectedPublication(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -6632,7 +6275,6 @@ async function finalizeRejectedPublication(
   return { discharged: true };
 }
 
-/** Whether one journal row is THIS attempt's own staged publication. */
 async function publicationBelongsToAttempt(
   db: ProcessDeps["env"]["DB"],
   publicationId: string,
@@ -6650,12 +6292,6 @@ async function publicationBelongsToAttempt(
   return row?.owner === attemptId;
 }
 
-/**
- * A terminal (failed/superseded) foreign journal cannot publish this attempt:
- * no automatic recovery lane selects it, so the attempt settles terminally
- * (failure row, Check conclusion, handoff settlement, teardown) instead of
- * remaining recovery-held with a stranded handoff.
- */
 function terminalJournalFailure(headSha: string, id: string, phase: string): PhaseFailure {
   return {
     class: "failure",
@@ -6726,11 +6362,6 @@ async function collectPhase(
   options: { liveOwnership?: boolean; adoptionToken?: { owner: string; untilMs: number | null } } = {},
 ): Promise<CollectStep> {
   const { payload, attemptId, level, roundStartedAt } = ref;
-  // One host enters collection for one attempt. A scheduled adoption host that
-  // already owns the lane blocks this one: handing off publishes nothing and
-  // concludes nothing, which is what keeps a proof-less Check impossible.
-  // Only the LIVE host gates itself here. A scheduled adoption host already
-  // claimed the fence for this due instant, so it proceeds as the holder.
   const liveOwner = attemptId;
   const acquired =
     options.liveOwnership === false
@@ -6746,7 +6377,6 @@ async function collectPhase(
       attemptFields(payload, level, attemptId, prepared.headSha),
       "another host owns this attempt's adoption right now — collection hands off without publishing or concluding",
     );
-    // OWED, not ok: the scheduled adoption/publication owner must still finish.
     return {
       kind: "settled",
       outcome: { kind: "unknown" },
@@ -6793,8 +6423,6 @@ async function collectPhase(
   const recheckDoc = recheck?.doc ?? null;
   const rejectedRowIds = recheck?.rejected ?? new Set<string>();
   const anonymousRejectedRows = recheck?.anonymousRejectedRows ?? 0;
-  // The stale-context flag belongs to the ROUND, not to one parse outcome: the
-  // degraded refusal path accounts the same round.
   const staleContext = pendingApplyFailed || captureFailed;
   const accountRecheckRound = async (
     findings: readonly ReviewFinding[],
@@ -6818,11 +6446,6 @@ async function collectPhase(
     const recheckOutcome = status?.outcome ?? "absent";
     const roundCancelled = recheckOutcome === "skipped" && status?.reason === "aborted";
     const docFailure = recheck?.docFailure ?? null;
-    // The seat's `reason`/`error` are MODEL text: a credential can ride them in a
-    // form only the exact set recognizes. They are emitted only when that set is
-    // available — every form of it removed — and withheld entirely when it is not
-    // (the round is still accounted by its counts). Nothing from the seat is
-    // persisted without the set that can prove it clean.
     const seatText = (text: string): string | null =>
       progress.secretValues.length === 0
         ? null
@@ -6918,8 +6541,6 @@ async function collectPhase(
         ? "parse diagnostic withheld — the attempt carries no sealed credential set"
         : redactLedgerText(redactSecrets(parsed.error), progress.secretValues);
     try {
-      // Attempt+stage identity: the stdout is immutable, so a re-entered collect
-      // must not append a second diagnostic for the same parse failure (F-008).
       await deps.failureStore.record({
         id: `${attemptId}:parse`,
         target_id: payload.targetId,
@@ -6961,11 +6582,6 @@ async function collectPhase(
       notAfterMs: ref.deadlineMs,
     });
     if (degradedOutcome.phase === "settlement-owned") {
-      // The settlement owns this attempt: no Check conclusion, no publication
-      // effect, no `IDEM_DEGRADED` claim. Return BEFORE every write so recovery
-      // remains the row's only owner and a later skip cannot treat this commit
-      // as degraded. The target lease is released by publishDegradedPublication's
-      // own `finally`.
       deps.log.warn(
         fields,
         "review degraded: the attempt's settlement already started — no Check conclusion, no publication effect, no degraded claim; the settlement lane owns the outcome",
@@ -6991,8 +6607,6 @@ async function collectPhase(
     }
     if (degradedOutcome.phase === "failed") {
       if (degradedOutcome.foreignPublicationId !== undefined) {
-        // The immutable journal wins, and it is the recovery lane's row: the
-        // reason must stay on the live tail or the conflict is invisible.
         deps.log.warn(fields, degradedOutcome.reason);
         await recordForeignPublication(deps.env.DB, {
           attemptId: ref.attemptId,
@@ -7043,9 +6657,6 @@ async function collectPhase(
             }).run();
           } catch (fallbackErr) {
             const fallbackDetail = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-            // One store-fault record is kept for the failure-store reclassify
-            // fault; a fallback refusal is logged here without emitting a
-            // second record for the same write.
             deps.log.warn(
               fields,
               `degraded row fallback message update failed (the row keeps its pre-publish summary): ${fallbackDetail}`,
@@ -7072,10 +6683,6 @@ async function collectPhase(
       { phase: "collect" },
     );
     if (payload.head_sha) {
-      // BEST-EFFORT narrowing, not a fence: KV has no compare-and-set, so
-      // recovery can take the row after this read. A late `degraded` value is
-      // safe because admission reads the delivery's abandonment for EVERY
-      // non-`done` outcome and starts the replacement generation instead.
       let recoveryOwned = true;
       try {
         recoveryOwned = await isSettlementRecoveryOwned(deps.env.DB, attemptId);
@@ -7188,8 +6795,6 @@ async function collectPhase(
       : undefined;
   const preparedBody = buildPreparedReviewBody({
     output,
-    // A recovered result was capped before it crossed the step boundary, so the
-    // count dropped THERE is added to the cap this path applied.
     omittedFindings: capped.omitted + (execution.omitted_findings ?? 0),
     round,
     headSha,
@@ -7308,27 +6913,14 @@ async function collectPhase(
     id: publicationId,
     payload: payloadDoc,
     nowMs: Date.now(),
-    // The token from the caller: the live host (its attempt id + frozen
-    // deadline, which is also what it acquired) or the scheduled host (its
-    // claimed due instant). Omitting it means the LIVE identity, because this
-    // phase is only reached by a live workflow or an adoption holder.
     adoptionToken: options.adoptionToken ?? { owner: attemptId, untilMs: ref.deadlineMs },
-    // Only a manual rerun may supersede a prior applied publication for Round N+1.
     allowSupersedeApplied: payload.rerun_request_id !== undefined,
   });
   if (staged === null) {
-    // The settlement lane already owns this attempt (its window closed and its
-    // guarded promotion started). Staging now would mint a journal the lane's
-    // own anti-join must never see; the paid result stays with the settlement's
-    // failure record, and nothing here concludes the Check — the owner does.
     deps.log.warn(
       fields,
       "the attempt's settlement already started — the collected result was not staged; the settlement lane owns the outcome",
     );
-    // Which refusal is it? (a) our own candidate id already exists, (b) a
-    // foreign immutable journal owns the scope/head, or (c) the adoption fence
-    // is somebody else's. Only (c) names that owner; (a)/(b) hand the journal to
-    // publication recovery. NONE of them concludes a Check here.
     const fence = await readAdoptionFence(deps.env.DB, attemptId).catch(() => null);
     const token = options.adoptionToken ?? { owner: attemptId, untilMs: ref.deadlineMs };
     const tokenMismatch =
@@ -7338,7 +6930,6 @@ async function collectPhase(
       headSha,
       phases: [...PUBLICATION_HANDOFF_PHASES, "applied"],
     }).catch(() => null);
-    // A stale token outranks a foreign journal: the row is the NEW owner's.
     const owner =
       tokenMismatch ? "adoption-lane" : journal !== null ? "publication-recovery" : "incomplete-settlement";
     emitPublicationRecorded(
@@ -7348,8 +6939,6 @@ async function collectPhase(
       "not_staged",
       `nothing was staged: ${journal !== null ? "a journal owns this scope/head" : `the ${owner} owns the row`}`,
     );
-    // Owning work remains: that owner finishes it. Carry the disposition so the
-    // adoption boundary cannot mistake a handoff for a discharged collection.
     return {
       kind: "settled",
       outcome: { kind: "unknown" },
@@ -7370,9 +6959,6 @@ async function collectPhase(
     );
     const ownedByThisAttempt = await publicationBelongsToAttempt(deps.env.DB, staged.id, attemptId);
     if (ownedByThisAttempt) {
-      // The winner is THIS attempt's own journal — a concurrent host staged it.
-      // JOIN it: publication/Check recovery owns whatever proof is still
-      // missing, and a proof-less failure conclusion here would be a lie.
       deps.log.warn(
         fields,
         `the conflicting journal belongs to this attempt — handing it to publication recovery instead of concluding a failure`,
@@ -7559,10 +7145,6 @@ async function publishPhase(
       ...(checkAttemptId === undefined ? {} : { attemptId: checkAttemptId }),
     });
   } catch (err) {
-    // Record what the dispatch proved BEFORE any row transition (§7.7 step 8):
-    // a typed pre-send stop is zero-dispatch, a received response is completed,
-    // and everything else may already have landed. A later absence certificate
-    // can only be built from this durable fact.
     const refusal = (message: string) =>
       recordPublicationDispatch(deps.env.DB, stagedId, lease, {
         state: "zero-dispatch",
@@ -7650,8 +7232,6 @@ async function publishPhase(
       "publication proof could not be persisted after the send",
     );
     await check?.terminalize(stagedId, "publication-unknown");
-    // The comment exists and its proof does not: read-only discovery owns the
-    // completion, so this delivery acknowledged without settling anything.
     return owed("publication-recovery", "proof-owed");
   }
   try {
@@ -8072,8 +7652,6 @@ async function publishPhase(
   await check?.terminalize(stagedId, "publication-unknown");
   const checkOwed = await noteOwedCheck(deps, ref, headSha, checkAttemptId, check === undefined);
   await settleAttemptPublication(deps, attemptId, fields, ["publication"]);
-  // The review is published and applied. What is NOT settled is the Check: its
-  // own obligation mark is the reconciler's entry, so this conclusion is owed.
   return checkOwed ? owed("check-reconciler", "check-owed") : discharged();
 }
 
@@ -8089,9 +7667,6 @@ export async function sealedSecretValues(deps: ProcessDeps, attemptId: string): 
   const sealed = await readGateSecretsEnvelope(deps.env.DB, attemptId);
   if (sealed === null) return [];
   try {
-    // The await must sit INSIDE the try: a decryption rejection is a fault this
-    // guard exists to absorb, and a bare `return promise` would let it escape
-    // into the settlement's outcome path as a throw.
     return await openGateSecrets(deps.env.DASHBOARD_ENCRYPTION_KEY, attemptId, sealed);
   } catch {
     return null;
@@ -8108,9 +7683,6 @@ export async function diagnosticSanitizer(
   deps: ProcessDeps,
   attemptId: string,
 ): Promise<(text: string) => string | null> {
-  // An observability helper must never throw past its caller: a failed envelope
-  // read is "the set cannot be opened", exactly like a decryption failure, so
-  // the caller withholds derived text and still states its fixed facts.
   let secrets: string[] | null = null;
   try {
     secrets = await sealedSecretValues(deps, attemptId);
@@ -8139,10 +7711,6 @@ export function failureCodeOf(failure: PhaseFailure): FailureCode {
   }
   switch (failure.class) {
     case "budget":
-      // A budget stop in the PUBLISH phase is a publication deadline, not
-      // runner exhaustion: different incidents, different owners. A stop during
-      // collection still means the runner window ran out, so it keeps the
-      // runner code.
       if (failure.phase === "publish") {
         return "review.publish.deadline_spent";
       }
@@ -8164,24 +7732,6 @@ export function failureCodeOf(failure: PhaseFailure): FailureCode {
   }
 }
 
-/**
- * The attempt's failure settlement: every terminal phase outcome lands here —
- * the exhaustion stop, an unprovable container, or an ordinary failure. It
- * records the durable outcome, resolves the Check's conclusion from it and
- * decides whether this delivery may be retried. An unproven container is never
- * a failure: it changes nothing and is left to the reconciler.
- *
- * `failure` is the `step.do` RETURN VALUE (design D6), so nothing here depends
- * on a thrown object's prototype after a retry boundary. `prepared` is the
- * `prepare` checkpoint when one exists: it carries the facts the record no
- * longer repeats (`runnerEffectiveMs`, `changedLines`).
- */
-/**
- * §7.2: an accepted explicit trigger whose checkout never resolved a head still
- * owes its operator a visible Check. Record that obligation with the head and
- * publication left unknown; the owed-Check lane upgrades it to the exact
- * publication once the PR watermark names both — it never guesses a commit.
- */
 async function recordUnresolvedHeadDebt(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -8189,8 +7739,6 @@ async function recordUnresolvedHeadDebt(
 ): Promise<void> {
   if (!isExplicitTrigger(ref.payload)) return;
   if (failure.class === "unknown" || failure.class === "moved-head") return;
-  // A coordinator preemption names its successor through the Check's own
-  // neutral sentence; the newer commit's review is already owed to it.
   if (failure.class === "failure" && failure.code === "review.superseded.preempted") return;
   if (failure.headSha !== null) return;
   if (ref.checkClaimSha !== null) return;
@@ -8199,14 +7747,7 @@ async function recordUnresolvedHeadDebt(
   if (scope === undefined) return;
   const triggerId = triggerIdentityOf(ref.payload);
   const nowMs = Date.now();
-  // Only a head the TRIGGER EVENT itself carried is an identity. The PR
-  // watermark read at settlement time may already be another commit, so it is
-  // never persisted here: an unknown head stays null until a reliable
-  // re-delivery of this exact trigger supplies one.
   const triggerHeadSha: string | null = ref.payload.head_sha ?? null;
-  // A failed write MUST leave the settlement unmarked and propagate: the step
-  // retries, while a swallowed fault would drop the only operator-visible debt
-  // for an accepted trigger.
   await recordCheckRecoveryOwed(deps.env.DB, {
     publicationId: null,
     triggerId,
@@ -8221,8 +7762,6 @@ async function recordUnresolvedHeadDebt(
     cause: "head-unresolved",
     createState: "not-sent",
     checkAttemptId: null,
-    // Fixed wording only: the failure message is runner/store-derived and may
-    // carry credentials. The class/stage are closed enums and safe to persist.
     alert:
       `trigger ${triggerId} on app ${scope.appId} ${scope.owner}/${scope.repo}#${scope.prNumber}: ` +
       `the review resolved no head (${failure.class}/${failure.stage}); ` +
@@ -8236,11 +7775,6 @@ async function recordUnresolvedHeadDebt(
   );
 }
 
-/**
- * May this delivery act for an existing owed row? A recorded target must BE
- * this handoff's exact pair. A row with no head is only fillable when the
- * TRIGGER EVENT carried the same head — the checkout alone is not identity.
- */
 function owedDebtBlocks(
   debt: { publicationId: string | null; headSha: string | null },
   publicationId: string,
@@ -8253,11 +7787,6 @@ function owedDebtBlocks(
   return false;
 }
 
-/**
- * Resolve an owed row only when the handoff's exact target agrees with what the
- * debt already records. A null side is filled from this reliable delivery;
- * a mismatch is never "repaired" by overwriting it.
- */
 async function resolveCompatibleOwedCheck(
   deps: ProcessDeps,
   fields: ConsumerLogFields,
@@ -8283,14 +7812,6 @@ async function resolveCompatibleOwedCheck(
   return await resolveCheckRecoveryOwed(deps.env.DB, debtId, checkAttemptId, nowMs);
 }
 
-/**
- * The attempt's own review journal, in whatever phase a previous invocation
- * left it. A settlement retried after an interruption resumes THAT journal: its
- * payload, its epoch lease and its publication ID are the attempt's authority
- * for the Check and for recovery. Minting a second candidate would lose the
- * publication to the journal-conflict branch, which concludes a not-yet-sent
- * review as a failure.
- */
 type StagedJournal = { id: string; phase: PublicationPhase };
 
 async function stagedPublicationFor(
@@ -8321,26 +7842,13 @@ async function stagedPublicationFor(
   return row === null ? null : { id: row.id, phase: row.phase };
 }
 
-/** Where one adoption stopped, and what that leaves owed. */
 type AdoptionStep = {
   outcome: ProcessOutcome | null;
   failure: PhaseFailure | null;
   discharge: PublishDischarge;
-  /** The fault happened BEFORE any journal existed, so only a retry can adopt. */
   retryable: boolean;
 };
 
-/**
- * Adopt a paid result that is already durable. The launch row reached
- * `persisted`, so the review itself finished and the failing workflow step is a
- * delivery fault: the result goes through the ordinary collect → publish phases
- * (`collectAttempt`/`publishAttempt`), which is why no paid call is issued and
- * no second publication path exists.
- *
- * `outcome` non-null is the concluded result; otherwise the failure that
- * stopped adoption is handed back to the ordinary classification — a persisted
- * row is never itself a success, and an unreadable one stays unresolved.
- */
 async function adoptPersistedResult(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -8348,13 +7856,6 @@ async function adoptPersistedResult(
   options: { liveOwnership?: boolean; adoptionToken?: { owner: string; untilMs: number | null }; finalizeOnly?: boolean } = {},
 ): Promise<AdoptionStep> {
   const fields = attemptFields(ref.payload, ref.level, ref.attemptId, prepared.headSha);
-  // Diagnostics are a durable surface too: exact secrets first, then shapes,
-  // and NOTHING derived from the failure when the sealed set cannot be opened.
-  /**
-   * Read ONLY on a warning path: a successful adoption never pays for the
-   * sealed set. Bounded, because a slow read must not delay the caller, and a
-   * timeout is the same "cannot be opened" answer.
-   */
   const sanitizeUnresolved = async (err: unknown): Promise<string | null> => {
     const read = await boundedBestEffort(diagnosticSanitizer(deps, ref.attemptId), 500);
     if (read === null) return null;
@@ -8384,8 +7885,6 @@ async function adoptPersistedResult(
     try {
       published = await publishAttempt(deps, ref, publicationId);
     } catch (err) {
-      // The journal exists: its own recovery lane owns proof and application, so
-      // this fault is NOT retried here (a retry would not re-collect anything).
       return await unresolved(err, "published", {
         discharged: false,
         owner: "publication-recovery",
@@ -8396,9 +7895,6 @@ async function adoptPersistedResult(
       ? { outcome: null, failure: published.failure, discharge: { discharged: true }, retryable: false }
       : { outcome: published.outcome, failure: null, discharge: published.discharge, retryable: false };
   };
-  // Resolve the same-attempt journal BEFORE collecting, whatever phase it
-  // reached: only `prepared` may be sent, and an advanced phase must keep its
-  // publication ID and its proof/application/Check ownership.
   let staged: StagedJournal | null;
   try {
     staged = await stagedPublicationFor(deps, ref, prepared.headSha);
@@ -8445,17 +7941,12 @@ async function adoptPersistedResult(
     if (staged.phase === "prepared") return await publish(staged.id);
     const settledMs = await readHandoffSettledMs(deps.env.DB, ref.attemptId);
     if (staged.phase === "applied" && settledMs !== null) {
-      // The publication applied AND the handoff says its settlement completed.
       return { outcome: { kind: "ok" }, failure: null, discharge: { discharged: true }, retryable: false };
     }
     if (staged.phase === "failed" && settledMs !== null) {
       return { outcome: { kind: "ok" }, failure: null, discharge: { discharged: true }, retryable: false };
     }
     if (staged.phase === "applied") {
-      // The publication applied; what may still be missing is the CHECK's own
-      // discharge (terminalize/noteOwedCheck/handoff mark). Without reading that
-      // proof, the honest answer is owed to the Check reconciler — never a
-      // silent success.
       return {
         outcome: { kind: "unknown" },
         failure: null,
@@ -8467,8 +7958,6 @@ async function adoptPersistedResult(
       if (settledMs !== null) {
         return { outcome: { kind: "ok" }, failure: null, discharge: { discharged: true }, retryable: false };
       }
-      // The mark landed but the settlement did not: DO the remaining work here
-      // instead of naming a lane that would only repeat it.
       const check = options.finalizeOnly === true
         ? undefined
         : await settlementFor(deps, ref, prepared.headSha);
@@ -8488,13 +7977,8 @@ async function adoptPersistedResult(
       };
     }
     if (staged.phase === "superseded") {
-      // A newer round owns the PR surface; this one owes nothing it could send.
       return { outcome: { kind: "ok" }, failure: null, discharge: { discharged: true }, retryable: false };
     }
-    // `sending`/`unknown`/`confirmed`: a send may already have landed. Collecting
-    // again would mint a second candidate for a journal the publication lane
-    // owns, and a proofless Check conclusion here would freeze the wrong
-    // outcome — so the original publication ID and its recovery keep them.
     return {
       outcome: { kind: "unknown" },
       failure: null,
@@ -8506,8 +7990,6 @@ async function adoptPersistedResult(
   try {
     step = await collectAttempt(deps, ref, prepared, options);
   } catch (err) {
-    // No journal exists yet: a transient store/GitHub read can still be
-    // retried, and that retry is the no-paid-replay route to publication.
     return await unresolved(err, "collected", { discharged: true }, true);
   }
   if (step.kind === "settled") {
@@ -8531,9 +8013,7 @@ export type SettlementOwner =
   | "operator"
   | "publication-recovery"
   | "check-reconciler"
-  /** The scheduled lane that owns a snapshot-backed persisted result. */
   | "adoption-lane"
-  /** The ownership fact could not be read: no lane may be named. */
   | "unobserved";
 
 /**
@@ -8546,7 +8026,6 @@ export type SettlementOwner =
 export type SettlementFence = {
   launch: "persisted" | "unpayable" | "payable" | "unreadable" | "absent" | "abandoned";
   owner: SettlementOwner;
-  /** The exact unpayable code, when the fence carries one. */
   code: FailureCode | null;
   persistedAtMs: number | null;
 };
@@ -8585,16 +8064,10 @@ export function settlementFenceOf(launch: ReviewLaunchState | null | "unreadable
         persistedAtMs: null,
       };
     default:
-      // A row this build cannot decode is unreadable, never a state to guess.
       return { launch: "unreadable", owner: "operator", code: null, persistedAtMs: null };
   }
 }
 
-/**
- * One bounded re-read of the launch fence. A single store fault is not evidence
- * about the launch, and a decode refusal is stable — either way the settlement
- * then says `unreadable` instead of throwing past its owed disposition.
- */
 async function readLaunchFence(
   deps: ProcessDeps,
   attemptId: string,
@@ -8603,8 +8076,6 @@ async function readLaunchFence(
     try {
       return { launch: await readReviewLaunch(deps.env.DB, attemptId), unreadable: false };
     } catch {
-      // Bounded: the second failure is the answer, and no raw detail is logged
-      // (a store/decode message is not proven clean).
     }
   }
   return { launch: null, unreadable: true };
@@ -8632,22 +8103,6 @@ export const SETTLEMENT_ADOPTION_QUIET_MS = 60_000;
 
 export const WORKFLOW_INPUT_VERSION = 1;
 
-/**
- * The recovery projection of a prepared attempt. The snapshot exists so a host
- * that lost its instance can COLLECT and PUBLISH the paid result; the runner
- * inputs it prepared (recheck targets/evidence, PR and discussion context, seat
- * plan) were consumed by the paid step, whose own step result already carries
- * them. Storing them a second time duplicated nearly a megabyte of side
- * documents, so a legitimate maximal prepare could not arm its snapshot at all.
- *
- * Only fields `collectAttempt`/`publishAttempt` read are kept:
- * - `recheckInput` keeps its PRESENCE, schema and head — collect reads only
- *   `!== undefined` to ship the round's accounting — while its targets,
- *   evidence and discussion bodies stay out;
- * - the target rows keep the identity fingerprint fields, never the body;
- * - the discussions keep coverage/digest/thread snapshots only.
- */
-/** How many heaviest retained fields an overflow attributes. */
 const OVERFLOW_SECTIONS_MAX = 3;
 
 /**
@@ -8661,11 +8116,6 @@ export type WorkflowInputInspection =
       kind: "overflow";
       bytes: number;
       limit: number;
-      /**
-       * Attribution HINTS, never a partition: the heaviest retained top-level
-       * prepared fields by serialized size. Names and integers only — no value
-       * ever leaves this function.
-       */
       sections: string[];
     }
   | { kind: "unserializable" };
@@ -8680,11 +8130,6 @@ export class WorkflowInputOverflowError extends Error {
     readonly bytes: number,
     readonly limit: number,
     readonly sections: readonly string[],
-    /**
-     * The head the prepare phase had already resolved. A replayed step has no
-     * `prepared` checkpoint, so the refusal itself carries the identity its
-     * settlement and Check claim must use.
-     */
     readonly headSha: string | null,
   ) {
     super(`the adoption input is ${bytes} bytes, above its ${limit}-byte bound (heaviest fields: ${sections.join(", ")})`);
@@ -8704,7 +8149,6 @@ export class WorkflowInputConfigChangedError extends Error {
   }
 }
 
-/** The heaviest retained prepared fields, by serialized UTF-8 size. */
 function heaviestSections(prepared: PreparedAttempt): string[] {
   const encoder = new TextEncoder();
   return Object.entries(prepared as unknown as Record<string, unknown>)
@@ -8714,7 +8158,6 @@ function heaviestSections(prepared: PreparedAttempt): string[] {
     .map((section) => section.name);
 }
 
-/** Serialize one snapshot variant and measure its UTF-8 size. */
 function measureSnapshot(
   ref: AttemptRef,
   prepared: PreparedAttempt,
@@ -8749,8 +8192,6 @@ export function inspectWorkflowInput(
     return { kind: "unserializable" };
   }
   if (full.bytes <= limit) return { kind: "ok", json: full.json, bytes: full.bytes, limit };
-  // The full input is never truncated or projected to fit: the ceiling derives
-  // from the artifact transport, so an input above it is a policy refusal.
   return { kind: "overflow", bytes: full.bytes, limit, sections: heaviestSections(prepared) };
 }
 
@@ -8798,9 +8239,6 @@ export async function loadAdmittedArtifact(
     throw new Error("the artifact reference names another attempt — refusing the paid step");
   }
   const db = deps.env.DB as unknown as D1Like;
-  // The store re-reads a TRANSIENT get/body fault a bounded number of times.
-  // A persistent rejection still throws; definite absence, pointer faults and
-  // digest contradictions return immediately and are never retried as transport.
   const stored = await readWorkflowInput(deps.env.REVIEW_INPUT_BUCKET, db, ref.attemptId);
   if (stored.kind !== "ok") {
     throw new Error(
@@ -8814,9 +8252,6 @@ export async function loadAdmittedArtifact(
   }
   const json = stored.json;
   const admission = await readInputAdmission(db, ref.attemptId);
-  // The REFERENCE and the recorded DECISION must name the same artifact, and the
-  // stored bytes must be exactly it: a reference with a wrong size or digest is
-  // refused even when the stored artifact itself is intact.
   if (
     admission === null ||
     artifact.headSha !== admission.headSha ||
@@ -8843,11 +8278,6 @@ export async function loadAdmittedArtifact(
 export type InputAdmission =
   | {
       kind: "admitted";
-      /**
-       * The snapshot the paid step runs on: the rebuilt one on a first decision,
-       * the STORED ARTIFACT on any replay. A rebuilt snapshot never replaces an
-       * admitted artifact.
-       */
       prepared: PreparedAttempt;
     }
   | { kind: "refused"; failure: PhaseFailure };
@@ -8875,11 +8305,6 @@ export function inputRefusalPhaseFailure(
   return failure;
 }
 
-/**
- * Commit the refusal's TWO facts in ONE batch: the attempt's carrier and the
- * required classified event. A failed batch leaves neither, so the caller's
- * retry re-measures and commits the pair once; it never records half a pair.
- */
 async function recordInputRefusalAtomic(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -8924,10 +8349,6 @@ async function recordInputRefusalAtomic(
   );
   const db = deps.env.DB as unknown as D1Like;
   const results = await db.batch([carrier, event]);
-  // The carrier's UPDATE is the authority: a batch that matched no handoff row
-  // (and left no fact behind) is a store fault, never a refusal without
-  // evidence. An attempt that owns no handoff at all has nowhere to record it —
-  // the Workflow creates that row before prepare in every real path.
   if ((results[0]?.meta.changes ?? 0) === 0) {
     if (options?.onlyIfUncharged === true) return false;
     if ((await readInputRefusal(db, ref.attemptId)) === null) {
@@ -8940,44 +8361,16 @@ async function recordInputRefusalAtomic(
 }
 
 /**
- * The ONE input admission, decided BEFORE billing and before any paid step.
- *
- * The admitted ARTIFACT is authoritative, not a rebuilt object: a fresh decision
- * serializes the snapshot once, stores it as the attempt's workflow input, and
- * records the admission (head, measured bytes, effective limit and the artifact's
- * digest) before the charge. Any replay — after a charge fault, a lost reply or a
- * host restart — DECODES that stored artifact and runs on ITS prepared attempt,
- * so a rebuilt snapshot that differs (in size or content) can never silently
- * inherit the admission or replace the admitted bytes. A changed-but-smaller
- * rebuild is therefore still not admitted: the stored artifact is used instead.
- *
- * A recorded refusal is consumed first and wins over everything. A refused
- * snapshot whose attempt already owns a stored artifact is the same rule: the
- * stored artifact is the admitted one, so no second decision is taken.
- */
-/**
  * The provider configuration a paid step would carry beside the artifact: the
  * exact bytes and their digest. Bound in the admission so a replay that resolves
  * a DIFFERENT configuration is refused before any new paid step.
  */
 export type ProviderConfigMeasure = { bytes: number; digest: string };
 
-/**
- * Whether THIS attempt's charge is durably recorded. The token is the attempt's
- * own (`usage-attempt:<id>`), so a lost admission-before-charge window reads as
- * "not charged" instead of being inferred from the admission itself.
- */
 async function attemptChargeRecorded(deps: ProcessDeps, attemptId: string): Promise<boolean> {
   return hasUsageEventForAttempt(deps.env.DB as unknown as D1Like, attemptId);
 }
 
-/**
- * The review step's charge lookup. An UNREADABLE ledger is NOT a failure: the
- * pre-existing RP-only contract records the fault as `applied: "unknown"` and
- * continues the review, so the charge evidence here is likewise "unproven,
- * never charged-claimed". The metering election (or a later guarded charge)
- * decides what happens next.
- */
 async function chargeEvidenceForReview(
   deps: ProcessDeps,
   attemptId: string,
@@ -8995,16 +8388,6 @@ async function chargeEvidenceForReview(
   }
 }
 
-/**
- * Whether the prepare already ELECTED the RP-only metering-fault contract for
- * this attempt: its charge could not be recorded and the durable
- * `review.metering.unrecorded` row says the review continues anyway. That
- * election is NOT payment, but it is the production decision that this attempt
- * runs once, uncharged — a cached replay must respect it instead of billing a
- * second time (the original consumer semantics: post-paid lifecycle/usage
- * failures still reach their own handlers).
- */
-/** Whether a paid launch already owns this attempt (launched or beyond). */
 async function launchClaimed(deps: ProcessDeps, attemptId: string): Promise<boolean> {
   const row = await (deps.env.DB as unknown as D1Like)
     .prepare(
@@ -9029,12 +8412,6 @@ async function meteringFaultElected(deps: ProcessDeps, attemptId: string): Promi
   return row !== null;
 }
 
-/**
- * Charge an attempt whose admission is durable but whose charge never landed
- * (a prepare that died between the decision and the bill, e.g. the RP-only
- * usage-write failure). Reuses the production charge path and token; the caller
- * only proceeds once the row is provably there.
- */
 async function chargeUnchargedAttempt(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -9068,15 +8445,10 @@ async function chargeUnchargedAttempt(
       },
     });
   } catch (err) {
-    // A lost decision aborts the charge batch. Name it as the decision change it
-    // is (the attempt may already be charged by the winner), never as a generic
-    // billing fault.
     const chargedNow = await attemptChargeRecorded(deps, ref.attemptId);
     const bindingNow = (await readInputAdmission(deps.env.DB as unknown as D1Like, ref.attemptId))
       ?.providerConfigDigest;
     const bindingMoved = decisionDigest !== undefined && bindingNow !== decisionDigest;
-    // Payment is the ONLY basis for the charged wording. A competitor rebind
-    // that aborted the batch proves nothing about a charge.
     if (chargedNow) throw new WorkflowInputConfigChangedError(headSha);
     if (bindingMoved) throw new ConfigDecisionMovedError(ref.attemptId, false);
     throw new Error(
@@ -9084,13 +8456,10 @@ async function chargeUnchargedAttempt(
     );
   }
   if (!(await hasUsageEventForExecutionToken(deps.env.DB as unknown as D1Like, executionToken))) {
-    // The decision authority moved under us (a settlement, a refusal or a
-    // competing rebind): the charge writes nothing and NOTHING may execute.
     throw new Error(`the input decision changed before its charge (${headSha}) — refusing the paid step`);
   }
 }
 
-/** What a lost rebind re-read proves about the decision it tried to update. */
 type DecisionFacts =
   | { kind: "charged" }
   | { kind: "admission-missing" }
@@ -9153,14 +8522,9 @@ export async function resolveUnchargedDecision(
       onlyIfUncharged: true,
     });
     if (await attemptChargeRecorded(deps, ref.attemptId)) {
-      // A charge landed between the lookup and the refusal: state that, never
-      // "nothing was charged".
       throw new WorkflowInputConfigChangedError(headSha);
     }
     if (!recorded) {
-      // A CLAIMED launch owns the attempt now: the no-charge refusal must never
-      // be written beside a runner that already started. The classification
-      // follows durable charge evidence, never the admission.
       if (await launchClaimed(deps, ref.attemptId)) {
         const charged = await attemptChargeRecorded(deps, ref.attemptId).catch((err) => {
           const detail = err instanceof Error ? err.message : String(err);
@@ -9178,10 +8542,6 @@ export async function resolveUnchargedDecision(
     throw new WorkflowInputOverflowError(overflow.bytes, overflow.limit, overflow.sections, headSha);
   }
   if (await meteringFaultElected(deps, ref.attemptId)) {
-    // The prepare already decided this attempt continues once, uncharged, on a
-    // recorded metering fault. Rebinding an unapproved/unbound decision is
-    // still allowed (no payment), but a NEW charge is not: the election is the
-    // durable outcome a cached replay must respect.
     if (binding === "changed" || admission.providerConfigDigest === undefined) {
       const rebound = await rebindInputAdmission(db, {
         attemptId: ref.attemptId,
@@ -9210,7 +8570,6 @@ export async function resolveUnchargedDecision(
   }
   let decisionDigest = admission.providerConfigDigest;
   if (binding === "changed" || decisionDigest === undefined) {
-    // Changed but fitting: rebind FIRST (CAS on the binding THIS caller read).
     const rebound = await rebindInputAdmission(db, {
       attemptId: ref.attemptId,
       priorProviderConfigDigest: admission.providerConfigDigest ?? null,
@@ -9233,34 +8592,20 @@ export async function resolveUnchargedDecision(
       if (facts.kind === "changed") {
         throw new Error("the input decision changed concurrently — retrying the review step");
       }
-      // `already-ours`: the binding IS this configuration, but authority still
-      // requires an unsettled, refusal-free attempt — the guarded charge below
-      // is what proves it.
     }
     decisionDigest = providerConfig.digest;
   }
   if (segmentBilling) {
-    // Proxy mode bills per serving segment inside the DO; the admission binding
-    // still has to match this configuration and the launch claim freezes it.
     const bindingNow = (await readInputAdmission(db, ref.attemptId))?.providerConfigDigest;
     if (decisionDigest === undefined || bindingNow !== decisionDigest) {
       throw new WorkflowInputConfigChangedError(headSha);
     }
     return providerConfig.digest;
   }
-  // Uncharged (original binding or just rebound): bill through the production
-  // path under the decision guard, then run.
   await chargeUnchargedAttempt(deps, ref, level, headSha, usageWorkspaceId, decisionDigest);
-  // A concurrent host may have rebound again OR charged a different decision:
-  // proceed only when the durable usage row is OURS and the durable binding is
-  // still the one this runner config was billed under.
   const ownCharge = await attemptChargeRecorded(deps, ref.attemptId);
   const bindingNow = (await readInputAdmission(db, ref.attemptId))?.providerConfigDigest;
-  // An UNBOUND decision never counts as a match: the charge must have been
-  // written under a digest that still equals the durable binding.
   const bindingMatches = decisionDigest !== undefined && bindingNow === decisionDigest;
-  // ownCharge first: without a durable usage row there is no charge to word,
-  // whatever the binding says.
   if (!ownCharge) throw new ConfigDecisionMovedError(ref.attemptId, false);
   if (!bindingMatches) throw new WorkflowInputConfigChangedError(headSha);
   return providerConfig.digest;
@@ -9275,8 +8620,6 @@ export async function measureProviderConfig(
   const json = runnerProviderConfigJson(modelOverrides, customProviders);
   return {
     bytes: new TextEncoder().encode(json).byteLength,
-    // The frozen plan digest covers every bot's configuration and is the
-    // capability record's digest, so proxy segment charging shares one identity.
     digest: fallbackPlan === undefined ? await sha256Hex(json) : fallbackPlan.configDigest,
   };
 }
@@ -9304,8 +8647,6 @@ export async function admitAttemptInput(
       onlyIfUncharged: true,
     });
     if (await attemptChargeRecorded(deps, ref.attemptId)) {
-      // A charge raced the lookup: refuse with the post-charge classification
-      // instead of a "Nothing was charged" record that is no longer true.
       return { kind: "refused", failure: configChangedPhaseFailure(ref, prepared.headSha) };
     }
     if (!recorded) throw new Error("the input refusal raced a concurrent writer — retrying the prepare step");
@@ -9316,9 +8657,6 @@ export async function admitAttemptInput(
   if (inspection.kind === "unserializable") {
     throw new Error("the adoption input did not serialize — refusing the paid step");
   }
-  // The artifact is not the whole document: provider configuration rides beside
-  // it. Measure both against the transport BEFORE anything is charged, so an
-  // admitted input can never fail the document guard after its charge.
   const providerConfigBytes = providerConfig?.bytes ?? 0;
   const documentOverflow =
     inspection.kind === "ok" && !documentFitsTransport(inspection.bytes, providerConfigBytes);
@@ -9330,18 +8668,11 @@ export async function admitAttemptInput(
             kind: "overflow" as const,
             bytes: inspection.bytes + providerConfigBytes,
             limit: inspection.limit,
-            // The combined document is what did not fit; attribute the refusal
-            // to the provider configuration rather than the artifact's heaviest
-            // fields, which did fit on their own.
             sections: ["provider_config"],
           };
     await recordInputRefusalAtomic(deps, ref, prepared.headSha, overflow);
     return { kind: "refused", failure: inputRefusalPhaseFailure(ref, prepared.headSha, overflow) };
   }
-  // Artifact FIRST, then the decision: a crash between them leaves an artifact
-  // the next pass adopts (and records), never a decision with no bytes to run.
-  // The platform's retention window is what makes a stored key publishable: a
-  // key the sweep could already have selected is never pointed at.
   const { values: reconcile } = await getReconcileSettings(db as never);
   const written = await storeWorkflowInput(deps.env.REVIEW_INPUT_BUCKET, db, {
     attemptId: ref.attemptId,
@@ -9361,18 +8692,12 @@ export async function admitAttemptInput(
     },
   });
   if (written === "missing") {
-    // Only an attempt that owns NO handoff can reach this (a bare pipeline call;
-    // the Workflow creates the row before prepare). There is nothing to store on
-    // and nothing that could adopt the attempt.
     if ((await readAttemptHandoffByAttempt(db, ref.attemptId)) !== null) {
       throw new Error("the attempt's adoption input could not be stored — refusing the paid step");
     }
     return { kind: "admitted", prepared };
   }
   if (written === "conflict" || written === "object-missing") {
-    // Another writer stored different bytes first (adopt THEM, never ours), or
-    // the row points at bytes nobody can produce (a store fault, never a
-    // different-bytes conflict). The reader classifies both.
     const adopted = await readStoredAdmission(deps, ref, providerConfig);
     if (adopted.kind === "fault") throw new Error(adopted.detail);
     if (adopted.kind !== "artifact") throw new Error("the stored adoption input could not be adopted");
@@ -9382,10 +8707,6 @@ export async function admitAttemptInput(
   return { kind: "admitted", prepared };
 }
 
-/**
- * The attempt's stored artifact, decoded and (when a decision exists) matched
- * against its recorded digest. `null` means there is nothing durable yet.
- */
 async function readStoredAdmission(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -9444,17 +8765,9 @@ async function readStoredAdmission(
         detail: "the rebuilt adoption input does not match its admitted artifact — refusing the paid step",
       };
     }
-    // The configuration the decision was charged with is part of the decision:
-    // a replay that resolves a DIFFERENT one (or one that no longer fits) must
-    // not take a paid step.
     if (providerConfig !== null && admission.providerConfigDigest === undefined) {
-      // A legacy/unbound admission is not proof of the configuration it will be
-      // charged under. The TRANSPORT fit is checked first: a configuration that
-      // cannot fit is the same pre-charge refusal as a bound one, never a charge
-      // followed by a review-step refusal.
       if (!documentFitsTransport(bytes, providerConfig.bytes)) {
         if (await attemptChargeRecorded(deps, ref.attemptId)) {
-          // A charge raced this read: the post-charge classification is honest.
           return { kind: "config-changed", headSha: decoded.prepared.headSha };
         }
         return {
@@ -9464,8 +8777,6 @@ async function readStoredAdmission(
           sections: ["provider_config"],
         };
       }
-      // Bind the ACTUAL measured configuration first, so the charge (and every
-      // later replay) carries a real digest.
       const rebound = await rebindInputAdmission(db, {
         attemptId: ref.attemptId,
         priorProviderConfigDigest: null,
@@ -9493,8 +8804,6 @@ async function readStoredAdmission(
     if (providerConfig !== null) {
       const binding = configBindingState(admission, providerConfig);
       if (binding !== "ok") {
-        // NEITHER kind infers payment from the admission: only durable charge
-        // evidence makes the attempt "already charged".
         if (!(await attemptChargeRecorded(deps, ref.attemptId))) {
           if (binding === "overflow") {
             return {
@@ -9504,10 +8813,6 @@ async function readStoredAdmission(
               sections: ["provider_config"],
             };
           }
-          // Changed but fitting and never charged: the approved bytes still fit,
-          // so the attempt may proceed — and the decision is REBOUND to the
-          // configuration this charge will actually use. A lost rebind means a
-          // charge appeared since the read: the post-charge rule applies.
           const rebound = await rebindInputAdmission(db, {
             attemptId: ref.attemptId,
             priorProviderConfigDigest: admission.providerConfigDigest ?? null,
@@ -9519,7 +8824,6 @@ async function readStoredAdmission(
             nowMs: Date.now(),
           });
           if (rebound) return { kind: "artifact", prepared: decoded.prepared };
-          // A lost CAS is NOT proof of a charge: re-read the durable facts.
           const facts = await rereadDecisionFacts(deps, ref, providerConfig);
           if (facts.kind === "charged") {
             return { kind: "config-changed", headSha: decoded.prepared.headSha };
@@ -9544,14 +8848,9 @@ async function readStoredAdmission(
     }
     return { kind: "artifact", prepared: decoded.prepared };
   }
-  // An artifact without a decision: record the decision for THESE bytes.
   if (bytes > WORKFLOW_INPUT_MAX_BYTES) {
-    // Bytes above the platform ceiling are a deterministic refusal, not a
-    // retryable fault: nothing runs and nothing is charged.
     return { kind: "overflow", bytes, limit: WORKFLOW_INPUT_MAX_BYTES, sections: ["artifact"] };
   }
-  // This window can still precede a charge, so the ACTUAL configuration must fit
-  // BEFORE the decision (and the charge that follows it) is taken.
   if (providerConfig !== null && !documentFitsTransport(bytes, providerConfig.bytes)) {
     return { kind: "overflow", bytes: bytes + providerConfig.bytes, limit: WORKFLOW_INPUT_MAX_BYTES, sections: ["provider_config"] };
   }
@@ -9586,7 +8885,6 @@ export function configBindingState(
     : "changed";
 }
 
-/** The terminal record for a post-charge configuration change. */
 function configChangedPhaseFailure(ref: AttemptRef, headSha: string): PhaseFailure {
   const failure = phaseFailureRecord(
     {
@@ -9605,7 +8903,6 @@ function configChangedPhaseFailure(ref: AttemptRef, headSha: string): PhaseFailu
   return failure;
 }
 
-/** Record the admission once; a write that cannot prove the decision is a fault. */
 async function recordInputAdmissionOnce(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -9613,11 +8910,6 @@ async function recordInputAdmissionOnce(
   measurements: { bytes: number; limit: number },
   json: string,
   providerConfig: ProviderConfigMeasure | null,
-  /**
-   * Whether the stored shape is a MANIFEST. A legacy inline/whole-object row
-   * gets NO summary: the review callback must full-load it exactly as before,
-   * never demand a pointer or a descriptor it does not have.
-   */
   manifestStored: boolean,
 ): Promise<void> {
   const db = deps.env.DB as unknown as D1Like;
@@ -9669,11 +8961,6 @@ export function decodeWorkflowInput(
     attemptId: string;
     payload: ReviewJobPayload;
     deadlineMs: number | null;
-    /**
-     * The handoff's authoritative reviewed head. When recorded it is the
-     * identity, whatever the payload says (an event head can go stale while the
-     * checkout reviews the live one); otherwise the payload head stands.
-     */
     reviewedHeadSha?: string | null;
   },
 ): WorkflowInputSnapshot | null {
@@ -9693,9 +8980,6 @@ export function decodeWorkflowInput(
   if (typeof snapshotHead !== "string" || snapshotHead === "") return null;
   const snapshotPayload = candidate.ref.payload;
   if (typeof snapshotPayload !== "object" || snapshotPayload === null) return null;
-  // The snapshot's identity must MATCH THE AUTHORITATIVE ROW in every field
-  // collect/publish would use. A mismatch is refused here, before any host is
-  // hydrated and before anything is collected or cleaned up.
   const same = (a: unknown, b: unknown): boolean => a === b;
   if (!same(snapshotPayload.botRef?.appId, expect.payload.botRef?.appId)) return null;
   if (!same(snapshotPayload.targetId, expect.payload.targetId)) return null;
@@ -9704,11 +8988,6 @@ export function decodeWorkflowInput(
   if (!same(snapshotPayload.repo, expect.payload.repo)) return null;
   if (!same(snapshotPayload.pr_number, expect.payload.pr_number)) return null;
   if (!same(snapshotPayload.head_sha ?? null, expect.payload.head_sha ?? null)) return null;
-  // The reviewed head the prepare phase recorded on the authoritative row is
-  // the authority: a delivery whose payload head went stale still checked out
-  // (and snapshotted) the head the attempt actually reviewed. Without that
-  // record the payload head is the only identity there is, and when neither
-  // exists nothing names the commit.
   const reviewedHead = expect.reviewedHeadSha ?? null;
   if (reviewedHead !== null) {
     if (snapshotHead !== reviewedHead) return null;
@@ -9717,15 +8996,11 @@ export function decodeWorkflowInput(
   }
   if (typeof candidate.ref.deadlineMs !== "number") return null;
   if (expect.deadlineMs === null) {
-    // No authoritative deadline means the row cannot name the attempt.
     return null;
   }
   if (candidate.ref.deadlineMs !== expect.deadlineMs) {
-    // The frozen deadline is part of the attempt's identity, not a hint.
     return null;
   }
-  // The structural fields collect reads: a corrupt snapshot must be refused
-  // HERE, never discovered halfway through building a publication.
   const prepared = candidate.prepared;
   if (typeof prepared.diffText !== "string") return null;
   if (prepared.lineCommentDiffPrefix !== undefined && typeof prepared.lineCommentDiffPrefix !== "string") {
@@ -9788,14 +9063,11 @@ export async function adoptStoredResult(
   prepared: PreparedAttempt,
   options: { adoptionToken?: { owner: string; untilMs: number | null }; finalizeOnly?: boolean } = {},
 ): Promise<SettlementConclusion> {
-  // The scheduled lane CLAIMED the fence for this due instant: it is the holder.
   const adopted = await adoptPersistedResult(deps, ref, prepared, {
     liveOwnership: false,
     finalizeOnly: options.finalizeOnly,
     ...(options.adoptionToken === undefined ? {} : { adoptionToken: options.adoptionToken }),
   });
-  // The launch row is THIS adoption's own read: the fence it states, and the
-  // persisted instant it reports, come from that row — never a synthetic one.
   const { launch, unreadable } = await readLaunchFence(deps, ref.attemptId);
   if (adopted.outcome !== null) {
     const fence = settlementFenceOf(unreadable ? "unreadable" : launch);
@@ -9810,9 +9082,6 @@ export async function adoptStoredResult(
     };
   }
   if (adopted.failure !== null) {
-    // A TYPED collect/publish failure is a classification, not a transient
-    // fault: the existing settlement owns it (row, Check, claim stamp). Only an
-    // untyped fault keeps the result adoptable for a later pass.
     return await settleAttemptFailureResult(deps, ref, adopted.failure, reviewExecutionSummaryOf(prepared), {
       adoptPersisted: false,
       prepared,
@@ -9832,22 +9101,12 @@ export async function adoptStoredResult(
 /** What one settlement concluded, and the facts its boundary needs to state it. */
 export type SettlementConclusion = {
   outcome: ProcessOutcome;
-  /** The settlement published an already-persisted paid result (never a retry). */
   adopted: boolean;
-  /** The launch fence this settlement itself read (never a second decode). */
   fence: SettlementFence;
-  /**
-   * The paid result's persisted instant as the fence read it, or null when no
-   * launch row proved one. The owed diagnostic states THIS, never epoch 0.
-   */
   persistedAtMs: number | null;
-  /** The sanitized failure class, or null when nothing could be proven clean. */
   errorClass: string | null;
-  /** What the delivery discharged; `discharged: false` means work is still owed. */
   discharge: PublishDischarge;
-  /** Adoption stopped on a transient pre-journal fault: one bounded retry is owed. */
   adoptionRetryable: boolean;
-  /** THIS settlement pass inserted the failure row (never "a row exists"). */
   failureRowInserted?: boolean;
 };
 
@@ -9887,14 +9146,8 @@ export async function settleAttemptFailureResult(
   failure: PhaseFailure,
   summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt | null,
   options: {
-    /** A legacy caller that already holds the full snapshot. */
     prepared?: PreparedAttempt | null;
     adoptPersisted?: boolean;
-    /**
-     * The scheduled expiry path: the failure row + mark go through ONE guarded
-     * batch that re-proves the adoption shape (and THIS host's claim token) at
-     * write time. Normal settlement never passes this.
-     */
     expiry?: { expectedNextAttemptMs: number };
   } = {},
 ): Promise<SettlementConclusion> {
@@ -9907,15 +9160,9 @@ export async function settleAttemptFailureResult(
   const heldPrepared =
     options.prepared ??
     (summaryOrPrepared === null || "recheckPresent" in summaryOrPrepared ? null : summaryOrPrepared);
-  // The launch row is read BEFORE any failure classification: a `persisted` row
-  // means the paid result is durable, so the failure settles into collecting
-  // that result instead of into a failure row and a failed Check.
   const { launch, unreadable } = await readLaunchFence(deps, ref.attemptId);
   let fence = settlementFenceOf(unreadable ? "unreadable" : launch);
   if (fence.launch === "persisted") {
-    // A result that owns a stored input is the scheduled adoption lane's, not
-    // the generic incomplete lane's. Legacy rows (no pointer) keep the
-    // incomplete-settlement owner.
     let read: { value: ReviewInputRead } | null = null;
     try {
       read = await boundedBestEffort(
@@ -9923,23 +9170,15 @@ export async function settleAttemptFailureResult(
         500,
       );
     } catch {
-      // A rejected lookup is UNAVAILABLE: it must not escape the owed path and
-      // must never be reported as the generic lane's.
       read = null;
     }
     if (read === null) {
-      // UNAVAILABLE is not "absent": nobody observed which lane owns it.
       fence = { ...fence, owner: "unobserved" };
     } else if (read.value.kind !== "absent") {
-      // A pointer whose bytes cannot be read is still the adoption lane's row:
-      // ownership is the durable pointer, and that lane is the one that must
-      // conclude the artifact.
       fence = { ...fence, owner: "adoption-lane" };
     }
   }
   if (unreadable) {
-    // Nothing may be published, concluded or released from a fence nobody
-    // observed: the attempt stays owed, and the Workflow states it as such.
     deps.log.warn(
       {
         ...payloadIdentityFields(ref.payload),
@@ -9962,23 +9201,16 @@ export async function settleAttemptFailureResult(
   const launchJudgement = launchVerdict(launch);
   let retryable = false;
   const failureCode = failureCodeOf(failure);
-  // A coordinator preemption owns the attempt's conclusion: even a result that
-  // persisted before the fence learned it was superseded is never published.
   const preempted =
     failureCode === "review.superseded.preempted" || failureCode === "review.runner.unresponsive";
   if (
     options.adoptPersisted !== false &&
     (summary !== null || heldPrepared !== null) &&
     !preempted &&
-    // Only the paid step's own failure is adopted: `collect`/`publish` have
-    // already concluded (or are re-throwing) their own outcome, and an
-    // `unknown` failure is the workflow's "unobserved" verdict, not a paid result.
     failure.class === "failure" &&
     failure.phase === "review" &&
     launchJudgement.kind === "persisted"
   ) {
-    // Adoption genuinely needs the full snapshot, so it loads it here rather
-    // than making the tradeoff hold the bytes for a failure path.
     let prepared = heldPrepared;
     if (prepared === null) {
       try {
@@ -9993,8 +9225,6 @@ export async function settleAttemptFailureResult(
                 digest: admission.digest,
               });
       } catch {
-        // The persisted result exists but cannot be read: keep the attempt owed
-        // rather than settling a result nobody observed.
         return {
           outcome: { kind: "unknown" },
           adopted: false,
@@ -10080,8 +9310,6 @@ async function settleAttemptFailureCore(
       emitStoreFault(deps, attemptId, "attempt_settlement", "write", detail);
     }
   };
-  // Every result states which fault class it settled under: the owed diagnostic
-  // reuses that sanitized value instead of re-reading the failure text.
   const done = (outcome: ProcessOutcome): { outcome: ProcessOutcome; errorClass: string | null } => ({
     outcome,
     errorClass: sanitizedErrorClass ?? null,
@@ -10091,11 +9319,6 @@ async function settleAttemptFailureCore(
     await releaseManualRerunClaimForPayload(deps.env.DB, payload, "superseded", deps.log);
     return { outcome: { kind: "ok" }, errorClass: null };
   }
-  // The sealed credential set is read ONCE per settlement, lazily. Exact
-  // redaction runs FIRST: the shape pass rewriting a credential's prefix would
-  // destroy the verbatim match the exact pass needs. `null` means the set
-  // exists but cannot be opened — and then NOTHING derived from the raw text
-  // may be written anywhere, because nothing can be proven clean.
   let secretsMemo: Promise<string[] | null> | undefined;
   const secretsOnce = (): Promise<string[] | null> => {
     secretsMemo ??= sealedSecretValues(deps, attemptId);
@@ -10108,10 +9331,6 @@ async function settleAttemptFailureCore(
   };
   const sanitizedMessage = await sanitize(failure.message);
   if (sanitizedMessage === null) {
-    // Nothing derived from the failure can be proven clean, so only fixed text
-    // is written: the operator sees why the attempt stays unknown, and the
-    // reconciler can say the same after the window. A storage fault here never
-    // changes the outcome — unknown is already the honest answer.
     deps.log.warn(
       {
         ...payloadIdentityFields(payload),
@@ -10149,9 +9368,6 @@ async function settleAttemptFailureCore(
   }
   const sanitizedErrorClass =
     failure.errorClass === undefined ? undefined : ((await sanitize(failure.errorClass)) ?? undefined);
-  // The log sink is a durable surface too: the stage token joins the log fields
-  // ONLY as its exact-redacted self, and when nothing can be proven clean the
-  // field is omitted rather than shape-redacted on hope.
   const sanitizedLastStage =
     failure.lastStage === undefined ? undefined : ((await sanitize(failure.lastStage)) ?? undefined);
   const detail =
@@ -10174,12 +9390,6 @@ async function settleAttemptFailureCore(
     "sendAttemptPublicationId" in failure && failure.sendAttemptPublicationId !== null
       ? { publicationId: failure.sendAttemptPublicationId }
       : null;
-  // A resumed step has no in-memory settlement. Only the DETERMINISTIC input
-  // refusal and a coordinator preemption — both of which must conclude the
-  // Check they already claimed before the host settled them — re-adopt the
-  // attempt's FROZEN identity; every other failure class keeps its existing
-  // rule (an in-memory settlement or nothing), so an unrelated head-bearing
-  // failure can never adopt a Check.
   const check =
     maybeSettlement(deps, attemptId) ??
     ((code === "review.input.oversized" ||
@@ -10204,9 +9414,6 @@ async function settleAttemptFailureCore(
    */
   const recordObservation = async (): Promise<void> => {
     const observedMessage = detail;
-    // A stage token is free text the runner produced: it enters the same exact
-    // pass as everything else, and when nothing can be proven clean it is
-    // omitted entirely rather than shape-redacted and hoped for.
     const messageWithStage =
       sanitizedLastStage === undefined || sanitizedLastStage === null || sanitizedLastStage === ""
         ? observedMessage
@@ -10264,11 +9471,6 @@ async function settleAttemptFailureCore(
   let durableOutcome = false;
   let failureRowInserted: boolean | undefined;
   const usageWorkspaceId: string | undefined = ref.usageWorkspaceId;
-  /**
-   * Record the terminal failure. With the paid state observed, the failure row,
-   * the launched→failed transition and any attributable usage land in ONE batch;
-   * without it, the launch stays `launched` and only today's row is written.
-   */
   const settleFailureRecord = async (input: ReviewFailureInput): Promise<boolean> => {
     if (!paidStateObserved) {
       await deps.failureStore.record(input);
@@ -10297,27 +9499,11 @@ async function settleAttemptFailureCore(
       (await db.prepare("SELECT 1 AS present FROM review_failures WHERE id = ?").bind(attemptId).first()) !== null
     );
   };
-  /**
-   * Give this invocation the Check authority its conclusion needs. A claim made
-   * inside the attempt's frozen deadline holds a lease capped AT that instant,
-   * so past it every fenced write is refused: the settlement exchange (or, when
-   * nothing was claimed yet, the row this delivery attached) is what lets the
-   * Check carry this attempt's own category instead of waiting for a generic
-   * close. Applies to every failure class that owes a conclusion, not to the
-   * budget stop alone.
-   */
   const claimCheckForConclusion = async (): Promise<void> => {
     if (deps.checks === undefined || check === undefined || lifecycleScope === undefined || headSha === null) {
       return;
     }
     if (check.handle === null && !check.claimAttempted) {
-      // Minting over a TERMINAL generation of this attempt key would publish a
-      // SECOND, user-visible Check for work that is already concluded. The
-      // refusal is ATOMIC in the claim INSERT (`noTerminal`), so a
-      // terminalization racing this read cannot be overwritten; the read below
-      // is only the cheap early exit that skips a doomed mint. A terminal row
-      // this invocation minted comes with a handle, so the branch cannot see
-      // one.
       const key = checkKeyOf(payload, headSha);
       if (key !== null) {
         let latest: LatestCheckForKey | null;
@@ -10343,20 +9529,10 @@ async function settleAttemptFailureCore(
   };
   if (failure.class === "budget") {
     const budgetOutcome = failure.outcome;
-    // A preparation stop can land after its own claim's lease died (or before
-    // any claim at all). The Check authority comes FIRST, so the typed fact
-    // below has an exact Check to be read through; then freeze that Check's own
-    // pair and persist the fact BEFORE the live terminalization.
     await claimCheckForConclusion();
-    // The typed stop is persisted before the failure row and the Check's live
-    // conclusion: recovery reads it through the frozen pair, so a failed write
-    // must stop this settlement at that point. Only "already recorded" / "no
-    // row" continues (false); no exact association means the fact is not
-    // attributable and is not written.
     if (await establishStopAssociation(deps, attemptId, check)) {
       const recorded = await recordKnownStop(deps.env.DB, {
         attemptId,
-        // `failure.class === "budget"` fixes the code to one of this pair.
         stop: { code: code as KnownStop["code"], limitedBy: budgetOutcome.limitedBy, budgetOutcome },
         nowMs: Date.now(),
       });
@@ -10486,8 +9662,6 @@ async function settleAttemptFailureCore(
     });
     return done({ kind: "unknown" });
   }
-  // Halt codes are deliberate stops, not incidents: an error-level line would
-  // let the Cloudflare error-log Issue collector open a new alert per preemption.
   const logSettlement = (REVIEW_HALT_CODES as readonly string[]).includes(code)
     ? deps.log.warn
     : deps.log.error;
@@ -10521,16 +9695,11 @@ async function settleAttemptFailureCore(
     failure.rateLimited === "secondary" ? `${GITHUB_RATE_LIMIT_PREFIX}${detail}` : detail;
   try {
     if (expiry !== undefined) {
-      // The scheduled expiry path: the row and the mark land only if the
-      // adoption shape AND this host's claim token still hold at INSERT time.
       const nowMs = Date.now();
       const landed = await landAdoptionExpiryFailure(deps.env.DB, {
         attemptId,
         nowMs,
         expectedNextAttemptMs: expiry.expectedNextAttemptMs,
-        // The launch transition rides the SAME guarded batch as the row it
-        // stands for; its own `changes() = 1` reads the mark, which already
-        // proves the INSERT landed, so a losing guard transitions nothing.
         ...(paidStateObserved
           ? {
               launchFailed: recordReviewFailureStatement(deps.env.DB as unknown as D1Like, attemptId, nowMs, {
@@ -10566,10 +9735,7 @@ async function settleAttemptFailureCore(
       durableOutcome = landed.inserted;
       failureRowInserted = landed.inserted;
       if (!landed.inserted) {
-        // A pre-existing row may still owe its idempotent refund; a row that
-        // never landed has no settled code and the lookup is a no-op.
         await refundRecordedPlatformFault(deps, attemptId);
-        // The guard lost: no failure effect, no Check conclusion, no release.
         return { outcome: { kind: "unknown" }, errorClass: sanitizedErrorClass ?? null, failureRowInserted: false };
       }
     } else {
@@ -10624,8 +9790,6 @@ async function settleAttemptFailureCore(
   if (durableOutcome) {
     await refundRecordedPlatformFault(deps, attemptId);
   }
-  // The Check carries the PUBLISHABLE half — phase, stage, class, attempt —
-  // never the runner-controlled message body the row keeps for the operator.
   const failureDetail =
     code === "review.internal.unclassified"
       ? internalFailureCheckText({
@@ -10640,19 +9804,12 @@ async function settleAttemptFailureCore(
   if (sendAttempt !== null) {
     await check?.terminalize(sendAttempt.publicationId, "publication-unknown", undefined, undefined, failureDetail);
   } else if (code === "review.superseded.preempted") {
-    // Not a fault: the newer commit's review takes over, so the Check reads as
-    // an author-friendly neutral supersession naming that commit.
     await check?.terminalize(null, "preempted", undefined, undefined, undefined, {
       supersededByHeadSha: "supersededByHeadSha" in failure ? (failure.supersededByHeadSha ?? null) : null,
     });
   } else if (code === "review.input.oversized") {
-    // Its own category: a deterministic input refusal is neither an
-    // infrastructure fault nor a publication loss, and the approved sentence
-    // carries no measurement.
     await check?.terminalize(null, "input-refused");
   } else if (code === "review.runner.unresponsive") {
-    // A watchdog stop is an infrastructure failure, not a supersession; the
-    // author-facing Check carries the approved runner-unresponsive sentence.
     await check?.terminalize(null, "pre-publication-failure", undefined, undefined, summary);
   } else {
     await check?.terminalize(null, "pre-publication-failure", undefined, undefined, failureDetail);
@@ -10664,7 +9821,6 @@ async function settleAttemptFailureCore(
       await putAbandonClaim(
         deps.env.IDEMPOTENCY_KV,
         kvClaimKey(payload, payload.head_sha!),
-        // A preemption is a supersession, not a failed delivery of this head.
         code === "review.superseded.preempted" ? IDEM_SUPERSEDED : IDEM_FAILED,
         IDEMPOTENCY_SECONDS,
       );
@@ -10713,26 +9869,11 @@ export type CleanupInput = {
    * owner may still be active there.
    */
   stopPaidChild?: boolean;
-  /**
-   * The recovery lane's FINAL observation, or an explicit `null` when it
-   * answered nothing. Teardown records its state; it never probes a container
-   * it is about to destroy.
-   */
   observation?: SandboxTeardownObservation | null;
-  /** Why the observation lane stopped; "none" when no observation existed. */
   stopReason?: SandboxStopReason;
-  /** The durable settled-cleanup lease may resume a no-paid teardown it started. */
   settledCleanup?: boolean;
 };
 
-/**
- * Whether a terminal launch can be retired at teardown: its state is
- * `persisted` or `failed` (an unsettled `launched` row keeps its authority) and
- * no consumer can still read its sealed gate set — no owed Check, no open
- * settlement handoff, and no pending refusal/recheck duty (the sweep's
- * retention predicate without its 24h window). A missing handoff row is
- * settled/none and does not block.
- */
 async function launchRetirable(db: D1Database, attemptId: string): Promise<boolean> {
   const row = await db
     .prepare(
@@ -10809,33 +9950,16 @@ export async function cleanupAttempt(
 ): Promise<CleanupOutcome> {
   const { payload, attemptId, inflight } = ref;
   const sandboxId = attemptSandboxId(attemptId);
-  // The stored input (the attempt's full private bytes) is released HERE, before
-  // any teardown work and guarded only by the row's own finality: a teardown
-  // that faults or is retried must never keep private input alive. A row whose
-  // settlement is still open keeps its input for the lane that may collect it.
   try {
     await releaseReviewInput(deps.env.REVIEW_INPUT_BUCKET, deps.env.DB, attemptId);
   } catch (err) {
-    // A FINAL row that still names input is the release duty's
-    // (`releaseFinalInputs`): a still-pointed object is never the orphan sweep's.
     deps.log.warn(
       { ...payloadIdentityFields(payload), attempt_id: attemptId },
       `review input release failed (the final-input release duty retries it on the next pass): ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  // A snapshot-less settled row has no recorded level; its log fields then
-  // carry the payload identity alone.
   const fields = ref.level === undefined ? undefined : attemptFields(payload, ref.level, attemptId, input.headSha ?? null);
   const baseFields: ConsumerLogFields | undefined = undefined;
-  // Financial terminal cleanup: a retry whose policy is exhausted, or one that
-  // exits before `prepareAttempt` runs, must not leave this attempt's Credits
-  // reserved until the sweep's TTL. Only THIS attempt's token is named, and
-  // `releaseCreditAuthorization` flips only an `active` hold — so a consumed
-  // reservation, or another attempt's, is never touched. A failure here never
-  // changes the cleanup outcome: the sweep is the fallback. The commercial
-  // shape is the only one that owns billing rows, so self-hosted (and an
-  // undeclared shape) returns before touching them — the same classification
-  // the preflight uses.
   if (deps.env.DEPLOYMENT_MODE === "saas") {
     try {
       await releaseCreditAuthorization(deps.env.DB, `usage-attempt:${attemptId}`);
@@ -10898,10 +10022,6 @@ export async function cleanupAttempt(
     (observation === null ? "none" : observation.state === "exited" ? "exited" : "unavailable");
   const processState = observation?.state ?? "unavailable";
   const observationComplete = observation?.complete === true;
-  // A stop is proven by an EXITED process, or by an observation window that is
-  // exhausted: `lost` needs this invocation's explicit stop intent, and a
-  // deadline spent without an answer proves the window, not the process state.
-  // `unavailable` alone is never a stop (ADR sandbox-observation).
   const stopProven =
     observation?.state === "exited" ||
     (input.stopPaidChild === true && (stopReason === "lost" || stopReason === "deadline_exhausted"));
@@ -10917,11 +10037,6 @@ export async function cleanupAttempt(
       `sandbox stop unproven: the final observation is ${processState} (${stopReason}) — capacity held, nothing released`,
     );
   } else if (input.stopPaidChild === true && containerMayExist) {
-    // The originating invocation's lost paid reply is not evidence the child
-    // stopped, so no retention proof authorises a marked destroy. The attempt's
-    // own container is the one that may still run its uncollectable child: a
-    // plain destroy is the stop proof, and capacity moves only once it
-    // resolves.
     try {
       const sandbox = await reviewAttemptSandbox(deps, attemptId);
       await sandbox.destroy();
@@ -10989,13 +10104,6 @@ export async function cleanupAttempt(
       emitStoreFault(deps, attemptId, "inflight", "write", detail);
     }
   }
-  // A terminal paid launch retires its authority and drops the sealed gate
-  // set here, at teardown time, instead of leaving both to the retention sweep.
-  // Only a PROVEN stop retires: an unproven teardown must not write
-  // `revoked_ms` (capacity stays held), and only once no consumer can still
-  // read the sealed set (no owed Check, open handoff, or refusal/recheck
-  // duty). An unsettled `launched` row is deliberately untouched: its paid
-  // child may still need the launch's authority.
   if ((launchState?.state === "persisted" || launchState?.state === "failed") && !containerUnproven) {
     await retireTerminalLaunchIfSafe(deps.env.DB, attemptId, {
       fields: { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },

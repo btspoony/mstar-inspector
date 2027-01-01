@@ -10,7 +10,6 @@ type PreemptMode = Extract<PreemptOutcome, { kind: "preempted" }>["mode"];
 /** Why the coordinator stopped this attempt: a newer generation, or a silent runner. */
 export type PreemptReason = "generation" | "watchdog";
 
-/** `reason` → the failure code its row carries: supersession is a halt, a watchdog stop an incident. */
 const PREEMPT_CODE = {
   generation: "review.superseded.preempted",
   watchdog: "review.runner.unresponsive",
@@ -62,7 +61,6 @@ export async function preemptAttempt(
   return { kind: "stopped-unusable", mode: outcome.mode, exitCode: outcome.exitCode };
 }
 
-/** Live-tail warn. The event names and reasons are typed members of `ConsumerLogFields`. */
 function preemptWarn(
   log: ProcessDeps["log"],
   payload: ReviewJobPayload,

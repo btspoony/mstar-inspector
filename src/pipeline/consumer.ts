@@ -255,13 +255,6 @@ export const defaultConsumerLog: ConsumerLog = {
   error: (fields, msg) => writeWorkerLog("error", fields, msg),
 };
 
-/**
- * One delivery invocation's diagnostic writes are submitted after the previous
- * one, so each fact keeps the writer's timestamp/id order. Nothing awaits the
- * chain: a slow or blocked store never spends the review's deadline or delays
- * settlement. The queue belongs to the invocation's deps, never to the isolate.
- */
-/** A delivery's facts are stamped strictly after the queue message that caused them. */
 type DeliveryDeps = ProcessDeps & { eventFloorMs?: number };
 
 function withQueueFloor(deps: ProcessDeps, queueTsMs: number | null): DeliveryDeps {
@@ -275,8 +268,6 @@ function queueAttemptEvents(
   events: readonly AttemptEventInput[],
   opts?: { backfillDeliveryKey?: boolean },
 ): void {
-  // The fact's time is fixed here, at submission, not when the queue reaches it;
-  // a queue-derived fact is never older than its message's enqueue instant.
   const floorMs = (deps as DeliveryDeps).eventFloorMs ?? 0;
   const submittedAt = Math.max(Date.now(), floorMs);
   const stamped = events.map((event) =>
@@ -287,10 +278,6 @@ function queueAttemptEvents(
   deps.background?.waitUntil(settled);
 }
 
-/**
- * One cataloged consumer event. `appendAttemptEvents` never throws, so a fault
- * can never change the delivery; the write is fire-and-forget by design.
- */
 function emitConsumerEvent(
   deps: ProcessDeps,
   event: AttemptEventName,
@@ -313,11 +300,6 @@ function emitConsumerEvent(
   ]);
 }
 
-/**
- * A reader's fallback is a durable fact. The reader's `warn` callback is
- * synchronous, so this write is fire-and-forget: a fault is swallowed by the
- * store and can never change the read or the delivery.
- */
 function emitSettingsDegraded(
   deps: ProcessDeps,
   payload: ReviewJobPayload,
@@ -535,8 +517,6 @@ async function handleGuardHeld(
         });
       });
     }
-    // A manual rerun dropped as a benign duplicate still owns the active claim
-    // `handleReviewJob` took; release it before the ACK (no-op for other triggers).
     await releaseManualRerunClaimForPayload(deps.env.DB, message.body, "superseded", deps.log);
     message.ack();
     queueAttemptEvents(deps, [
@@ -806,10 +786,6 @@ function assertAppConfigComplete(
   }
   const availableProviders = new Set<string>();
   for (const [provider, keys] of Object.entries(appCfg.keys)) {
-    // A stored row is usable when it is a current builtin OR one of the
-    // product ids the builtin tier retired (its key is transported under the
-    // mapped omp id). Both faces enter the set so a stored chain resolves by
-    // its stored id and an upstream-id chain resolves by the runtime id.
     if (
       (providerEnvName(provider) !== undefined || Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, provider)) &&
       keys.some((key) => key.trim() !== "")
@@ -868,17 +844,6 @@ async function newerCommitHasJob(
   fields: ConsumerLogFields,
 ): Promise<boolean> {
   if (!headSha) return false;
-  // The claim belongs to ANOTHER commit's delivery, so it carries no rerun
-  // dimension of ours — `kvClaimKey(payload, headSha)` would append this
-  // delivery's `:rerun:{id}` and never find it. The plain key is only the fast
-  // path: a newer head whose job arrived via check_run.rerequested claims
-  // under `{idemKey}:rerun:{rerequested run id}` — the CONCLUDED run it was
-  // asked to rerun, kept only on the attempt's `attempt_key` suffix — so the
-  // D1 probe below supplies that leg instead. A bare nonterminal
-  // `review_checks` row is NOT job proof on its own — a refused delivery
-  // (quota / entitlement) attaches a check at beforeEnqueue yet never
-  // enqueues — so the row must be corroborated: a `check_run` row by its
-  // rerun KV claim, any other row by the plain claim already missed above.
   const idempotencyKey: IdempotencyKey = {
     installation_id: payload.installation_id,
     owner: payload.owner,
@@ -1197,17 +1162,12 @@ export async function priorAttemptStopEvidence(
     return "unavailable";
   }
   if (activation === null) return "unavailable";
-  // A persisted result is the strongest stop proof: the outcome is already durable in D1, so
-  // whatever its container still reports it can no longer change what was reviewed. The canonical
-  // teardown destroys AND fences a marker-proved container; a refused or unknown destroy is
-  // best-effort, and the revocation below is what releases the PR either way.
   if (activation.persisted) {
     if (activation.sandboxId !== null) {
       try {
         const sandbox = await getSandbox(binding, activation.sandboxId);
         await discardReviewAttempt(sandbox, attemptId, { kind: "retained" });
       } catch {
-        // The result is durable; a container that refuses to be observed cannot retract it.
       }
     }
     try {
@@ -1274,16 +1234,6 @@ const HALT_SETTLEMENT = {
   { code: FailureCode; cause: string; checkReason: string; event: string; why: string; line: string }
 >;
 
-/**
- * The halt row's durable identity: the target + comment id when the delivery
- * is a bot mention, otherwise the delivery key. A mention's webhook copy and
- * its outbox resend disagree on `deliveryKeyOf` — the claim's `payload_json`
- * is saved after `targetId` is resolved but before the webhook attaches a
- * delivery id — so keying on the comment id is what keeps both copies on ONE
- * row. The `targetId` stays in the key because two Apps may serve one
- * repository: the same comment id then names a DIFFERENT delivery per target,
- * and each needs its own row.
- */
 function haltRowIdentity(payload: ReviewJobPayload): string {
   return payload.comment_id !== undefined
     ? `comment:${payload.targetId}:${payload.comment_id}`
@@ -1746,11 +1696,6 @@ async function processMessage(
   // This invocation's entry instant is the delivery's claim and the attempt's
   // cap origin: see docs/specs/architecture/review-budget.md.
   const roundStartedAt = Date.now();
-  // The delivery key and the recorded attempt id are learned inside the try, so
-  // a DB fault or a legacy payload still flows through the structured failure
-  // channel. A redelivery of this message finds the row its predecessor wrote
-  // and replays the SAME attempt id, so an interrupted handoff can never mint a
-  // second attempt that could pay twice.
   let deliveryKey = "";
   let attemptId: string = crypto.randomUUID();
   let sandboxId = attemptSandboxId(attemptId);
@@ -1761,13 +1706,9 @@ async function processMessage(
   let checkClaimSha: string | null = null;
   let handedOff = false;
   let handoffRecorded = false;
-  // A thrown event names an attempt only once a handoff established the owner;
-  // before that the delivery key is the only correlation.
   let attemptOwnerEstablished = false;
   let guardHeldOutcome = false;
   let checkBudgets: CheckBudgets | null = null;
-  // One final-outcome fact per return site, with that site's own reason. A
-  // throw leaves the delivery unsettled and writes no finished event.
   const finish = (
     outcome: ProcessOutcome,
     reason: string,
@@ -2024,10 +1965,6 @@ async function processMessage(
       admissionOpts.workspaceCushion = cushion.cushion;
     }
     let admission = await acquireInflight(deps.env.DB, inflightKey, admissionOpts);
-    // One clock sample decides the probe AND its re-acquire: a deadline that
-    // passes while the initial admission is in flight must not authorize the
-    // probe and then fail the same delivery's takeover against the earlier
-    // instant.
     const probeNowMs = Date.now();
     const staleGenerationRefusal =
       !admission.ok &&
@@ -2208,9 +2145,6 @@ async function processMessage(
         let earlyReviewed = earlyDone;
         if (!earlyReviewed) {
           try {
-            // A manual rerun dedupes on its own request id: redelivery of THIS
-            // rerun ACKs, while a new request id proceeds to Round N+1 even when
-            // the head already has an automatic or earlier manual review row.
             earlyReviewed =
               payload.rerun_request_id !== undefined
                 ? (await deps.store.findByRerunRequestId(payload.rerun_request_id)) !== null
@@ -2248,15 +2182,6 @@ async function processMessage(
         }
         if (earlyReviewed) {
           const live = await liveHead();
-          // §7.1: an explicit request continues to the checkout so its exact
-          // publication/proof/apply decision runs first. That continuation is
-          // only useful for a publication: a mention may retry one, and a
-          // rerequest continues only when a publication journal is found at
-          // this head. Otherwise the commit is genuinely already reviewed and
-          // the new Check settles skipped without paying for a checkout.
-          // An unreadable journal is NOT "no journal": an explicit rerequest
-          // must continue to the checkout, where the exact lookup runs again
-          // (and a fault there retries) instead of acking the request away.
           const publicationOwed =
             isExplicitTrigger(payload) &&
             (payload.triggered_by === "issue_comment" || earlyJournal !== null || earlyJournalFault);
@@ -2270,9 +2195,6 @@ async function processMessage(
         if (earlyJournal !== null) {
           const live = await liveHead();
           if (live === null || live === earlyHeadSha) {
-            // §7.1: an explicit mention continues to the checkout-keyed handoff
-            // so its re-arm uses the authoritative head and a real Check; the
-            // same publication still blocks a second paid review there.
             if (!isExplicitTrigger(payload)) {
               deps.log.info(
                 earlyFields,
@@ -2333,9 +2255,6 @@ async function processMessage(
       );
       return finish({ kind: "routed" }, "handoff_owned_elsewhere", handoff.attemptId);
     }
-    // The one write that binds this delivery's pre-admission rows to the
-    // attempt (spec § Correlation): without the option they never join the
-    // attempt's budget or read.
     queueAttemptEvents(
       deps,
       [

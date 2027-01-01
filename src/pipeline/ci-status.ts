@@ -77,7 +77,6 @@ export function isSelfCheckRun(run: CheckRunLike, githubAppId?: number): boolean
   return typeof appId !== "number" || appId === githubAppId;
 }
 
-/** Combined commit status fallback classification, used only when no check runs exist. */
 function classifyCombinedStatus(state: unknown): CiStatus {
   if (state === "failure" || state === "error") return "failing";
   if (state === "pending") return "pending";

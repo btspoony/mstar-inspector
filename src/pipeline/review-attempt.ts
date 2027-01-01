@@ -249,7 +249,6 @@ export type AttemptActivation = {
   sandboxId: string | null;
   activated: boolean;
   revoked: boolean;
-  /** The attempt's result is durable in D1; no container state can change it. */
   persisted: boolean;
 };
 
@@ -332,21 +331,8 @@ export async function markAttemptRevoked(db: D1Like, attemptId: string, nowMs: n
  * evidence; the outcome is `unknown` — neither a failure nor a success.
  */
 export class AttemptUnknownError extends Error {
-  /**
-   * Optional teardown evidence the throw site itself observed. Own serializable
-   * properties so a rebuilt error still carries them; absent for the throw
-   * sites that never probed the process.
-   */
   readonly observation?: SandboxTeardownObservation | null;
   readonly stopReason?: SandboxStopReason;
-  /**
-   * The operator-facing code the throw site knows to be true — never inferred
-   * from the phase or the message later.
-   *
-   * `cause` is the bounded evidence the sandbox boundary handed back for an
-   * unobservable paid step (error name, message, elapsed time). It is evidence
-   * only: nothing classifies on it, and the settlement branch never reads it.
-   */
   constructor(
     message: string,
     readonly code: FailureCode,
@@ -503,13 +489,6 @@ SET state = 'launched', launched_at_ms = ?
 WHERE attempt_id = ? AND state = 'provisioned'
 `;
 
-/**
- * The launch-time DECISION fence: the paid step may start only while the
- * attempt's admission still binds EXACTLY the runner configuration this
- * callback measured, and no no-charge refusal has replaced it. A competing
- * callback that rebound or charged a different configuration wins the race at
- * this statement, so a stale runner never executes.
- */
 const CLAIM_LAUNCH_DECISION_SQL = `
 UPDATE review_launches
 SET state = 'launched', launched_at_ms = ?
@@ -525,10 +504,6 @@ WHERE attempt_id = ? AND state = 'provisioned'
 export class ConfigDecisionMovedError extends Error {
   constructor(
     attemptId: string,
-    /**
-     * Whether a usage row for THIS attempt proved the charge before the decision
-     * moved. Public wording must never claim a charge that is not durable.
-     */
     readonly charged: boolean,
   ) {
     super(`attempt ${attemptId}: the provider configuration decision moved before the paid step — refusing to launch`);
@@ -536,7 +511,6 @@ export class ConfigDecisionMovedError extends Error {
   }
 }
 
-/** Whether the handoff still binds this exact configuration (and no refusal). */
 async function decisionStillHolds(
   db: D1Like,
   attemptId: string,
@@ -847,14 +821,6 @@ export async function claimReviewAttempt(
   return written.meta.changes === 1 ? "claimed" : "already-claimed";
 }
 
-/**
- * Whether this attempt's D1 row entitles a caller to provision its container.
- *
- * The row IS the authority to start (D1): only `provisioned` with no launch and
- * no revocation proves that nothing paid can be lost, so a stopped or
- * undeclared slot may be started again. Every other state refuses — and a
- * revoked row is refused as `retired`, because no retry can ever help.
- */
 async function readProvisionGate(
   db: D1Like,
   attemptId: string,
@@ -912,11 +878,6 @@ export async function claimReviewLaunch(
   db: D1Like,
   attemptId: string,
   nowMs: number,
-  /**
-   * The exact provider configuration this callback measured. When given, the
-   * claim is a CAS on the durable admission binding: a competing callback that
-   * rebound or charged another configuration makes this launch lose.
-   */
   decision?: { providerConfigDigest: string },
 ): Promise<LaunchClaim> {
   const written =
@@ -1270,8 +1231,6 @@ function decodeExecution(attemptId: string, json: string): ReviewAttemptExecutio
     typeof stored.omitted_findings === "number" && Number.isInteger(stored.omitted_findings) && stored.omitted_findings > 0
       ? stored.omitted_findings
       : undefined;
-  // A half-valid persisted observation is dropped whole, and a valid one is
-  // re-projected: only teardown facts may come back out of durable state.
   const observation = isSandboxTeardownObservation(stored.observation)
     ? sandboxTeardownObservation(stored.observation)
     : undefined;
@@ -1297,15 +1256,8 @@ export type AttemptLog = {
   warn(fields: AttemptLogFields, msg?: string): void;
 };
 
-/**
- * Buffer one diagnostic fact for the attempt. Purely synchronous: the paid
- * step never waits for persistence, and every string must already be redacted
- * because the drained batch crosses the Workflow step boundary without the
- * exact secret values.
- */
 const DOCUMENT_READ_DETAIL_MAX_CHARS = 500;
 
-/** One bounded, redacted detail: exact secrets first, then the shape pass. */
 function documentReadDetail(text: string, secretValues: readonly string[]): string {
   return redactExactSecrets(redactSecrets(text), secretValues).slice(0, DOCUMENT_READ_DETAIL_MAX_CHARS);
 }
@@ -1356,7 +1308,6 @@ function bufferAttemptEvent(
       { ...event, attempt_id: attemptId, workflow_instance: attemptId },
     ]);
   } catch {
-    // A diagnostic must never change the paid result.
   }
 }
 
@@ -1390,18 +1341,7 @@ export type ReviewAttemptExecution = {
   recheck: RecheckRead | null;
   report: ReportDoc | null;
   appliedProvider: string | null;
-  /**
-   * The recovered process's FINAL observation, when recovery produced one.
-   * Teardown reads it from here instead of probing a destroyed container; it
-   * is the nonce-free teardown projection, so the launch comparison value
-   * never becomes durable result data.
-   */
   observation?: SandboxTeardownObservation;
-  /**
-   * Findings the RECOVERY cap dropped before the result crossed the step
-   * boundary. Absent (the normal path) means no pre-collection omission; the
-   * collect path's own cap reports its own count beside this one.
-   */
   omitted_findings?: number;
 };
 
@@ -1429,7 +1369,6 @@ export class RoundBudgetSpent extends Error {
  * then ack.
  */
 export class BudgetExhaustedError extends Error {
-  /** Optional teardown evidence: a recovered exit proves the process stopped. */
   readonly observation?: SandboxTeardownObservation | null;
   readonly stopReason?: SandboxStopReason;
   constructor(
@@ -1622,7 +1561,6 @@ export type RecheckRead = {
 export type RecheckExpectation = {
   headSha: string;
   rowIds: ReadonlySet<string>;
-  /** Present for a legacy full-load admission; absent for a summary admission. */
   full: RecheckInput | null;
 };
 
@@ -1673,7 +1611,6 @@ export async function readRecheckDoc(
             effectiveFull = { ...effectiveFull, evidence: [...effectiveFull.evidence, ...headSlices] };
           }
         } catch {
-          // Malformed catalog fails closed: validate against Worker diff slices only.
         }
       }
       const gate =
@@ -2060,8 +1997,6 @@ async function readReportDoc(
 const HARNESS_ROOT = "/opt/mstar-harness";
 const OMP_AGENT_DIR = "/opt/omp-agent";
 export const LLM_PROXY_CA_CERT_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
-/** Capability tokens outlive the attempt deadline briefly so a request already
- * in flight at the cutoff is not cut off by clock skew. */
 const CAPABILITY_EXPIRY_SKEW_MS = 60_000;
 
 /**
@@ -2178,9 +2113,6 @@ function buildRunnerEnv(
   const runnerEnv: Record<string, string> = {
     HARNESS_PLUGIN_ROOT: HARNESS_ROOT,
     PI_CODING_AGENT_DIR: OMP_AGENT_DIR,
-    // The paid exec is the only place the runner can learn its attempt id;
-    // its structured stderr lines carry it on the Worker's sanitized
-    // stderr → Workers Logs forwarding path.
     MSTAR_ATTEMPT_ID: attemptId,
   };
   if (opts?.aliasModelChain !== undefined) {
@@ -2199,9 +2131,6 @@ function buildRunnerEnv(
   return runnerEnv;
 }
 
-/** The provider ids a capability payload carries: the same keys the direct
- * key pool would have used (runtime id for builtin, provider id for custom),
- * minus the legacy providers the proxy refused to expose. */
 function capabilityCredentialProviderIds(
   appCfg: RunnerAppConfig,
   customProviders: readonly CustomProviderConsumerConfig[] | undefined,
@@ -2244,7 +2173,6 @@ export type LegacyLaneSkipReason =
   | "invalid_base_url"
   | "credential_envelope_auth";
 
-/** Every wire api the proxy's endpoint matcher accepts. */
 const CAPABILITY_SUPPORTED_APIS: Readonly<Record<string, true>> = {
   "anthropic-messages": true,
   "openai-completions": true,
@@ -2254,7 +2182,6 @@ const CAPABILITY_SUPPORTED_APIS: Readonly<Record<string, true>> = {
   "google-generative-ai": true,
 };
 
-/** Api enum omp's models.yml schema accepts in a provider/model `api:` field. */
 const OMP_MODELS_YML_APIS: Readonly<Record<string, true>> = {
   "openai-completions": true,
   "openai-responses": true,
@@ -2280,7 +2207,6 @@ type BuiltinProxyProvider =
   | { id: string; api: string; models: Array<{ id: string; api: string }> }
   | { id: string; wideScope: true; modelIds: string[] };
 
-/** Describe a bundled omp provider block for proxy-mode models.yml. */
 function builtinProxyProvider(
   runtimeId: string,
   usable: ReadonlyArray<{ api: string; baseUrl: string; models: readonly string[] }>,
@@ -2298,8 +2224,6 @@ function builtinProxyProvider(
       models: [...modelsById].map(([id, api]) => ({ id, api })),
     };
   }
-  // why: the provider's internal api is outside omp's models.yml enum, so a
-  // models-less wide-scope block plus modelOverrides is the only valid shape.
   return {
     id: runtimeId,
     wideScope: true,
@@ -2340,8 +2264,6 @@ function usableLegacyLanes(
   );
 }
 
-/** Why a legacy builtin provider cannot ride the LLM proxy, or undefined when
- * every lane it declares is supported. */
 function legacyLaneSkipReason(
   runtimeId: string,
   lanes: readonly LegacyLane[],
@@ -2395,8 +2317,6 @@ export function proxySupportRefusal(
   return null;
 }
 
-/** Fail closed when the App's model chain or a role override names a legacy
- * provider the proxy refused to expose, naming the provider and the refusal reason. */
 function assertCapabilityChainSupported(
   appCfg: RunnerAppConfig,
   customProviders: readonly CustomProviderConsumerConfig[] | undefined,
@@ -2434,8 +2354,6 @@ type FallbackConfigReader = {
   getCustomProvidersForConsumer(botId: string): Promise<CustomProviderConsumerConfig[]>;
 };
 
-/** Read one bot's non-secret config for the fallback plan; null on read error
- * or an empty model chain (never logs key material). */
 async function readFallbackBotConfig(
   configStore: FallbackConfigReader,
   botId: string,
@@ -2452,7 +2370,6 @@ async function readFallbackBotConfig(
   }
 }
 
-/** Freeze one eligible bot's config: key ids in pool order, no plaintext keys. */
 async function freezeFallbackBot(
   bot: ChainBot,
   config: FallbackBotConfigRead,
@@ -2529,7 +2446,6 @@ function canonicalModelsMeta(
   return out;
 }
 
-/** Deterministic JSON for the bots array: fixed field order, sorted keys. */
 function canonicalFallbackPlanJson(bots: readonly FallbackPlanBot[]): string {
   return JSON.stringify(
     bots.map((bot) => {
@@ -2708,7 +2624,6 @@ function aliasChainForBot(
   return selectors;
 }
 
-/** Strip query and fragment so secret-bearing URL parts never reach runner input. */
 function stripUrlQueryAndFragment(raw: string): string {
   const query = raw.indexOf("?");
   const fragment = raw.indexOf("#");
@@ -2889,7 +2804,6 @@ export function buildAliasPlan(plan: FallbackPlan): AliasPlan {
   };
 }
 
-/** Freeze the per-lane upstream table the DO proxy will allow for one attempt. */
 function buildCapabilityProviders(
   appCfg: RunnerAppConfig,
   customProviders: readonly CustomProviderConsumerConfig[] | undefined,
@@ -3111,9 +3025,6 @@ async function buildRunnerCredentials(
     };
   }
   const emit = log !== undefined && fields !== undefined;
-  // Own-key-only dictionary: a declarable custom id may be `constructor`, and a
-  // plain object would resolve that to Object.prototype.constructor instead of
-  // this App's pool. (F-002)
   const pools: CredentialPools = Object.create(null) as CredentialPools;
   const keyValues: string[] = [];
   let appKeys = 0;
@@ -3124,8 +3035,6 @@ async function buildRunnerCredentials(
   ): Promise<number> => {
     const keys = rawKeys.filter((key) => key.trim() !== "");
     if (keys.length === 0) return 0;
-    // Two stored ids can canonicalize to one runtime id: their pools merge
-    // rather than overwrite.
     (pools[provider] ??= []).push(...keys);
     keyValues.push(...keys);
     if (emit) {
@@ -3149,8 +3058,6 @@ async function buildRunnerCredentials(
     return keys.length;
   };
   for (const [provider, keys] of Object.entries(appCfg.keys)) {
-    // Admitted: a current builtin or a product id the builtin tier retired.
-    // Anything else is an arbitrary id and stays out of the builtin pools.
     if (providerEnvName(provider) === undefined && !Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, provider)) {
       if (emit) {
         log.warn(
@@ -3169,8 +3076,6 @@ async function buildRunnerCredentials(
     appKeys += await addPool(runtimeProviderId(provider), keys, "app");
   }
   for (const decl of customProviders ?? []) {
-    // A declaration's pool stays under its own id: its models.yml provider is
-    // that id, and rewriting it would smuggle a custom id into a builtin pool.
     if ((await addPool(decl.provider_id, decl.api_keys, "custom")) === 0 && emit) {
       log.warn(
         { ...fields, provider: decl.provider_id, key_source: "custom" },
@@ -3192,8 +3097,6 @@ async function buildRunnerCredentials(
       `per-App credential payload: ${appKeys} provider key(s) from App config, ${customCount} custom` +
         `${chainConfigured ? ", model chain from App config" : ""}`,
     );
-    // The catalog says BOOLEAN: whether a chain is configured. The selector
-    // itself is user-controlled text and never belongs in this diagnostic.
     bufferAttemptEvent(attemptId, {
       source: "workflow",
       event: "workflow_credentials_assembled",
@@ -3222,15 +3125,6 @@ const RUNNER_EXEC_ENV_PASSTHROUGH_NAMES: readonly string[] = [
   "SSL_CERT_FILE",
 ];
 
-/**
- * The ACTUAL secret values one review session carried (SEC-01 exact-value
- * defense): every provider key the credential payload transported — the values
- * a prompt-injected model could echo verbatim — plus the installation token
- * minted for the session. `redactExactSecrets` removes them even when they
- * evade every shape pattern. The key list is the SAME resolution the runner
- * exec used (no re-resolution split-brain). The exec env adds nothing here: it
- * carries only the names in `RUNNER_EXEC_ENV_PASSTHROUGH_NAMES`.
- */
 function sessionSecretValues(runnerEnv: Record<string, string>, keyValues: readonly string[], token: string): string[] {
   const values: string[] = [token, ...keyValues];
   for (const [name, value] of Object.entries(runnerEnv)) {
@@ -3320,12 +3214,6 @@ function lostReplyCause(read: { kind: string; cause?: string }): string {
   return read.cause === undefined ? "" : ` — ${read.cause}`;
 }
 
-/**
- * Run one marker-guarded command and hand back the RAW outcome. The three
- * callers below map the same closed set differently because the D1 row gives
- * each of them a different entitlement (prepare: nothing paid; review entry:
- * nothing paid yet; paid exec: row `launched`).
- */
 async function markedCommand(
   sandbox: ReviewSandbox,
   marker: string,
@@ -3420,7 +3308,6 @@ async function runPaidCommand(
   }
 }
 
-/** How long one observation lane waits between probes; the attempt deadline still ends it. */
 const RECOVERY_POLL_MS = 500;
 
 function pause(ms: number): Promise<void> {
@@ -3429,15 +3316,12 @@ function pause(ms: number): Promise<void> {
   return promise;
 }
 
-/** What the paid step hands on; a recovered result also reports what it omitted. */
 type PaidRun = {
   stdout: string;
   stderr: string;
   exitCode: number;
   omittedFindings?: number;
-  /** This run was reconstructed from process evidence, not a live reply. */
   recovered?: true;
-  /** That process's FINAL observation; teardown's input, never a fresh probe. */
   observation?: SandboxObservation;
 };
 
@@ -3446,9 +3330,7 @@ type PaidRecovery =
   | {
       kind: "unknown";
       cause: string;
-      /** The last observation the lane reached, or null when it never answered. */
       observation: SandboxTeardownObservation | null;
-      /** Why the lane stopped: the teardown input's own account. */
       reason: SandboxStopReason;
     };
 
@@ -3458,20 +3340,6 @@ function serializedBytes(value: unknown): number {
   return stepEncoder.encode(JSON.stringify(value)).byteLength;
 }
 
-/**
- * Follow the paid process that outlived its reply (ADR sandbox-observation).
- * The paid call already ran on the container this attempt claimed, so the ONE
- * thing that can still answer is that attempt's own process evidence: probe it
- * immediately, then at `RECOVERY_POLL_MS` until it exits or the SAME absolute
- * deadline is spent. No second paid command is issued here, and no fresh
- * deadline is derived — a probe that cannot answer in this window leaves the
- * outcome unknown exactly as a lost reply always did.
- *
- * This launch's NONCE gates every answer: a directory left by an earlier launch
- * can hold a same-boot PID, start time and exit code that look internally
- * consistent, so an observation that does not carry the nonce minted for THIS
- * paid call — including one that carries none — is never evidence about it.
- */
 async function recoverPaidRun(
   sandbox: ReviewSandbox,
   marker: string,
@@ -3520,23 +3388,15 @@ async function recoverPaidRun(
         reason: "unavailable",
       };
     }
-    // The probe may legitimately drain past the deadline (bounded by the host
-    // grace), but its ANSWER is evidence only while the frozen clock still
-    // holds. A late answer is unknown even when it reports `exited`/exit 0.
     if (Date.now() > deadlineEpochMs) {
       return {
         kind: "unknown",
         cause: "the process observation answered after the exec deadline",
-        // Only this launch's own answer may describe this launch; a late answer
-        // that does not carry its nonce is foreign evidence like any other.
         observation: observation.launchNonce === launchNonce ? sandboxTeardownObservation(observation) : null,
         reason: "deadline_exhausted",
       };
     }
     if (observation.state === "unavailable") {
-      // The probe refuses a marker, directory or boot identity it cannot vouch
-      // for — including a REPLACED boot, so a reused PID never inherits this
-      // attempt. Nothing about the paid child may be concluded from that.
       return {
         kind: "unknown",
         cause: "the process evidence could not be read for this attempt",
@@ -3570,8 +3430,6 @@ async function recoverPaidRun(
           reason: "result_uncollectible",
         };
       }
-      // A non-zero exit is classified by the caller exactly as the normal path
-      // classifies it (124 included) and needs no result document.
       if (exitCode !== 0) {
         return {
           kind: "recovered",
@@ -3591,32 +3449,10 @@ async function recoverPaidRun(
   }
 }
 
-/**
- * The retained REVIEW document's credential transform: every raw, escaped and
- * encoded form of each session secret, applied to the COMPLETE document. The
- * uninterrupted path runs it after the runner; recovery runs it before its own
- * body clamp, so an encoded credential is removed whole instead of being cut
- * into a prefix the later matcher no longer recognises. Both paths call this,
- * so their order cannot drift.
- */
 function redactRetainedRun<T>(value: T, secrets: readonly string[]): T {
   return redactDocument(value, secrets, "run").value;
 }
 
-/**
- * Reconstruct the paid result from this attempt's COMPLETE result document.
- * Exit code 0 alone is never a result: the launcher publishes the child's
- * byte-exact stdout as `<dir>/result` (or `result.overflow` instead of a cut
- * document), and only a document the review parser accepts — normalized in the
- * collect path's own order — becomes the run. An absent, over-cap, unreadable
- * or unparsable document stays unknown, and a bounded observation tail is never
- * read here.
- *
- * Ownership is proven twice: the observation that reached `exited` carried this
- * launch's nonce, and the read itself re-checks the recorded nonce inside the
- * same shell invocation, so a directory replaced between the two answers absent
- * instead of an earlier launch's document.
- */
 async function collectRecoveredResult(
   sandbox: ReviewSandbox,
   marker: string,
@@ -3634,8 +3470,6 @@ async function collectRecoveredResult(
     };
   }
   const command = processResultReadCommand(observe.attemptId, launchNonce);
-  // Executed real; recorded with a fixed placeholder so the nonce never
-  // becomes command-event content.
   const diagnosticCommand = processResultReadDiagnosticCommand(observe.attemptId);
   const openedAtMs = Date.now();
   let read: MarkedRun;
@@ -3649,9 +3483,6 @@ async function collectRecoveredResult(
       reason: "result_uncollectible",
     };
   }
-  // The read may be admitted in the final second and answer later (the wrapper's
-  // grace only bounds the DRAIN). Its document is evidence only while the frozen
-  // deadline still holds: a late `ran` is unknown and is never parsed.
   if (Date.now() > deadlineEpochMs) {
     return {
       kind: "unknown",
@@ -3682,12 +3513,6 @@ async function collectRecoveredResult(
   let stdout: string;
   let omittedFindings: number | undefined;
   if (envelope.ok) {
-    // The SAME retained-document credential transform the uninterrupted path
-    // applies, and BEFORE this path's destructive normalization: shape
-    // redaction, the caller's exact secrets, then whole redacted-suggestion
-    // removal, and only then the size clamp and merge-class cap. Capping first
-    // would cut a body before an encoded credential could be removed, leaving
-    // a prefix the later matcher (and the publish gate) no longer recognises.
     const scrubbed = redactRetainedRun(envelope.output, observe.redact);
     const redacted = redactReviewOutputExact(redactReviewOutput(scrubbed), observe.redact);
     const suggestionsDropped = {
@@ -3701,13 +3526,8 @@ async function collectRecoveredResult(
     const normalized =
       envelope.coverage === null ? capped.output : { ...capped.output, coverage: envelope.coverage };
     stdout = JSON.stringify(normalized);
-    // The cap here is what keeps a >1 MiB raw document transportable; the count
-    // it dropped rides the execution so publication still states it (the collect
-    // path's second cap can no longer see those findings).
     omittedFindings = capped.omitted;
   } else if (budgetSignal.ok) {
-    // A run that signalled budget exhaustion exits 0 with its own document, and
-    // the caller's existing classifier reads that document off stdout.
     stdout = document.text;
   } else {
     return {
@@ -3717,10 +3537,6 @@ async function collectRecoveredResult(
       reason: "result_uncollectible",
     };
   }
-  // EARLY guard on the document alone: a payload that cannot fit even with no
-  // side documents is refused without reading them. The ACTUAL execution (with
-  // the recheck/report documents and the omitted count attached) is measured
-  // once it exists, before anything is persisted.
   const stepBytes = serializedBytes({
     run: { stdout, exitCode: 0 },
     recheck: null,
@@ -3873,13 +3689,7 @@ export async function prepareReviewAttempt(input: {
   sandbox: ReviewSandbox | null;
   onSandbox: (sandbox: ReviewSandbox) => void;
   progress: ReviewAttemptProgress;
-  /** One flag/policy snapshot read by the caller; absent reads the DB here. */
   llmProxy?: { enabled: boolean; policy: LlmProxyPolicy; plan?: FallbackPlan };
-  /**
-   * The attempt's derived pre-runner cutoff. REQUIRED: provisioning is the one
-   * step that must not invent its own window, or a cold start can overrun the
-   * preparation budget and still be reported as provisioned.
-   */
   runnerCutoffMs: number;
 }): Promise<PreparedReviewAttempt> {
   const { payload, deps, commenter, attemptId, progress } = input;
@@ -4086,18 +3896,14 @@ export type RunReviewAttemptInput = {
   level: ReviewLevel;
   appCfg: RunnerAppConfig;
   fields: AttemptLogFields;
-  /** The selected review bot whose credentials the proxy resolves. */
   botId?: string;
   modelOverrides: Record<string, string> | undefined;
   customProviders: readonly CustomProviderConsumerConfig[] | undefined;
   runnerAnchor: RunnerBudgetAnchor;
   progress: ReviewAttemptProgress;
   attemptId: string;
-  /** The small control fields persisted with the admission. */
   summary?: ReviewExecutionSummary;
-  /** The stored artifact's exact identity: the runner validates it end to end. */
   artifact?: ArtifactRef;
-  /** Legacy/direct-call fields, used only when `summary` is absent. */
   deadlineMs?: number;
   headSha?: string;
   reconFacts?: readonly string[];
@@ -4111,7 +3917,6 @@ export type RunReviewAttemptInput = {
   observedChangedLines?: number | null;
   seats?: number;
   reviewPolicy?: ReviewPolicyInput;
-  /** Legacy admissions keep the whole-document write until they are re-prepared. */
   legacy?: {
     recheckInput: RecheckInput | undefined;
     recheckAssignmentMaxBytes: number | undefined;
@@ -4123,14 +3928,9 @@ export type RunReviewAttemptInput = {
     seats: number | undefined;
     contextIncomplete?: boolean;
   };
-  /**
-   * The admitted provider decision this callback resolved. Present on every
-   * attempt with a decision row; the launch claim is then a CAS on it.
-   */
   decision?: { providerConfigDigest: string };
   targetId?: string;
   usageWorkspaceId?: string;
-  /** Billing identity the multi-bot fallback capability record binds to. */
   reviewId?: string;
   deploymentMode?: "saas" | "self-hosted";
   llmProxy?: { enabled: boolean; policy: LlmProxyPolicy };
@@ -4145,7 +3945,6 @@ export type PaidLaunch = {
   kind: "launched";
   launchNonce: string;
   gateSecretsEnc: string;
-  /** The open-time reply-lost cause, when the exec may still be running. */
   cause?: string;
 };
 
@@ -4271,10 +4070,6 @@ export async function launchReviewRunner(
     default:
       return noLaunchState(entry);
   }
-  // One nonce for the whole paid attempt: the runner stamps it into its
-  // token-usage document and the launcher writes it into the process evidence
-  // before the exec, so a preemption can prove the document belongs to THIS
-  // launch — two independently minted values refuse every settlement.
   const tokenUsageNonce = crypto.randomUUID();
   const customProviderIds: ReadonlySet<string> = new Set(
     (customProviders ?? []).map((provider) => provider.provider_id),
@@ -4369,9 +4164,6 @@ export async function launchReviewRunner(
       : {}),
     tokenUsageNonce,
   };
-  // NEW admissions fetch the snapshot themselves from short-lived private URLs:
-  // the Worker writes only this small descriptor. A legacy admission (no summary)
-  // keeps the whole-document write until it is re-prepared.
   const manifestBound = summary.manifestBytes !== undefined && summary.manifestDigest !== undefined;
   let runnerInputBytes: Uint8Array;
   if (manifestBound) {
@@ -4381,8 +4173,6 @@ export async function launchReviewRunner(
     if (source === null) throw new Error("the admitted artifact has no stored pointer — refusing the paid step");
     const expires = reviewInputUrlExpirySeconds(deadlineMs);
     const signer = deps.reviewInputUrls ?? reviewInputUrlSigner(deps.env);
-    // Every bearer URL is a secret from the instant it exists: register it
-    // before any later fallible step so no log/failure formatter can print it.
     const sign = async (key: string): Promise<string> => {
       const url = await signer.sign(key, expires);
       progress.secretValues.push(url);
@@ -4433,14 +4223,8 @@ export async function launchReviewRunner(
               url: await sign(source.key),
             },
           };
-    // The descriptor is provider configuration + ordered chunk URLs, and the
-    // admission already proved that combination fits the document ceiling.
-    // A second, smaller cap here would reject an admitted configuration AFTER
-    // the charge, so none is applied.
     runnerInputBytes = new TextEncoder().encode(JSON.stringify(runnerInput));
     } catch (error) {
-      // Signing/descriptor errors may quote a URL; strip every URL before the
-      // message becomes a phase failure, log line or diagnostic.
       throw new Error(redactReviewInputUrls(error instanceof Error ? error.message : String(error)));
     }
   } else {
@@ -4465,8 +4249,6 @@ export async function launchReviewRunner(
       );
     }
   }
-  // A fresh path per execution: a write the SDK aborts can never touch the file
-  // a later retry uses, even if the old shim's process is not yet quiescent.
   const runnerInputPath = `${RUNNER_INPUT_PATH}.${crypto.randomUUID()}`;
   const inputWriteWindowMs = deadlineMs - Date.now();
   const inputWriteTimeoutMs = boundedStepTimeout(
@@ -4551,15 +4333,10 @@ export async function launchReviewRunner(
       ? undefined
       : { token: capability.token, providerIds: capability.credentialProviderIds },
   );
-  // MERGE, never replace: signed review-input URLs are bearer secrets and were
-  // registered before this point. Replacing would drop them from every later
-  // redaction and sealed-secret set.
   progress.secretValues = [
     ...new Set([
       ...progress.secretValues,
       ...sessionSecretValues(runnerEnv, credentials.keyValues, token),
-      // The container-held capability token is redacted like any other secret;
-      // it is not a BYOK key, so the zero-key gate contract still holds.
       ...(capability === undefined ? [] : [capability.token]),
     ]),
   ];
@@ -4618,8 +4395,6 @@ export async function launchReviewRunner(
       return launch.execution;
     }
     if (launch.reason === "decision-moved") {
-      // Payment is proven only by the attempt's own durable usage row; a lost
-      // read means "cannot prove a charge", so the honest wording is used.
       const charged = await hasUsageEventForAttempt(deps.env.DB, attemptId).catch((err) => {
         const detail = redactExactSecrets(
           redactSecrets(err instanceof Error ? err.message : String(err)),
@@ -4693,7 +4468,6 @@ export async function launchReviewRunner(
     gateSecretsEnc,
   };
   if (sandbox.runDetached === undefined || sandbox.takeRun === undefined) {
-    // A sandbox double without the detached pair: the blocking call answers in place.
     const read = await markedCommand(sandbox, marker, runnerCmd, paidOpts, observe);
     if (read.kind === "deadline-spent") {
       progress.runnerStartedAt = undefined;
@@ -4835,11 +4609,6 @@ export async function settleReviewRunner(
   const runnerElapsedMs = Date.now() - progress.runnerStartedAt;
   const lastStage = lastRunnerStage(run.stderr, progress.secretValues);
   progress.lastStage = lastStage;
-  // A recovered run's process evidence belongs to the teardown input on EVERY
-  // failure path below: the process is known exited even when its outcome is
-  // not a usable result.
-  // The durable handoff carries the nonce-free teardown projection, never the
-  // in-memory comparison value.
   const recoveredEvidence =
     run.observation === undefined
       ? undefined
@@ -4937,11 +4706,6 @@ export async function settleReviewRunner(
       ? readTokenUsage(sandbox, marker, tokenUsageNonce, deps.log, fields)
       : Promise.resolve<TokenUsageRead>({ doc: null, status: null, detail: null }),
   ]);
-  // The side document is read by a later command, after `runner_result` was
-  // already emitted: this is where the applied model and the buckets land. The
-  // event is buffered, never awaited here — diagnostics may not spend the
-  // attempt — and every string is redacted now because the drained batch
-  // crosses the Workflow step boundary without the exact secret values.
   try {
     const redact = (text: string | null): string | null =>
       text === null ? null : redactExactSecrets(redactSecrets(text), progress.secretValues);
@@ -4967,7 +4731,6 @@ export async function settleReviewRunner(
       },
     ]);
   } catch {
-    // A diagnostic must never change the paid result.
   }
 
   const secretValues = progress.secretValues;
@@ -4980,20 +4743,9 @@ export async function settleReviewRunner(
     recheck: recheckRedaction.value,
     report: reportRedaction.value,
     appliedProvider: providerRedaction.value,
-    // A recovered result was already capped to cross the step boundary; the
-    // count it dropped must survive collection so publication still states it.
     ...(run.omittedFindings === undefined ? {} : { omitted_findings: run.omittedFindings }),
-    // The recovered process's final observation rides the durable result so
-    // teardown reads it instead of probing a container it is about to destroy.
-    // Only the nonce-free teardown projection crosses this boundary.
     ...(run.observation === undefined ? {} : { observation: sandboxTeardownObservation(run.observation) }),
   };
-  // A RECOVERED result must fit the ACTUAL serialized execution — the exact
-  // shape `encodeExecution` persists, now carrying the post-runner side
-  // documents and the omitted count. The early guard could only measure the
-  // document alone, so a document that fit there together with a near-bound
-  // recheck/report record would otherwise be persisted (and returned) as a
-  // success larger than the step budget.
   if (run.recovered === true) {
     const executionBytes = stepEncoder.encode(encodeExecution(execution)).byteLength;
     if (executionBytes > STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES) {
@@ -5048,8 +4800,6 @@ export async function settleReviewRunner(
       recoveredEvidence,
     );
   }
-  // No diagnostic wait here: the buffered events are drained by the Workflow's
-  // own post-review step, outside this step's timeout.
   return execution;
 }
 

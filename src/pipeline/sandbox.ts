@@ -47,10 +47,6 @@ export type SandboxBinding = unknown;
 /** Default run bound (ms) when a caller passes no explicit timeout. */
 export const DEFAULT_EXEC_TIMEOUT_MS = 600_000;
 
-/**
- * Upper bound on a `runCommand` `stdin` payload, re-exported from the neutral
- * contracts module so limit arithmetic never imports this binding module.
- */
 import { MAX_EXEC_STDIN_BYTES, MAX_RUNNER_INPUT_FILE_BYTES } from "../contracts/exec-bounds";
 
 export { MAX_EXEC_STDIN_BYTES, MAX_RUNNER_INPUT_FILE_BYTES };
@@ -89,15 +85,9 @@ type CommandOpts = {
    * seconds a still-running child is most likely to exit in.
    */
   probeOnly?: boolean;
-  /**
-   * What the transparent observer records as this command when the real one
-   * carries a transient correlation value (the launch nonce). Execution always
-   * uses `command`; this is the diagnostic representation only.
-   */
   diagnosticCommand?: string;
 };
 
-/** The process a `runMarked` exec opened; drained outside the exclusive gate. */
 type OpenedExec = {
   process: ExecProcess;
   openedAtMs: number;
@@ -223,16 +213,8 @@ export { isSandboxTeardownObservation, sandboxTeardownObservation } from "./sand
  * `runPaidCommand` supplies it: a non-paid command keeps the buffered path.
  */
 export type ExecObserve = {
-  /** The attempt whose rows a forwarded line correlates with. */
   attemptId: string;
-  /** Exact secret values removed before any line reaches a log (SEC-01). */
   redact: readonly string[];
-  /**
-   * The nonce of THIS launch, written into the attempt's evidence by the
-   * launcher before the child starts. A consumer that recovers from this
-   * evidence must require the observation to return exactly this value: absent
-   * or foreign evidence belongs to another launch.
-   */
   launchNonce?: string;
 };
 
@@ -265,7 +247,6 @@ export type ResultSummary = {
   sha256: string;
   exit_code: number;
   omitted: string[];
-  /** `false` when the omission list carries an overflow record for unnamed cuts. */
   omission_complete: boolean;
 };
 
@@ -288,54 +269,34 @@ export type ExecStreamEvidence = {
   result: ResultSummary | null;
 };
 
-/** Evidence rides only the paid exec; a buffered command never carries it. */
 type ExecStreamed = { evidence?: ExecStreamEvidence | null };
 
-/** The last N bytes of redacted stderr kept for the caller's own evidence. */
 const STDERR_RETAIN_MAX_BYTES = 64 * 1024;
 
-/** Forwarded arbitrary stderr lines; one `runner_stderr_capped` marker follows. */
 const STDERR_LOG_MAX_LINES = 200;
 
-/** One forwarded line's bound (redaction happens first, then this cut). */
 const STDERR_LOG_MAX_CHARS = 512;
 
-/** Progress lines have their own budget so an active seat stays visible. */
 const PROGRESS_LOG_MAX_LINES = 100;
 
-/** Heartbeats have their own budget so they never starve seat progress. */
 const HEARTBEAT_LOG_MAX_LINES = 60;
 
-/** A progress line is one small JSON object; anything longer is ordinary stderr. */
 const RUNNER_PROGRESS_LINE_MAX_CHARS = 2_048;
 
-/** An unterminated pending line may not grow without bound before its newline. */
 const STDERR_PENDING_MAX_BYTES = 64 * 1024;
 
-/** Recent redacted stderr carried by a lost-reply marker. */
 const EXEC_LOST_EVIDENCE_MAX_CHARS = 4 * 1024;
 
 /** Cleanup after a lost reply is best-effort; it may not hold the gate. */
 const CANCEL_BOUND_MS = 1_000;
 
-/** Evidence text standing in for a pending line whose head was trimmed. */
 const PENDING_TRUNCATED_MARKER = "[runner_stderr_oversized]";
 
-/**
- * A line that STARTS as JSON/array syntax is treated as structured evidence: it
- * may carry credentials escaped by JSON, so an incomplete one is never logged
- * or retained raw (its bytes are reported, its content is dropped).
- */
 function looksStructured(line: string): boolean {
   const first = line.trimStart()[0];
   return first === "{" || first === "[";
 }
 
-/**
- * A JSON escape sequence inside a line that is NOT complete JSON. It may be a
- * prefixed or writer-truncated payload, so its boundary (and therefore any
- * credential inside it) cannot be proven: the content is dropped.
- */
 const JSON_ESCAPE = /\\["\\/bfnrt]|\\u[0-9a-fA-F]{4}/;
 
 function hasJsonEscapes(line: string): boolean {
@@ -344,7 +305,6 @@ function hasJsonEscapes(line: string): boolean {
 
 type RunnerLineEvent = "review_stage" | "review_progress" | "runner_heartbeat";
 
-/** The progress family a structured line belongs to, or `null` for non-progress. */
 function runnerLineEvent(line: string): RunnerLineEvent | null {
   if (line.length > RUNNER_PROGRESS_LINE_MAX_CHARS || !line.includes('"event"')) return null;
   try {
@@ -360,11 +320,6 @@ function runnerLineEvent(line: string): RunnerLineEvent | null {
   }
 }
 
-/**
- * Structured stderr lines whose `event` is a deciding runner fact (the closed
- * `runner_fact.fact` set in `src/contracts/log-event.ts`); `runner_fatal` is
- * converted to `fatal` before the check, so it is handled beside this set.
- */
 const RUNNER_FACT_EVENTS: Record<string, true> = Object.freeze({
   recheck_skipped: true,
   recheck_fitted: true,
@@ -378,7 +333,6 @@ const RUNNER_FACT_EVENTS: Record<string, true> = Object.freeze({
   custom_provider_collision: true,
 });
 
-/** The three plain-text seat lines the runner writes without JSON. */
 const SEAT_ID_MAX_CHARS = 64;
 
 function plainRunnerFact(line: string): { fact: string; line: string } | null {
@@ -396,17 +350,13 @@ function plainRunnerFact(line: string): { fact: string; line: string } | null {
   return { fact: capAt >= 0 ? "seat_stopped" : "seat_lost", line: bounded };
 }
 
-/** Lowercase hex SHA-256 of the UTF-8 input (workerd + bun compatible). */
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", utf8Encoder.encode(text));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-/** At most this many dropped seats are named individually; the rest are one counted digest. */
 const OMITTED_SEAT_MAX_ENTRIES = 16;
-/** Hex characters of a seat's SHA-256 digest kept as its stable omission id. */
 const OMITTED_HASH_CHARS = 12;
-/** Space always reserved for the `u:+<count>:<digest>` overflow record. */
 const OMITTED_OVERFLOW_RESERVE_BYTES = 48;
 
 /**
@@ -462,12 +412,6 @@ export async function boundResultSummary(summary: ResultSummary): Promise<Result
   return summary;
 }
 
-/**
- * Parse the paid result from the whole stdout the exec produced. The last
- * non-blank line is the producer's document: the `mstar.review/v1` envelope or
- * the budget-exhausted signal. `null` when neither parses — then no
- * `runner_result` fact exists.
- */
 async function summarizeResult(
   stdout: string,
   exitCode: number,
@@ -534,7 +478,6 @@ async function summarizeResult(
   return null;
 }
 
-/** Terminal event for a paid exec whose dispatch never produced a process. */
 function emitExecLost(observe: ExecObserve, cause: string): void {
   writeWorkerLog("info", {
     attempt_id: observe.attemptId,
@@ -586,22 +529,12 @@ export type ReviewSandbox = {
     observe: ExecObserve,
   ): Promise<DetachedStart>;
   takeRun?(marker: string, attemptId: string): Promise<RunTaken>;
-  /**
-   * Stream the runner-input document to a sandbox file through the SDK's
-   * `Files.writeFile` — no base64, no exec argument, no stdin pipe. The marker
-   * proof runs first, so only the attempt's own container is written to.
-   */
   writeFile(
     marker: string,
     path: string,
     content: Uint8Array,
     opts: { deadlineEpochMs: number },
   ): Promise<WriteFileOutcome>;
-  /**
-   * Read-only probe of this attempt's paid process. Every implementation and
-   * proxy MUST answer it: a consumer holding the normal wrapped sandbox has to
-   * be able to observe the attempt it just lost the reply from.
-   */
   observeProcess(
     marker: string,
     attemptId: string,
@@ -610,19 +543,8 @@ export type ReviewSandbox = {
   destroyMarked(marker: string, retention: RetentionProof): Promise<DestroyOutcome>;
   destroy(): Promise<void>;
   revoke?(): Promise<{ revoked: boolean; running: boolean }>;
-  /**
-   * Stop this attempt's paid process: a live `ExecProcess` is killed directly;
-   * after a DO rebuild the recorded pid/pgid is signalled in-container. The
-   * slot is destroyed only after the process exits or the grace forces it.
-   */
   preempt?(marker: string, attemptId: string, opts: { graceMs: number }): Promise<PreemptOutcome>;
-  /**
-   * Freeze one capability record and reset the call counter in DO storage
-   * before the paid step starts. The container never sees the real upstream
-   * credentials; the proxy reads them on its behalf.
-   */
   armLlmProxy?(record: CapabilityRecord): Promise<void>;
-  /** Container-facing LLM proxy entrypoint, reached through `LlmProxyGateway`. */
   fetch?(request: Request): Promise<Response>;
 };
 
@@ -656,10 +578,6 @@ const KILL_GRACE_MS = 5_000;
  */
 export const EXEC_DEADLINE_REFUSED_SENTINEL = "mstar-deadline-refused";
 
-/**
- * The clock both wrappers evaluate in the container, so nothing derived from it
- * can drift between them.
- */
 const EXEC_DEADLINE_CLOCK = [
   "grace_s=$((grace_ms / 1000))",
   "remaining=$((deadline_s - $(date +%s) - 1))",
@@ -792,16 +710,8 @@ export const PROCESS_EVIDENCE_WRAPPER = [
   'case "$ms" in *[!0-9]*|"") ms=$(($(date +%s) * 1000));; esac',
   'printf %s "$ms" > "$dir/started"',
   'rm -f "$dir/exit" "$dir/pid" "$dir/publisher" "$dir/launch-nonce" "$dir/stdout" "$dir/stderr" "$dir/result" "$dir/result.overflow" "$dir"/out.fifo "$dir"/err.fifo "$dir"/out.evidence.fifo "$dir"/err.evidence.fifo "$dir"/out.result.fifo',
-  // The launch identity is written BEFORE the child starts: a directory left by
-  // an earlier launch is cleared here and can never answer with this nonce.
   'if [ -n "$nonce" ]; then printf %s "$nonce" > "$dir/launch-nonce"; fi',
-  // This launcher is the evidence PUBLISHER: it outlives the child while it
-  // waits for its copiers and publishes result/exit. Recording it under the
-  // same boot and nonce lets a probe tell finalization from a lost process.
   'printf %s $$ > "$dir/publisher.part" && mv "$dir/publisher.part" "$dir/publisher"',
-  // A `tee` that cannot tolerate a closed downstream pipe would die on EPIPE,
-  // orphan the child's FIFO and kill the paid process. GNU/BSD `-p` keeps
-  // writing the remaining sinks; the probe keeps a stricter platform honest.
   'tee_p=-p',
   'tee $tee_p /dev/null </dev/null >/dev/null 2>&1 || tee_p=',
   'mkfifo "$dir/out.fifo" "$dir/err.fifo" "$dir/out.evidence.fifo" "$dir/err.evidence.fifo" "$dir/out.result.fifo" || exit 126',
@@ -900,15 +810,10 @@ export const PROCESS_PROBE_WRAPPER = [
   'if [ -f "$dir/stderr" ]; then m=$(date -r "$dir/stderr" +%s 2>/dev/null); case "$m" in *[!0-9]*|"") ;; *) printf "out_mtime=%s\\n" "$m";; esac; fi',
 ].join("\n");
 
-/**
- * The probe command, with both values sanitized to `[A-Za-z0-9_/.-]` by
- * `processEvidenceDir`, so they need no shell quoting here.
- */
 function processProbeCommand(dir: string, maxBytes: number): ShellCommand {
   return shellCommand(`dir=${dir}; max=${maxBytes}\n${PROCESS_PROBE_WRAPPER}`);
 }
 
-/** One probe document. `null` means the evidence contradicts itself. */
 type ProbedProcess = {
   bootId: string;
   pid: number;
@@ -921,7 +826,6 @@ type ProbedProcess = {
   stderr: string | null;
 };
 
-/** Base64 log bytes back to text; `null` only when the probe omitted the field. */
 function decodeProbedTail(encoded: string | undefined): string | null {
   if (encoded === undefined) return null;
   try {
@@ -954,7 +858,6 @@ export function parseProbe(stdout: string): ProbedProcess | null {
   const exitCode = rawExit === undefined ? null : Number(rawExit);
   if (exitCode !== null && (!Number.isInteger(exitCode) || exitCode < 0)) return null;
   if (rawState !== undefined && rawState !== "running" && rawState !== "lost") return null;
-  // No exit code AND no liveness answer: the evidence cannot state an outcome.
   if (exitCode === null && rawState === undefined) return null;
   return {
     bootId,
@@ -972,10 +875,6 @@ export function parseProbe(stdout: string): ProbedProcess | null {
   };
 }
 
-/**
- * The one "no evidence" answer. Frozen: it is handed to callers as-is, and
- * nothing may turn an unreadable probe into a state the evidence did not state.
- */
 const UNAVAILABLE_OBSERVATION: SandboxObservation = Object.freeze({
   state: "unavailable",
   pid: null,
@@ -994,7 +893,6 @@ function normalizedTimeoutMs(requested: number | undefined): number {
   return Number.isFinite(ms) ? Math.max(1, ms) : DEFAULT_EXEC_TIMEOUT_MS;
 }
 
-/** The TERM/KILL builder's stdout: `pid=<n> pgid=<n>` then `signalled` or `gone`. */
 function parseSignalStatus(stdout: string): "signalled" | "gone" | null {
   let ids = false;
   let status: "signalled" | "gone" | null = null;
@@ -1011,7 +909,6 @@ function parseSignalStatus(stdout: string): "signalled" | "gone" | null {
   return ids ? status : null;
 }
 
-/** Bounded read of the token-usage document; absent or over-cap is `null`. */
 function parseTokenUsageRead(stdout: string): string | null {
   const out = stdout.trimEnd();
   const split = out.lastIndexOf("\n");
@@ -1049,18 +946,12 @@ const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
 const utf8 = new TextDecoder();
 const utf8Encoder = new TextEncoder();
 
-/** The last `maxBytes` bytes of `text`, never a broken code point at the cut. */
 function tailByBytes(text: string, maxBytes: number): string {
   const bytes = utf8Encoder.encode(text);
   if (bytes.byteLength <= maxBytes) return text;
   return utf8.decode(bytes.slice(bytes.byteLength - maxBytes)).replace(/^\uFFFD+/, "");
 }
 
-/**
- * Every exact secret plus its JSON-escaped form: a prefixed or
- * writer-truncated diagnostic may carry either, and we cannot know which parse
- * boundary it crossed.
- */
 function exactSecretForms(values: readonly string[]): string[] {
   const forms: string[] = [];
   for (const value of values) {
@@ -1094,14 +985,12 @@ async function writeExecStdin(stream: WritableStream | null, payload: Uint8Array
  */
 export class SandboxV1 extends DurableObject {
   private revoked = false;
-  /** The paid exec this incarnation opened, so a preempt can kill the handle. */
   private active: {
     attemptId: string;
     marker: string;
     process: ExecProcess;
     launchNonce: string | null;
   } | null = null;
-  /** The drained run of the paid exec this incarnation opened, until takeRun collects it once. */
   private drained: { attemptId: string; marker: string; run: MarkedRun } | null = null;
 
   constructor(ctx: DurableObjectState, env: unknown) {
@@ -1122,7 +1011,6 @@ export class SandboxV1 extends DurableObject {
   }
 
   private get workflowBinding(): Workflow | undefined {
-    // The DurableObject base types env as the deployment-specific binding map.
     const env = this.env as { REVIEW_WORKFLOW?: Workflow } | undefined;
     return env?.REVIEW_WORKFLOW;
   }
@@ -1142,8 +1030,6 @@ export class SandboxV1 extends DurableObject {
   }
 
   async fetch(request: Request): Promise<Response> {
-    // The DO env is the deployment binding map; narrow to the optional
-    // bindings the proxy reads.
     const env = this.env as {
       DB?: D1Database;
       DASHBOARD_ENCRYPTION_KEY?: string;
@@ -1175,12 +1061,8 @@ export class SandboxV1 extends DurableObject {
         const container = this.container;
         if (!container.running) {
           const image = container.images[CONTAINER_IMAGE_KEY];
-          // A missing image is a terminal setup fault, never a transient start
-          // failure: RETURN it (a throw here would be caught as `unavailable`).
           if (image === undefined) return { kind: "misconfigured", reason: "image_missing" };
           if (opts.llmProxy !== undefined) {
-            // Loopback Fetcher for the intercepted proxy host: the DO's own
-            // name is the sandbox id the gateway forwards back to this slot.
             const sandboxId = this.ctx.id?.name;
             const exports = this.ctx.exports as unknown as
               | {
@@ -1240,8 +1122,6 @@ export class SandboxV1 extends DurableObject {
           );
           if (armed === AWAIT_EXPIRED) return { kind: "unavailable" };
         } else {
-          // A running slot keeps the posture it started with; a flag flip
-          // between provisions must not reuse it with the new snapshot's env.
           let stored: string | undefined;
           try {
             stored = await this.ctx.storage.get<string>(EGRESS_MODE_KEY);
@@ -1254,11 +1134,6 @@ export class SandboxV1 extends DurableObject {
               : stored !== undefined && stored !== "open";
           if (mismatch) return { kind: "misconfigured", reason: "egress_mode_mismatch" };
         }
-        // A running slot keeps its disk, so the marker is rewritten only when
-        // the bytes are ABSENT or different; the fresh-disk case is the branch
-        // above. An UNREADABLE marker is neither: writing over it would claim a
-        // provision the slot never proved, so it is `unavailable` and the next
-        // entry tries again.
         const current = await this.readMarker(container, deadlineEpochMs);
         if (current.kind === "unreadable") return { kind: "unavailable" };
         if (current.kind !== "bytes" || current.text !== marker) {
@@ -1293,9 +1168,6 @@ export class SandboxV1 extends DurableObject {
   ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
     const prepared = { stdin: this.assertBounds(command, opts) };
     const container = await this.exclusive(async () => {
-      // A retired slot is a different refusal from a stopped one: the fence is
-      // permanent (a successor owns the PR or the container was destroyed), so
-      // the caller must not treat it as a transient "provision me again".
       if (this.revoked) {
         throw new Error("this attempt was revoked by the successor that took its PR — nothing may start");
       }
@@ -1319,11 +1191,6 @@ export class SandboxV1 extends DurableObject {
     return result;
   }
 
-  /**
-   * Probe-only: it never starts a container. The caller's absolute deadline is
-   * the ONE budget — the marker read and the command share it, and the proof
-   * gets none of its own.
-   */
   private openMarked(
     marker: string,
     command: ShellCommand,
@@ -1349,8 +1216,6 @@ export class SandboxV1 extends DurableObject {
         if (!container.running) return { kind: "not-running" };
         const deadlineEpochMs =
           opts?.deadlineEpochMs ?? Date.now() + normalizedTimeoutMs(opts?.timeout);
-        // A probe may spend the whole window — any positive remainder, the final
-        // second included; the paid exec keeps its kill reserve.
         const reserveMs = opts?.probeOnly === true ? 0 : KILL_GRACE_MS;
         if (deadlineEpochMs - Date.now() <= reserveMs) {
           return { kind: "deadline-spent", remainingMs: deadlineEpochMs - Date.now() };
@@ -1372,7 +1237,6 @@ export class SandboxV1 extends DurableObject {
           );
           if ("kind" in opened) return opened;
           if (observe === undefined) {
-            // A non-paid command drains under the gate as before.
             const ran = await this.drainExec(opened);
             return "kind" in ran ? ran : ({ kind: "ran", ...ran } as const);
           }
@@ -1403,8 +1267,6 @@ export class SandboxV1 extends DurableObject {
     const gated = await this.openMarked(marker, command, opts, observe);
     if (gated.kind !== "opened") return gated;
     const { opened, observe: observer } = gated;
-    // The paid exec is open: the gate is released so process observation and
-    // preemption answer while this run drains outside it.
     try {
       const ran = await this.execStreaming(
         opened.process,
@@ -1510,14 +1372,6 @@ export class SandboxV1 extends DurableObject {
     return drained.run;
   }
 
-  /**
-   * Write the runner-input document through the SDK's streaming `writeFile`.
-   * Same fence as `runMarked`: the slot must be running and carry this
-   * attempt's marker BEFORE a byte is written, so a replacement container can
-   * never receive the document. A pre-start fault proves nothing ran; a fault
-   * after the opening frame leaves a partial file, which the caller treats as a
-   * failed preparation (nothing is charged and the runner never starts).
-   */
   async writeFile(
     marker: string,
     path: string,
@@ -1557,23 +1411,6 @@ export class SandboxV1 extends DurableObject {
     });
   }
 
-  /**
-   * Read-only observation of this attempt's paid process (ADR
-   * sandbox-observation). Probe-only, like `runMarked`: it never starts a
-   * container and never touches the runner. The caller's absolute deadline is
-   * the ONE budget — the marker proof, the probe and the tail reads all share
-   * it, and none of them gets a bound of its own.
-   *
-   * `unavailable` is the answer whenever the evidence cannot speak: no
-   * container, no matching marker, no directory, an unreadable boot identity
-   * or a boot that is not the one the evidence was recorded on (a reused PID
-   * never inherits an old attempt).
-   *
-   * The probe is PROBE-ONLY: it keeps the caller's full remaining window
-   * instead of the paid process's kill reserve, so a child that is still
-   * running four seconds before the deadline is still observed (and its exit
-   * still collected) rather than declared unknown five seconds early.
-   */
   async observeProcess(
     marker: string,
     attemptId: string,
@@ -1593,11 +1430,6 @@ export class SandboxV1 extends DurableObject {
       const proof = await this.readMarker(container, deadlineEpochMs);
       if (proof.kind !== "bytes" || proof.text !== marker) return UNAVAILABLE_OBSERVATION;
       if (!(deadlineEpochMs > Date.now())) return UNAVAILABLE_OBSERVATION;
-      // Redaction must see a WHOLE secret, so the probe reads the 4 KiB tail
-      // plus an overlap of the longest caller-supplied value (raw or escaped),
-      // clamped to the per-env-value bound a credential actually travels in,
-      // plus one redaction marker. Worst case the probe reads ~12 KiB; the
-      // returned tail is still cut to 4 KiB after redaction.
       const exactValues = exactSecretForms(opts.redact ?? []);
       const overlap =
         Math.min(
@@ -1621,8 +1453,6 @@ export class SandboxV1 extends DurableObject {
       if (probed === null) return UNAVAILABLE_OBSERVATION;
       const state: SandboxProcessState =
         probed.exitCode !== null ? "exited" : probed.state === "running" ? "running" : "lost";
-      // Exact secrets FIRST (the caller's own credential values carry no
-      // recognisable shape), then the canonical shape pass, then the bound.
       const redactTail = (text: string): string =>
         tailByBytes(redactSecrets(redactExactSecrets(text, exactValues)), PROCESS_TAIL_MAX_BYTES);
       return {
@@ -1647,8 +1477,6 @@ export class SandboxV1 extends DurableObject {
   ): Promise<PreemptOutcome> {
     const graceMs = Number.isFinite(opts.graceMs) ? Math.max(0, opts.graceMs) : 0;
 
-    // Refusals and the marker proof run through the same gate as every other
-    // container operation, so the proof still precedes the signal.
     const refusal = await this.exclusive(async (): Promise<PreemptOutcome | null> => {
       if (this.revoked) return { kind: "retired" };
       let container: Container;
@@ -1683,14 +1511,12 @@ export class SandboxV1 extends DurableObject {
       try {
         active.process.kill(15);
       } catch {
-        // An already-dead handle still answers through its exit code below.
       }
       const exited = await boundedAwait(active.process.exitCode, graceUntil);
       if (exited === AWAIT_EXPIRED) {
         try {
           active.process.kill(9);
         } catch {
-          // The exit code promise never settled; null is the honest answer.
         }
         mode = "forced-kill";
       } else {
@@ -1712,7 +1538,6 @@ export class SandboxV1 extends DurableObject {
       const status = parseSignalStatus(term.stdout);
       if (status === null) return { kind: "unavailable" };
       if (status === "gone") {
-        // The pid was already dead: one probe reads the recorded exit, if any.
         const observed = await this.observeProcess(marker, attemptId, {
           deadlineEpochMs: Date.now() + DEFAULT_EXEC_TIMEOUT_MS,
         });
@@ -1731,7 +1556,6 @@ export class SandboxV1 extends DurableObject {
           if (observed.state === "lost") break;
           const remaining = graceUntil - Date.now();
           if (remaining <= 0) {
-            // The grace passed while the pid was still alive: force it.
             mode = "forced-kill";
             await this.exclusive(async () => {
               try {
@@ -1740,7 +1564,6 @@ export class SandboxV1 extends DurableObject {
                   probeOnly: true,
                 });
               } catch {
-                // The force signal is best effort; teardown below still runs.
               }
             });
             break;
@@ -1804,11 +1627,6 @@ export class SandboxV1 extends DurableObject {
     });
   }
 
-  /**
-   * Persist the fence FIRST, then raise the in-memory flag: a failed put must
-   * leave both sides agreeing the slot is open (a later entry retries), never
-   * the memory claiming a fence the storage does not hold.
-   */
   private async fence(): Promise<void> {
     if (this.revoked) return;
     await this.ctx.storage.put(REVOKED_KEY, true);
@@ -1878,9 +1696,6 @@ export class SandboxV1 extends DurableObject {
     const stdinPayload = prepared === undefined ? this.assertBounds(command, opts) : prepared.stdin;
     const deadlineMs = opts?.deadlineEpochMs;
     const probeOnly = opts?.probeOnly === true;
-    // A probe keeps the whole remaining window (any positive remainder, the
-    // final second included); the paid exec keeps its kill reserve so
-    // `timeout --kill-after` can still reap the child.
     const reserveMs = probeOnly ? 0 : KILL_GRACE_MS;
     if (deadlineMs !== undefined && deadlineMs - Date.now() <= reserveMs) {
       return {
@@ -1926,9 +1741,6 @@ export class SandboxV1 extends DurableObject {
                 observe?.launchNonce ?? "",
                 command,
               ];
-    // `container.exec` itself can stall (readiness, supervisor). With an
-    // absolute deadline the call is bounded host-side too, so a wedged platform
-    // RPC cannot hold the DO's exclusive gate past the attempt's own instant.
     const execOptions = {
       cwd: opts?.cwd,
       env: opts?.env,
@@ -1981,11 +1793,6 @@ export class SandboxV1 extends DurableObject {
     if (stdinFailure !== undefined && output.exitCode === 0) {
       throw stdinFailure;
     }
-    // 125 alone proves nothing: `timeout` exits 125 when it cannot run the
-    // command, and the command may `exit 125` itself. Only the wrapper's own
-    // sentinel marks the refusal that ran BEFORE `exec`, so the command
-    // provably never started. 124 stays a real timeout kill (the platform's
-    // `timeout`), which is why the two codes differ.
     const stderrText = utf8.decode(output.stderr);
     if (output.exitCode === 125 && stderrText.includes(EXEC_DEADLINE_REFUSED_SENTINEL)) {
       return { kind: "deadline-spent", remainingMs: 0 };
@@ -2023,9 +1830,6 @@ export class SandboxV1 extends DurableObject {
           opened.describeError,
         );
       } catch (err) {
-        // A stream failure thrown out of the drain still carries what the
-        // evidence assembly attached before rethrowing, so the caller
-        // classifies the same reply lost AND records the bytes seen up to it.
         const failed = err as Error & { evidence?: ExecStreamEvidence | null };
         return {
           kind: "reply-lost",
@@ -2037,14 +1841,6 @@ export class SandboxV1 extends DurableObject {
     return this.drainExec(opened);
   }
 
-  /**
-   * The PAID exec's drain: both pipes are consumed WHILE the child runs, so
-   * each redacted stderr line reaches the Worker log before the reply settles.
-   * A failure keeps the row's classification unchanged — `reply-lost` with the
-   * same bounded cause contract, no `process.kill()`: a lost reply never proves
-   * the child stopped. The whole operation (streams, stdin delivery, exitCode,
-   * cleanup) stays inside the caller's deadline.
-   */
   private async execStreaming(
     process: ExecProcess,
     openedAtMs: number,
@@ -2056,7 +1852,6 @@ export class SandboxV1 extends DurableObject {
     const log = (fields: Record<string, unknown>): void => {
       writeWorkerLog("info", { attempt_id: observe.attemptId, ...fields });
     };
-    /** One retained piece of a stream: redacted text plus the original bytes it covers. */
     type TailSegment = { text: string; rawBytes: number; clean: boolean };
     const retained: TailSegment[] = [];
     let retainedStart = 0;
@@ -2072,14 +1867,8 @@ export class SandboxV1 extends DurableObject {
     let stderrPending = "";
     let pendingOversized = false;
     let incompletePendingReported = false;
-    // Both the raw and the JSON-escaped form of every exact secret: a prefixed
-    // or writer-truncated diagnostic may carry either, and we cannot know which
-    // parse boundary it crossed.
     const exactValues = exactSecretForms(observe.redact);
 
-    // The paid exec's evidence is maintained as bytes arrive (never awaited
-    // inside the readers): byte counts, the redacted stdout tail, milestones,
-    // forwarding/redaction notices and the deciding runner facts.
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let stdoutPending = "";
@@ -2108,7 +1897,6 @@ export class SandboxV1 extends DurableObject {
         last.detail = `${noticesDropped} dropped`;
         return;
       }
-      // The evicted retained entry AND the rejected one are both unrepresented.
       noticesDropped += 2;
       notices[NOTICE_MAX_ENTRIES - 1] = { notice: "truncated", detail: `${noticesDropped} dropped` };
     };
@@ -2127,12 +1915,6 @@ export class SandboxV1 extends DurableObject {
       facts[FACT_MAX_ENTRIES - 1] = { fact: "truncated", line: `${factsDropped} dropped` };
     };
 
-    /**
-     * The last `limit` bytes of the joined segments, with the ORIGINAL bytes
-     * those stored bytes represent. A segment whose redaction changed its text
-     * (`clean: false`) cannot be mapped back byte-for-byte, so a partial cut of
-     * one credits nothing; a clean segment credits exactly what survived.
-     */
     const tailBySegments = (
       segments: ReadonlyArray<TailSegment>,
       limit: number,
@@ -2146,8 +1928,6 @@ export class SandboxV1 extends DurableObject {
         const bytes = utf8Encoder.encode(segment.text).byteLength;
         if (bytes <= remaining) {
           parts.unshift(segment.text);
-          // A fully retained segment represents its whole original content,
-          // whatever redaction did to the text.
           raw += segment.rawBytes;
           remaining -= bytes;
           continue;
@@ -2159,12 +1939,6 @@ export class SandboxV1 extends DurableObject {
       const text = parts.join("");
       return text === "" ? { text: null, rawBytes: 0 } : { text, rawBytes: Math.min(raw, total) };
     };
-    /**
-     * Keep the retained segments within `limit` by trimming the OLDEST
-     * segment's head. A clean segment maps byte-for-byte, so its original-byte
-     * credit shrinks by exactly the removed text; a redaction-changed segment
-     * cannot be mapped and is dropped whole.
-     */
     const enforceRetainedBound = (
       segments: TailSegment[],
       start: number,
@@ -2193,8 +1967,6 @@ export class SandboxV1 extends DurableObject {
       const cut = bounded !== text;
       retained.push({
         text: bounded,
-        // A redaction-changed segment that had to be cut cannot be mapped to an
-        // original suffix at all: credit nothing. A clean one keeps its suffix.
         rawBytes: cut ? (clean ? Math.min(rawBytes, utf8Encoder.encode(bounded).byteLength) : 0) : rawBytes,
         clean: clean && !cut,
       });
@@ -2239,7 +2011,6 @@ export class SandboxV1 extends DurableObject {
       const segments = stdoutSegments.slice(stdoutTailStart);
       if (stdoutPending !== "") {
         const safe = redactLine(stdoutPending);
-        // An unterminated fragment keeps its exact bytes: no newline is invented.
         if (safe !== null) {
           segments.push({
             text: safe,
@@ -2253,7 +2024,6 @@ export class SandboxV1 extends DurableObject {
     const pendingEvidence = (): string => {
       if (stderrPending === "") return "";
       if (pendingOversized) {
-        // The head was trimmed before redaction could prove the remainder safe.
         if (!oversizedReported) {
           oversizedReported = true;
           log({ event: "runner_stderr_oversized", max_bytes: STDERR_PENDING_MAX_BYTES });
@@ -2276,7 +2046,6 @@ export class SandboxV1 extends DurableObject {
       }
       return redactSecrets(redactExactSecrets(stderrPending, exactValues));
     };
-    /** Original bytes the pending fragment contributes to the persisted tail. */
     const pendingRawBytes = (): number => {
       if (stderrPending === "" || pendingOversized) return 0;
       if (looksStructured(stderrPending)) {
@@ -2329,8 +2098,6 @@ export class SandboxV1 extends DurableObject {
               : await summarizeResult(rawStdout ?? mergeStdout(), exitCode, exactValues),
         };
       } catch {
-        // Evidence assembly is a diagnostic: a failure is `null`, never a
-        // changed outcome.
         return null;
       }
     };
@@ -2385,8 +2152,6 @@ export class SandboxV1 extends DurableObject {
     const onStderrLine = (raw: string, oversized: boolean, terminated: boolean): void => {
       if (raw.includes(EXEC_DEADLINE_REFUSED_SENTINEL)) refused = true;
       if (oversized) {
-        // The head was trimmed before any redaction could prove the remainder
-        // safe, so the WHOLE content is dropped: only the marker is evidence.
         if (!oversizedReported) {
           oversizedReported = true;
           log({ event: "runner_stderr_oversized", max_bytes: STDERR_PENDING_MAX_BYTES });
@@ -2401,7 +2166,6 @@ export class SandboxV1 extends DurableObject {
           pushNotice("stderr_incomplete", `bytes=${utf8Encoder.encode(raw).byteLength}`);
           return;
         }
-        // Only a line the stream actually terminated contributes a newline.
         retain(terminated ? `${safe}\n` : safe, utf8Encoder.encode(raw).byteLength + (terminated ? 1 : 0), safe === raw);
         recordStructuredFact(raw, safe);
         const progressEvent = runnerLineEvent(raw);
@@ -2446,9 +2210,6 @@ export class SandboxV1 extends DurableObject {
       }
     };
 
-    // Split complete lines FIRST, then apply the logical-line byte ceiling
-    // before ANY sanitizer runs: the same bytes get the same disposition no
-    // matter how the stream chunked them. Only the unterminated tail is trimmed.
     const consume = (text: string): void => {
       stderrPending += text;
       let index = stderrPending.indexOf("\n");
@@ -2515,8 +2276,6 @@ export class SandboxV1 extends DurableObject {
       }
     })();
 
-    // Observe the drains BEFORE waiting on stdin: a stalled credential write
-    // must not hide a stream failure, an exit code or the deadline.
     let stdinFailure: Error | undefined;
     let stdinWriter: WritableStreamDefaultWriter<Uint8Array> | undefined;
     let stdinReleased = false;
@@ -2537,8 +2296,6 @@ export class SandboxV1 extends DurableObject {
       if (stdinReleased || stdinWriter === undefined) return;
       stdinReleased = true;
       if (abort) {
-        // Start the abort BEFORE any deadline guard: a spent cleanup budget may
-        // skip WAITING for it, never the abort that releases the pending write.
         const aborted = stdinWriter.abort().then(
           () => undefined,
           () => undefined,
@@ -2553,8 +2310,6 @@ export class SandboxV1 extends DurableObject {
     };
     const streams = Promise.all([stdoutDone, stderrDone, process.exitCode]);
     const operation = Promise.all([streams, stdinDone]);
-    // The bounded wait may abandon `operation`; its later rejection must not
-    // surface as an unhandled rejection after the reply is already classified.
     void operation.catch(() => {});
 
     const cancelReaders = async (atMs: number = Date.now()): Promise<void> => {
@@ -2566,8 +2321,6 @@ export class SandboxV1 extends DurableObject {
       const joined =
         deadlineMs === undefined ? await operation : await boundedAwait(operation, deadlineMs + KILL_GRACE_MS);
       if (joined === AWAIT_EXPIRED) {
-        // ONE absolute cleanup instant for every pipe: drain, abort, cancel
-        // share it and can never add their own full bounds.
         const cleanupDeadline = Date.now() + CANCEL_BOUND_MS;
         await releaseStdin(true, cleanupDeadline);
         await cancelReaders(cleanupDeadline);
@@ -2575,19 +2328,11 @@ export class SandboxV1 extends DurableObject {
       }
       exitCode = joined[0][2];
     } catch (err) {
-      // One absolute cleanup instant, fixed when the failure is observed: the
-      // healthy-reader drain, the stdin abort/release and the reader
-      // cancellation all draw from it, so cleanup never costs N × the bound.
       const cleanupDeadline = Date.now() + CANCEL_BOUND_MS;
-      // An early exitCode/stdout failure must not discard stderr bytes already
-      // queued: give the healthy reader one bounded drain opportunity first.
       await boundedAwait(stderrDone.catch(() => undefined), cleanupDeadline);
       await releaseStdin(true, cleanupDeadline);
       await cancelReaders(cleanupDeadline);
       log({ event: "runner_exec_lost", cause: describeError(err), recent_stderr: recentStderr() });
-      // The throw keeps its classification; the evidence rides the error so
-      // `execCommand` returns it beside the same reply-lost answer. A frozen
-      // error object cannot carry it — that may not change the error thrown.
       try {
         (err as Error & { evidence?: ExecStreamEvidence | null }).evidence = await buildEvidence(null);
       } catch {}

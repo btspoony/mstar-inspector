@@ -66,7 +66,6 @@ export function execSensitiveValues(
   const values = [command];
   for (const token of command.split(/\s+/)) {
     values.push(token);
-    // `--token 'value'` is reported as `value`; keep both spellings.
     const unquoted = token.replace(/^['"]+|['"]+$/g, "");
     if (unquoted !== token) values.push(unquoted);
   }

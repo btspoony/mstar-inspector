@@ -30,18 +30,9 @@ export type SandboxObservation = {
   state: SandboxProcessState;
   pid: number | null;
   bootId: string | null;
-  /** Epoch milliseconds, recorded by the launcher inside the container. */
   startedAt: number | null;
   exitCode: number | null;
-  /** Epoch ms of the evidence stderr log's last write (the runner heartbeats on stderr); null when the probe could not read it. */
   lastOutputAtMs: number | null;
-  /**
-   * The per-launch nonce this evidence carries, or `null` when no launcher
-   * recorded one. It is minted by the caller BEFORE the paid exec and written
-   * into the evidence by the launcher itself, so a directory left by an earlier
-   * launch can only carry ITS nonce — which is how a consumer refuses stale
-   * evidence whose PID, start and exit still look internally consistent.
-   */
   launchNonce: string | null;
   stdoutTail: string | null;
   stderrTail: string | null;
