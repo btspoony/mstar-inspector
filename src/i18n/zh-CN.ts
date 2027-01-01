@@ -677,7 +677,7 @@ export const zhCN: WorkspaceDictionary = {
     groupPending: "尚无结论",
     groupReady: "审查通过",
     groupDone: "已结束",
-    searchPlaceholder: "搜索 PR (/)",
+    searchPlaceholder: "搜索 PR",
     queueDescription: "按门禁风险与轮次聚合。",
     noMatchTitle: "无匹配拉取请求",
     reverifyBadge: "复验中…",

@@ -581,3 +581,27 @@ describe("workspace review queue contract: context retention", () => {
     }
   });
 });
+
+describe("workspace review queue contract: repo deep link", () => {
+  test("?repo= sets the repo combobox and carries the repo filter param in the list request", async () => {
+    clearQueryCache();
+    const calls: string[] = [];
+    const rows = [ATTENTION, PENDING, READY];
+    const mounted = await mountView(createElement(PrQueuePage, { boot: BOOT }), {
+      fetch: detailFetchStub(rows, calls),
+      url: "http://localhost/dashboard/acme/prs?repo=acme/api",
+    });
+    try {
+      const { container } = mounted;
+      const combobox = () => container.querySelector<HTMLInputElement>('[role="combobox"]');
+      await waitFor(
+        () => container.querySelectorAll("[data-row-key]").length > 0 && combobox()?.value === "acme/api",
+      );
+      expect(combobox()?.value).toBe("acme/api");
+      expect(calls.some((url) => url.includes("/pull-requests?repo=acme%2Fapi"))).toBe(true);
+    } finally {
+      await mounted.unmount();
+      clearQueryCache();
+    }
+  });
+});

@@ -734,7 +734,7 @@ export const en = {
     groupPending: "No verdict yet",
     groupReady: "Passed",
     groupDone: "Ended",
-    searchPlaceholder: "Search PR (/)",
+    searchPlaceholder: "Search PR",
     queueDescription: "Grouped by gate status and round.",
     noMatchTitle: "No matching pull requests",
     reverifyBadge: "Re-verifying…",
