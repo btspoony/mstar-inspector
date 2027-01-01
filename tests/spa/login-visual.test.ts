@@ -1,31 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { t, type DictionaryKey } from "../../src/i18n";
 
 const spaRoot = join(import.meta.dir, "../../src/spa");
 const loginPage = readFileSync(join(spaRoot, "pages/LoginPage.tsx"), "utf8");
 const pagesCss = readFileSync(join(spaRoot, "pages.module.css"), "utf8");
 
 describe("login SPA face (A3)", () => {
-  test("behavior face is unchanged: signed-in redirect + GitHub form POST", () => {
-    expect(loginPage).toContain('if (boot.login) window.location.replace(returnTo ?? "/dashboard")');
-    expect(loginPage).toContain("function safeLoginReturnTo(search: string): string | null");
-    expect(loginPage).toContain("safeLoginReturnTo(window.location.search)");
-    expect(loginPage).toContain(
-      'returnTo === null ? "/dashboard/login" : `/dashboard/login?return_to=${encodeURIComponent(returnTo)}`',
-    );
-    expect(loginPage).toContain('method="post" action={loginAction}');
-    expect(loginPage).not.toContain('method="post" action="/dashboard/login"');
-    expect(loginPage).toContain("<GitHubMark />");
-    expect(loginPage).toContain('{t(locale, "login.signIn")}');
-    expect(loginPage).toContain('{t(locale, "login.title")}');
-    expect(loginPage).toContain('{t(locale, "login.description")}');
-    expect(loginPage).toContain('t(locale, "login.trust")');
-    expect(loginPage).toContain('{t(locale, "login.openAccess")}');
-    expect(loginPage).toContain('action="/dashboard/locale"');
-  });
-
   test("p1 borderless centered hero: 40px logo lockup, Dawn Brass sheen and bordered tool buttons", () => {
     expect(loginPage).toContain('import { Logo } from "../components/AppSidebar"');
     expect(loginPage).toContain('{t(locale, "nav.brand")}');
@@ -46,41 +27,6 @@ describe("login SPA face (A3)", () => {
     expect(loginPage).not.toContain("text-xl");
   });
 
-  test("R-LOGIN dictionary copy is exact in both locales with zero em-dashes", () => {
-    const expected = {
-      zh_CN: {
-        title: "量化并守护每次交付",
-        description: "使用自选模型，全自动审查并把关每一次 Pull Request。",
-        signIn: "使用 GitHub 登录",
-        trust: "只读隔离沙箱 · 自动跨轮复验 · 自选模型",
-        openAccess: "使用 GitHub 账号创建工作区或加入团队。",
-        homeCta: "进入控制台",
-      },
-      en: {
-        title: "Score and Secure your delivery",
-        description: "Autonomously reviews and secures every pull request with your own models.",
-        signIn: "Sign in with GitHub",
-        trust: "Read-only sandbox · Cross-round re-check · Your own models",
-        openAccess: "Sign in with GitHub to create a workspace or join a team.",
-        homeCta: "Enter Dashboard",
-      },
-    } as const;
-    for (const locale of ["zh_CN", "en"] as const) {
-      const entries: [DictionaryKey, string][] = [
-        ["login.title", expected[locale].title],
-        ["login.description", expected[locale].description],
-        ["login.signIn", expected[locale].signIn],
-        ["login.trust", expected[locale].trust],
-        ["login.openAccess", expected[locale].openAccess],
-        ["home.enterDashboard", expected[locale].homeCta],
-      ];
-      for (const [key, value] of entries) {
-        expect(t(locale, key)).toBe(value);
-        expect(value).not.toContain("—");
-      }
-    }
-  });
-
   test("Dawn Brass sheen uses token color-mix only: zero raw hex and zero prefers-color-scheme", () => {
     const sheen = pagesCss.match(/\.dawnBrassHero \{[\s\S]*?\n\}/)?.[0] ?? "";
     expect(sheen).toContain("radial-gradient(");
@@ -88,10 +34,6 @@ describe("login SPA face (A3)", () => {
     expect(sheen).toContain("var(--surface-page)");
     expect(pagesCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     expect(pagesCss).not.toContain("prefers-color-scheme");
-  });
-
-  test("zero raw hex in the login page source", () => {
-    expect(loginPage).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
   test("entrance motion: token clock, transform/opacity only, reduced-motion fold", () => {

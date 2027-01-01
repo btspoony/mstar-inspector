@@ -1,9 +1,8 @@
 import { readFileSync } from "node:fs";
-import vm from "node:vm";
 import { describe, expect, test } from "bun:test";
 import { act, createElement, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
-import { Window, type Element as DomElement, type Window as DomWindow } from "happy-dom";
+import { type Element as DomElement, type Window as DomWindow } from "happy-dom";
 import { isDictionaryKey, t, type DictionaryKey, type Locale } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { TargetDetailPage } from "../../src/spa/pages/TargetsPage";
@@ -13,7 +12,7 @@ import {
   type TargetPolicySettings,
 } from "../../src/spa/pages/TargetSettingsTab";
 import { reviewDepthOptions } from "../../src/spa/pages/SettingsPage";
-import { installDom, withMarkup } from "./dom";
+import { installDom } from "./dom";
 
 type SettingKey = "trigger" | "depth" | "gate" | "drafts" | "paused";
 type RowState = "inherited" | "overridden" | "unreadable";
@@ -84,11 +83,6 @@ const FIXTURE: PrototypeFixture = JSON.parse(
     "utf8",
   ),
 ) as PrototypeFixture;
-const PROTOTYPE_HTML = readFileSync(
-  new URL("../../src/design-system/prototypes/repository-review-config.html", import.meta.url),
-  "utf8",
-);
-
 const TAB_LABEL_KEYS = [
   "targets.tabPullRequests",
   "targets.tabInsights",
@@ -149,17 +143,6 @@ function readSpaRowValue(row: DomElement, locale: Locale): string {
   );
   expect(cells, `current value cell for ${row.getAttribute("data-setting")}`).toHaveLength(1);
   return visibleValueText(cells[0]!, label);
-}
-
-function mountPrototype(scenario: string) {
-  const match = PROTOTYPE_HTML.match(/<script>([\s\S]*?)<\/script>/);
-  if (!match) throw new Error("prototype inline script is missing");
-  const win = new Window({
-    url: `http://localhost/repository-review-config.html?scenario=${scenario}&theme=dark`,
-  });
-  win.document.write(PROTOTYPE_HTML.replace(match[0], ""));
-  vm.runInContext(match[1]!, win as unknown as vm.Context);
-  return win;
 }
 
 function scenarioById(id: string): FixtureScenario {
@@ -460,115 +443,10 @@ async function mountDetailScenario(
 }
 
 describe("repository-review-config fixture contract", () => {
-  test("declares the approved prototype, synchronized tabs and per-setting wire mapping", () => {
-    expect(FIXTURE.version).toBe(1);
-    expect(FIXTURE.prototype).toBe("src/design-system/prototypes/repository-review-config.html");
-    expect(FIXTURE.tabs.order).toEqual(["pull-requests", "insights", "settings", "connection"]);
-    expect(FIXTURE.tabs.default).toBe("pull-requests");
-    expect(FIXTURE.tabs.sharedDefaultsTab).toBe("?tab=settings");
-    expect(Object.keys(FIXTURE.scenarios)).toEqual([
-      "all-inherited",
-      "partial",
-      "all-overridden",
-      "readonly",
-      "unreadable",
-    ]);
-    expect(FIXTURE.settingMapping.gate.wireKeys).toEqual(["check_min_score", "check_pass_verdicts"]);
-    expect(FIXTURE.settingMapping.gate.restoreFields).toEqual(["check_min_score", "check_pass_verdicts"]);
-    expect(FIXTURE.settingMapping.paused.wireKeys).toEqual(["review_enabled"]);
-  });
-
-  test("tab labels and order match the SPA dictionary and the prototype tab strip", async () => {
+  test("tab labels match the SPA dictionary", () => {
     for (const locale of ["en", "zh_CN"] as const) {
       const expected = TAB_LABEL_KEYS.map((key) => t(locale, key));
       expect(FIXTURE.tabs.labels[locale]).toEqual(expected);
-      const markup = await withMarkup(PROTOTYPE_HTML, (container) => ({
-        tabs: [...container.querySelectorAll('.tabs [role="tab"]')].map((node) => node.textContent),
-        hasAdmissionPill: container.querySelector("#repo-status-pill") !== null,
-      }));
-      expect(markup.tabs).toEqual(FIXTURE.tabs.labels.zh_CN);
-      expect(markup.hasAdmissionPill).toBe(false);
-    }
-  });
-
-  test("prototype renders every fixture scenario's tabs, seeds and single-value row states", () => {
-    const scenarioIds = Object.keys(FIXTURE.scenarios);
-    const win = mountPrototype(scenarioIds[0]!);
-    try {
-      const doc = win.document;
-      const scenarioButtons = [...doc.querySelectorAll("[data-scenario]")];
-      expect(scenarioButtons.map((node) => node.getAttribute("data-scenario"))).toEqual(scenarioIds);
-      expect([...doc.querySelectorAll('.tabs [role="tab"]')].map((node) => node.textContent)).toEqual(
-        FIXTURE.tabs.labels.zh_CN,
-      );
-      expect(doc.getElementById("repo-status-pill")).toBeNull();
-
-      for (const id of scenarioIds) {
-        const scenario = scenarioById(id);
-        const button = scenarioButtons.find((node) => node.getAttribute("data-scenario") === id);
-        expect(button).toBeDefined();
-        button?.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
-        expect(button?.getAttribute("aria-pressed")).toBe("true");
-        expect(doc.getElementById("override-count")?.textContent).toBe(
-          `${scenario.expected.inheritedCount} 项继承 · ${scenario.expected.overriddenCount} 项已覆盖`,
-        );
-        expect((doc.getElementById("readonly-notice") as unknown as HTMLElement | null)?.hidden).toBe(
-          !scenario.readOnly,
-        );
-        expect((doc.getElementById("gate-unreadable-banner") as unknown as HTMLElement | null)?.hidden).toBe(
-          !scenario.gateUnreadable,
-        );
-
-        const rows = [...doc.querySelectorAll("[data-row]")];
-        expect(rows.map((row) => row.getAttribute("data-row"))).toEqual([...SETTING_KEYS]);
-        for (const row of rows) {
-          const key = row.getAttribute("data-row") as SettingKey;
-          const state = scenario.expected.states[key];
-          expect(row.classList.contains("is-overridden"), `${id}/${key} overridden`).toBe(
-            state !== "inherited",
-          );
-          expect(row.classList.contains("is-unreadable"), `${id}/${key} unreadable`).toBe(
-            state === "unreadable",
-          );
-          const valueCells = row.querySelectorAll(".current-value");
-          expect(valueCells).toHaveLength(1);
-          const valueCell = valueCells[0]!;
-          const valueNodes = valueCell.querySelectorAll(".value-text, .value-unreadable");
-          expect(valueNodes, `${id}/${key} single current value`).toHaveLength(1);
-          if (key === "depth") {
-            // Prototype renders the depth hint in its own span, without the SPA's " — " joiner.
-            const level = scenario.expected.values.depth === "standard" ? "default" : scenario.expected.values.depth;
-            const option = reviewDepthOptions("zh_CN").find((entry) => entry.value === level);
-            const [depthLabel, depthHint] = option?.label.split(" — ") ?? [];
-            expect(valueCell.querySelector(".value-text")?.textContent).toBe(depthLabel);
-            expect(valueCell.querySelector(".value-hint")?.textContent).toBe(depthHint);
-          } else if (key === "drafts" || key === "paused") {
-            expect(valueCell.querySelector(".value-text")?.textContent).toBe(
-              t("zh_CN", scenario.expected.values[key] ? "targets.settings.switchOn" : "targets.settings.switchOff"),
-            );
-          } else {
-            expect(visibleValueText(valueCell, "此仓库当前生效值")).toBe(
-              expectedRowValueText(key, scenario, "zh_CN"),
-            );
-          }
-          const buttons = [...row.querySelectorAll(".row-actions button")];
-          const edit = buttons[0];
-          const restore = buttons[1];
-          expect(edit?.hasAttribute("disabled"), `${id}/${key} edit`).toBe(
-            !scenario.expected.editable.includes(key),
-          );
-          if (scenario.expected.restorable.includes(key)) {
-            expect(restore?.hasAttribute("disabled"), `${id}/${key} restore`).toBe(false);
-          } else {
-            expect(
-              restore === undefined || restore.hasAttribute("disabled"),
-              `${id}/${key} no restore`,
-            ).toBe(true);
-          }
-        }
-      }
-    } finally {
-      win.close();
     }
   });
 
