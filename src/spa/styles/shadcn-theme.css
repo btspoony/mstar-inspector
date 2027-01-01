@@ -503,6 +503,12 @@ body {
     margin-right: -8px;
   }
 
+  /* Reserve vertical room so the ±11px fillets clear the single scroll port
+     at both ends of the nav list. */
+  [data-slot="sidebar"][data-state="expanded"] [data-slot="sidebar-content"] {
+    padding-block: 4px;
+  }
+
   [data-slot="sidebar"][data-state="expanded"] [data-slot="sidebar-menu-button"] {
     width: calc(100% - 10px);
     margin-right: 10px;
@@ -512,8 +518,9 @@ body {
   .orbit-sidebar:not(.orbit-sidebar-collapsed) .orbit-nav-item[data-active="true"] {
     position: relative;
     z-index: 3;
-    width: 100%;
+    width: calc(100% + 8px);
     margin-right: -1px;
+    overflow: visible;
     padding-right: 20px;
     border: 1px solid transparent;
     border-right: 0;

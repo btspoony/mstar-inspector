@@ -275,6 +275,31 @@ describe("sidebar hover hierarchy recipe (AD-622)", () => {
   });
 });
 
+describe("desktop fused sidebar tab (memo-005)", () => {
+  const fusedBlock =
+    themeCSS.match(/@media\s*\(\s*min-width\s*:\s*851px\s*\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+  const activeRule =
+    fusedBlock.match(
+      /\[data-slot="sidebar"\]\[data-state="expanded"\] \[data-slot="sidebar-menu-button"\]\[data-active="true"\][^{]*\{([^}]*)\}/,
+    )?.[1] ?? "";
+
+  test("the active tab spans the 8px group padding to the sidebar edge", () => {
+    expect(fusedBlock).not.toBe("");
+    expect(activeRule).toMatch(/width:\s*calc\(100%\s*\+\s*8px\)/);
+    expect(activeRule).toMatch(/margin-right:\s*-1px\b/);
+  });
+
+  test("the active tab unclips its concave fillets and the scroll container reserves their extents", () => {
+    expect(activeRule).toMatch(/overflow:\s*visible\b/);
+    const contentRule =
+      fusedBlock.match(
+        /\[data-slot="sidebar"\]\[data-state="expanded"\] \[data-slot="sidebar-content"\]\s*\{([^}]*)\}/,
+      )?.[1] ?? "";
+    expect(contentRule).toMatch(/padding-(?:top|block)\s*:/);
+    expect(contentRule).toMatch(/padding-(?:bottom|block)\s*:/);
+  });
+});
+
 describe("top-bar workspace switcher (mounted)", () => {
   const boot: SpaBoot = {
     locale: "en",
