@@ -3780,20 +3780,6 @@ describe("createReviewConsumer", () => {
     expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(false);
   });
 
-  test("a KV fault on the skip's proof read reviews normally and says so once", async () => {
-    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const db = await createSeededTestD1();
-    await seedPrHead(db, { headSha: NEW_SHA, headAt: NEW_AT });
-    h.kvState.getError = new Error("kv down");
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
-
-    await consumer(h.makeBatch(makePayload({ head_sha: SHA, head_at: OLD_AT })));
-
-    expect(reviewCount(db)).toBe(1);
-    expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(false);
-    expect(h.logLines.filter((l) => l.level === "warn" && l.msg.includes("supersede KV read failed"))).toHaveLength(1);
-  });
-
   // A rerun's KV claim lives under `{idemKey}:rerun:{check_run_id}`, so the
   // supersede gate's plain-key read can never see it — the D1 leg finds the
   // row, then corroborates it with that rerun claim (the row alone cannot
@@ -3818,117 +3804,9 @@ describe("createReviewConsumer", () => {
       rerunCheckRunId: rerequestedId,
     });
 
-  // Per §2.2 a rerun only really re-reviews while its head is still the PR
-  // head; here NEW_SHA IS the head. The row's `check_run_id` is still NULL
-  // (mid-attach) — only `attempt_key` names the rerequested run 7002 the
-  // claim keys on — so its in-flight attempt supersedes the stale delivery
-  // rather than letting it pay for a review of old code.
-  test("a newer head whose only job proof is a rerun's in-flight check row AND its rerun claim still supersedes the delivery", async () => {
-    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const db = await createSeededTestD1();
-    await seedPrHead(db, { headSha: NEW_SHA, headAt: NEW_AT });
-    db.raw
-      .prepare(
-        `INSERT INTO review_checks
-           (id, app_id, github_app_id, installation_id, owner, repo, pr_number, head_sha,
-            triggered_by, action, attempt_key, generation, external_id, check_run_id,
-            create_state, holder, lease_epoch, lease_until_ms, execution_deadline_ms,
-            desired, desired_title, desired_summary, observed, recovery_state,
-            publication_id, attempts, next_attempt_ms, last_error, terminal_ms,
-            created_ms, updated_ms)
-         VALUES ('rerun-check', ?, 424242, 123, 'acme', 'widgets', 42, ?,
-                 'check_run', 'rerequested', ?, 1, 'mstar-check:v1:rerun-check:1', NULL,
-                 'known', NULL, 1, NULL, 900, 'in_progress', 'mstar review', 'rerunning',
-                 'in_progress', 'pending', NULL, 0, NULL, NULL, NULL, 1, 1)`,
-      )
-      .run(TEST_APP_ID, NEW_SHA, RERUN_ATTEMPT_KEY(7002));
-    h.kvState.entries.set(RERUN_KEY(NEW_SHA, 7002), "1");
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+  type OpenCheckRow = { id: string; triggeredBy: string; action: string; attemptKey: string; summary: string };
 
-    await consumer(h.makeBatch(makePayload({ head_sha: SHA, head_at: OLD_AT })));
-
-    expect(h.sandbox.calls).toHaveLength(0);
-    expect(h.messageAckCalls).toEqual([{ attempts: 1 }]);
-    expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(true);
-    expect(h.kvPuts).toContainEqual({
-      key: ENQUEUED_KEY(SHA),
-      value: "superseded",
-      options: { expirationTtl: IDEMPOTENCY_SECONDS },
-    });
-    expect(reviewCount(db)).toBe(0);
-  });
-
-  // The reverse of the rerun row: a REFUSED delivery (quota / entitlement)
-  // attaches the same nonterminal `review_checks` row at beforeEnqueue yet
-  // never enqueues, so the row carries `triggered_by='pull_request'` and no
-  // rerun claim exists. The probe must NOT supersede the stale delivery —
-  // otherwise the newer head is never reviewed at all.
-  test("a newer head whose only check row is a refused delivery's attach does NOT supersede", async () => {
-    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const db = await createSeededTestD1();
-    await seedPrHead(db, { headSha: NEW_SHA, headAt: NEW_AT });
-    db.raw
-      .prepare(
-        `INSERT INTO review_checks
-           (id, app_id, github_app_id, installation_id, owner, repo, pr_number, head_sha,
-            triggered_by, action, attempt_key, generation, external_id, check_run_id,
-            create_state, holder, lease_epoch, lease_until_ms, execution_deadline_ms,
-            desired, desired_title, desired_summary, observed, recovery_state,
-            publication_id, attempts, next_attempt_ms, last_error, terminal_ms,
-            created_ms, updated_ms)
-         VALUES ('refused-check', ?, 424242, 123, 'acme', 'widgets', 42, ?,
-                 'pull_request', 'synchronize', 'refused-attempt-key', 1, 'mstar-check:v1:refused:1', NULL,
-                 'known', NULL, 1, NULL, 900, 'in_progress', 'mstar review', 'pending',
-                 'in_progress', 'pending', NULL, 0, NULL, NULL, NULL, 1, 1)`,
-      )
-      .run(TEST_APP_ID, NEW_SHA);
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
-
-    await consumer(h.makeBatch(makePayload({ head_sha: SHA, head_at: OLD_AT })));
-
-    expect(h.sandbox.calls.length).toBeGreaterThan(0);
-    expect(reviewCount(db)).toBe(1);
-    expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(false);
-  });
-
-  // Same row as the supersede case (`triggered_by='check_run'`, a real
-  // `#rerun:7002` attempt key, `check_run_id` still NULL mid-attach) but the
-  // matching `{idemKey}:rerun:{id}` claim is absent — the attach may still be
-  // settling its own delivery, so the row alone is not queue proof.
-  test("a rerun check row without its rerun claim does NOT supersede the delivery", async () => {
-    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const db = await createSeededTestD1();
-    await seedPrHead(db, { headSha: NEW_SHA, headAt: NEW_AT });
-    db.raw
-      .prepare(
-        `INSERT INTO review_checks
-           (id, app_id, github_app_id, installation_id, owner, repo, pr_number, head_sha,
-            triggered_by, action, attempt_key, generation, external_id, check_run_id,
-            create_state, holder, lease_epoch, lease_until_ms, execution_deadline_ms,
-            desired, desired_title, desired_summary, observed, recovery_state,
-            publication_id, attempts, next_attempt_ms, last_error, terminal_ms,
-            created_ms, updated_ms)
-         VALUES ('rerun-check-no-claim', ?, 424242, 123, 'acme', 'widgets', 42, ?,
-                 'check_run', 'rerequested', ?, 1, 'mstar-check:v1:rerun-check-no-claim:1', NULL,
-                 'known', NULL, 1, NULL, 900, 'in_progress', 'mstar review', 'rerunning',
-                 'in_progress', 'pending', NULL, 0, NULL, NULL, NULL, 1, 1)`,
-      )
-      .run(TEST_APP_ID, NEW_SHA, RERUN_ATTEMPT_KEY(7002));
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
-
-    await consumer(h.makeBatch(makePayload({ head_sha: SHA, head_at: OLD_AT })));
-
-    expect(h.sandbox.calls.length).toBeGreaterThan(0);
-    expect(reviewCount(db)).toBe(1);
-    expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(false);
-  });
-
-  // A nonterminal `review_checks` row seed; `id` doubles as the external_id
-  // stem so two rows never collide on the UNIQUE(external_id) constraint.
-  const seedOpenCheckRow = (
-    db: TestD1,
-    row: { id: string; triggeredBy: string; action: string; attemptKey: string; summary: string },
-  ): void => {
+  const seedOpenCheckRow = (db: TestD1, row: OpenCheckRow): void => {
     db.raw
       .prepare(
         `INSERT INTO review_checks
@@ -3955,192 +3833,224 @@ describe("createReviewConsumer", () => {
       );
   };
 
-  // One head can hold MULTIPLE nonterminal rows: a quota-refused
-  // `pull_request` attach (no claim) plus a real `check_run` rerun (claim
-  // under `:rerun:7002`). A `LIMIT 1` probe that happened to pick the refused
-  // row returned false and let the stale delivery pay for old code. The
-  // refused row is seeded FIRST so a first-row pick would hit it — the scan
-  // must look past it and find the rerun's claim.
-  test("a refused check row beside a rerun row does not hide the rerun's claim — the delivery still supersedes", async () => {
-    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const db = await createSeededTestD1();
-    await seedPrHead(db, { headSha: NEW_SHA, headAt: NEW_AT });
-    seedOpenCheckRow(db, {
-      id: "refused-check-mixed",
-      triggeredBy: "pull_request",
-      action: "synchronize",
-      attemptKey: "refused-attempt-key-mixed",
-      summary: "pending",
-    });
-    seedOpenCheckRow(db, {
-      id: "rerun-check-mixed",
-      triggeredBy: "check_run",
-      action: "rerequested",
-      attemptKey: RERUN_ATTEMPT_KEY(7002),
-      summary: "rerunning",
-    });
-    h.kvState.entries.set(RERUN_KEY(NEW_SHA, 7002), "1");
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
-
-    await consumer(h.makeBatch(makePayload({ head_sha: SHA, head_at: OLD_AT })));
-
-    expect(h.sandbox.calls).toHaveLength(0);
-    expect(h.messageAckCalls).toEqual([{ attempts: 1 }]);
-    expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(true);
-    expect(reviewCount(db)).toBe(0);
+  const rerunCheckRow = (id: string): OpenCheckRow => ({
+    id,
+    triggeredBy: "check_run",
+    action: "rerequested",
+    attemptKey: RERUN_ATTEMPT_KEY(7002),
+    summary: "rerunning",
   });
 
-  // Same two rows, but no `{idemKey}:rerun:7002` claim exists — the rerun
-  // row alone cannot prove a queued job, and the refused row proves nothing.
-  test("refused + rerun rows without the rerun claim do NOT supersede", async () => {
-    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const db = await createSeededTestD1();
-    await seedPrHead(db, { headSha: NEW_SHA, headAt: NEW_AT });
-    seedOpenCheckRow(db, {
-      id: "refused-check-mixed2",
-      triggeredBy: "pull_request",
-      action: "synchronize",
-      attemptKey: "refused-attempt-key-mixed2",
-      summary: "pending",
-    });
-    seedOpenCheckRow(db, {
-      id: "rerun-check-mixed2",
-      triggeredBy: "check_run",
-      action: "rerequested",
-      attemptKey: RERUN_ATTEMPT_KEY(7002),
-      summary: "rerunning",
-    });
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
-
-    await consumer(h.makeBatch(makePayload({ head_sha: SHA, head_at: OLD_AT })));
-
-    expect(h.sandbox.calls.length).toBeGreaterThan(0);
-    expect(reviewCount(db)).toBe(1);
-    expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(false);
+  const refusedCheckRow = (id: string, attemptKey: string): OpenCheckRow => ({
+    id,
+    triggeredBy: "pull_request",
+    action: "synchronize",
+    attemptKey,
+    summary: "pending",
   });
 
-  // Same gate, other D1 leg: a finished `reviews` row for the newer head is
-  // proof the head needs no second delivery, even with no KV claim at all.
-  test("a newer head whose only proof is a finished reviews row still supersedes the delivery", async () => {
-    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const db = await createSeededTestD1();
-    await seedPrHead(db, { headSha: NEW_SHA, headAt: NEW_AT });
-    db.raw
-      .prepare(
-        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, verdict)
-         VALUES ('review-of-new-head', 123, 'acme', 'widgets', 42, ?, 'ship it')`,
-      )
-      .run(NEW_SHA);
-  syncReviewBotColumn(db);
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+  type GateRow = {
+    name: string;
+    ledger?: { headSha?: string; headAt: string | null } | null;
+    payload?: Partial<ReviewJobPayload>;
+    kv?: { own?: string; new?: string; rerun?: string };
+    kvError?: boolean;
+    checkRows?: OpenCheckRow[];
+    finishedReview?: boolean;
+    ledgerFault?: boolean;
+    outcome: "reviewed" | "superseded";
+    warn?: string;
+    warnOnce?: string;
+    supersededPut?: boolean;
+  };
 
-    await consumer(h.makeBatch(makePayload({ head_sha: SHA, head_at: OLD_AT })));
-
-    expect(h.sandbox.calls).toHaveLength(0);
-    expect(h.messageAckCalls).toEqual([{ attempts: 1 }]);
-    expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(true);
-    expect(h.kvPuts.some((p) => p.key === ENQUEUED_KEY(SHA) && p.value === "superseded")).toBe(true);
-    expect(reviewCount(db)).toBe(1);
-  });
-
-  test("the ledger's own sha is never skipped, whatever the stamps say (AC-2)", async () => {
-    for (const [ledgerAt, payloadAt] of [
+  const SUPERSEDE_GATE_ROWS: readonly GateRow[] = [
+    {
+      name: "a newer ledger commit with NO queued job is reviewed, not skipped (open mode / ignored delivery)",
+      outcome: "reviewed",
+    },
+    {
+      name: "an unknown ledger stamp fails open even with a queued job for another sha",
+      ledger: { headAt: null },
+      kv: { new: "1" },
+      outcome: "reviewed",
+    },
+    ...(["dropped", "failed", "paused", "degraded", "superseded"] as const).map(
+      (claim): GateRow => ({
+        name: `a newer commit whose job was ${claim} is reviewed, not skipped`,
+        kv: { new: claim },
+        outcome: "reviewed",
+      }),
+    ),
+    {
+      name: "a completed review of the newer commit is proof — the delivery is skipped",
+      kv: { new: "done" },
+      outcome: "superseded",
+    },
+    {
+      name: "a supersede skip never erases an already-reviewed sha's done claim",
+      kv: { own: "done", new: "1" },
+      outcome: "superseded",
+      supersededPut: false,
+    },
+    {
+      name: "a force-push back to a superseded sha reviews it — the claim is not a tombstone (A → B → A)",
+      ledger: { headSha: SHA, headAt: NEW_AT },
+      kv: { own: "superseded" },
+      outcome: "reviewed",
+    },
+    {
+      name: "a KV fault on the skip's proof read reviews normally and says so once",
+      kvError: true,
+      outcome: "reviewed",
+      warnOnce: "supersede KV read failed",
+    },
+    {
+      name: "a newer head whose only job proof is a rerun's in-flight check row AND its rerun claim still supersedes the delivery",
+      kv: { rerun: "1" },
+      checkRows: [rerunCheckRow("rerun-check")],
+      outcome: "superseded",
+      supersededPut: true,
+    },
+    {
+      name: "a newer head whose only check row is a refused delivery's attach does NOT supersede",
+      checkRows: [refusedCheckRow("refused-check", "refused-attempt-key")],
+      outcome: "reviewed",
+    },
+    {
+      name: "a rerun check row without its rerun claim does NOT supersede the delivery",
+      checkRows: [rerunCheckRow("rerun-check-no-claim")],
+      outcome: "reviewed",
+    },
+    {
+      name: "a refused check row beside a rerun row does not hide the rerun's claim — the delivery still supersedes",
+      kv: { rerun: "1" },
+      checkRows: [
+        refusedCheckRow("refused-check-mixed", "refused-attempt-key-mixed"),
+        rerunCheckRow("rerun-check-mixed"),
+      ],
+      outcome: "superseded",
+    },
+    {
+      name: "refused + rerun rows without the rerun claim do NOT supersede",
+      checkRows: [
+        refusedCheckRow("refused-check-mixed2", "refused-attempt-key-mixed2"),
+        rerunCheckRow("rerun-check-mixed2"),
+      ],
+      outcome: "reviewed",
+    },
+    {
+      name: "a newer head whose only proof is a finished reviews row still supersedes the delivery",
+      finishedReview: true,
+      outcome: "superseded",
+      supersededPut: true,
+    },
+    ...([
       [OLD_AT, OLD_AT],
       [OLD_AT, NEW_AT],
       [NEW_AT, OLD_AT],
-    ] as const) {
-      h = createConsumerHarness();
-      freshChecks();
+    ] as const).map(
+      ([ledgerAt, payloadAt]): GateRow => ({
+        name: `the ledger's own sha is never skipped, whatever the stamps say (AC-2: ledger ${ledgerAt} / payload ${payloadAt})`,
+        ledger: { headSha: SHA, headAt: ledgerAt },
+        payload: { head_sha: SHA, head_at: payloadAt },
+        kv: { own: "1" },
+        outcome: "reviewed",
+      }),
+    ),
+    {
+      name: "a different sha at the ledger's own stamp is reviewed, not skipped (AC-3)",
+      payload: { head_sha: SHA, head_at: NEW_AT },
+      kv: { new: "1" },
+      outcome: "reviewed",
+    },
+    {
+      name: "an older ledger stamp never blocks a newer payload stamp (AC-3)",
+      ledger: { headAt: OLD_AT },
+      payload: { head_sha: SHA, head_at: NEW_AT },
+      kv: { new: "1" },
+      outcome: "reviewed",
+    },
+    {
+      name: "an unreadable ledger never skips the delivery (AC-7)",
+      ledgerFault: true,
+      outcome: "reviewed",
+      warn: "fail-open",
+    },
+    {
+      name: "an absent ledger row never skips the delivery (AC-7)",
+      ledger: null,
+      outcome: "reviewed",
+    },
+    {
+      name: "a job without a payload stamp takes today's path untouched (AC-6: issue_comment)",
+      payload: { head_sha: SHA, triggered_by: "issue_comment", action: "created" },
+      outcome: "reviewed",
+    },
+    {
+      name: "a job without a payload stamp takes today's path untouched (AC-6: no head_at)",
+      payload: { head_sha: SHA },
+      outcome: "reviewed",
+    },
+  ];
+
+  for (const row of SUPERSEDE_GATE_ROWS) {
+    test(row.name, async () => {
       h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
       const db = await createSeededTestD1();
-      await seedPrHead(db, { headSha: SHA, headAt: ledgerAt });
-      h.kvState.entries.set(ENQUEUED_KEY(SHA), "1");
-      const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+      const ledger = row.ledger === undefined ? { headSha: NEW_SHA, headAt: NEW_AT } : row.ledger;
+      if (ledger !== null) await seedPrHead(db, { headSha: ledger.headSha ?? NEW_SHA, headAt: ledger.headAt });
+      if (row.kv?.own !== undefined) h.kvState.entries.set(ENQUEUED_KEY(SHA), row.kv.own);
+      if (row.kv?.new !== undefined) h.kvState.entries.set(ENQUEUED_KEY(NEW_SHA), row.kv.new);
+      if (row.kv?.rerun !== undefined) h.kvState.entries.set(RERUN_KEY(NEW_SHA, 7002), row.kv.rerun);
+      if (row.kvError === true) h.kvState.getError = new Error("kv down");
+      for (const checkRow of row.checkRows ?? []) seedOpenCheckRow(db, checkRow);
+      if (row.finishedReview === true) {
+        db.raw
+          .prepare(
+            `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, verdict)
+             VALUES ('review-of-new-head', 123, 'acme', 'widgets', 42, ?, 'ship it')`,
+          )
+          .run(NEW_SHA);
+        syncReviewBotColumn(db);
+      }
+      const envDb = row.ledgerFault === true ? dbFailingOn(db, "FROM pull_requests") : db;
+      const consumer = createReviewConsumer(await h.makeEnv({ DB: envDb as never }), h.testLog, h.overrides);
 
-      await consumer(h.makeBatch(makePayload({ head_sha: SHA, head_at: payloadAt })));
+      await consumer(h.makeBatch(makePayload(row.payload ?? { head_sha: SHA, head_at: OLD_AT })));
 
-      expect(h.sandbox.calls.length).toBeGreaterThan(0);
-      expect(reviewCount(db)).toBe(1);
-      expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(false);
-    }
-  });
-
-  test("a different sha at the ledger's own stamp is reviewed, not skipped (AC-3)", async () => {
-    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const db = await createSeededTestD1();
-    await seedPrHead(db, { headSha: NEW_SHA, headAt: NEW_AT });
-    h.kvState.entries.set(ENQUEUED_KEY(NEW_SHA), "1");
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
-
-    await consumer(h.makeBatch(makePayload({ head_sha: SHA, head_at: NEW_AT })));
-
-    expect(h.sandbox.calls.length).toBeGreaterThan(0);
-    expect(reviewCount(db)).toBe(1);
-    expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(false);
-  });
-
-  test("an older ledger stamp never blocks a newer payload stamp (AC-3)", async () => {
-    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const db = await createSeededTestD1();
-    await seedPrHead(db, { headSha: NEW_SHA, headAt: OLD_AT });
-    h.kvState.entries.set(ENQUEUED_KEY(NEW_SHA), "1");
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
-
-    await consumer(h.makeBatch(makePayload({ head_sha: SHA, head_at: NEW_AT })));
-
-    expect(h.sandbox.calls.length).toBeGreaterThan(0);
-    expect(reviewCount(db)).toBe(1);
-    expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(false);
-  });
-
-  test("an unreadable ledger never skips the delivery (AC-7)", async () => {
-    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const db = await createSeededTestD1();
-    await seedPrHead(db, { headSha: NEW_SHA, headAt: NEW_AT });
-    const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: dbFailingOn(db, "FROM pull_requests") as never }),
-      h.testLog,
-      h.overrides,
-    );
-
-    await consumer(h.makeBatch(makePayload({ head_sha: SHA, head_at: OLD_AT })));
-
-    expect(h.sandbox.calls.length).toBeGreaterThan(0);
-    expect(reviewCount(db)).toBe(1);
-    expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(false);
-    expect(h.logLines.some((l) => l.level === "warn" && l.msg.includes("fail-open"))).toBe(true);
-  });
-
-  test("an absent ledger row never skips the delivery (AC-7)", async () => {
-    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const db = await createSeededTestD1();
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
-
-    await consumer(h.makeBatch(makePayload({ head_sha: SHA, head_at: OLD_AT })));
-
-    expect(h.sandbox.calls.length).toBeGreaterThan(0);
-    expect(reviewCount(db)).toBe(1);
-    expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(false);
-  });
-
-  test("a job without a payload stamp takes today's path untouched (AC-6)", async () => {
-    for (const payload of [
-      makePayload({ head_sha: SHA, triggered_by: "issue_comment", action: "created" }),
-      makePayload({ head_sha: SHA }),
-    ]) {
-      h = createConsumerHarness();
-      freshChecks();
-      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-      const db = await createSeededTestD1();
-      await seedPrHead(db, { headSha: NEW_SHA, headAt: NEW_AT });
-      const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
-
-      await consumer(h.makeBatch(payload));
-
-      expect(reviewCount(db)).toBe(1);
-      expect(h.logLines.some((l) => l.fields.reason === "superseded")).toBe(false);
-    }
-  });
+      const superseded = h.logLines.some((l) => l.fields.reason === "superseded");
+      if (row.outcome === "superseded") {
+        expect(h.sandbox.calls, row.name).toHaveLength(0);
+        expect(h.messageAckCalls, row.name).toEqual([{ attempts: 1 }]);
+        expect(superseded, row.name).toBe(true);
+      } else {
+        expect(h.sandbox.calls.length, row.name).toBeGreaterThan(0);
+        expect(superseded, row.name).toBe(false);
+      }
+      expect(reviewCount(db), row.name).toBe(
+        (row.finishedReview === true ? 1 : 0) + (row.outcome === "reviewed" ? 1 : 0),
+      );
+      const warn = row.warn;
+      if (warn !== undefined) {
+        expect(h.logLines.some((l) => l.level === "warn" && l.msg.includes(warn)), row.name).toBe(true);
+      }
+      const warnOnce = row.warnOnce;
+      if (warnOnce !== undefined) {
+        expect(h.logLines.filter((l) => l.level === "warn" && l.msg.includes(warnOnce)), row.name).toHaveLength(1);
+      }
+      if (row.supersededPut === true) {
+        expect(h.kvPuts, row.name).toContainEqual({
+          key: ENQUEUED_KEY(SHA),
+          value: "superseded",
+          options: { expirationTtl: IDEMPOTENCY_SECONDS },
+        });
+      }
+      if (row.supersededPut === false) {
+        expect(h.kvPuts.some((p) => p.value === "superseded"), row.name).toBe(false);
+      }
+    });
+  }
 
   test("a distinct sha held through the whole backoff records ONE drop row (W-1 / round-8)", async () => {
     h.queueState.attempts = GUARD_FINAL_ATTEMPT;
