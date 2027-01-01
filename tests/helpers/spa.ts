@@ -14,7 +14,7 @@ export { SPA_BOOT_MARKER };
  */
 export const SPA_INDEX_HTML = readFileSync(new URL("../../src/spa/index.html", import.meta.url), "utf8");
 
-export function spaAssets(indexHtml = SPA_INDEX_HTML): Fetcher {
+function spaAssets(indexHtml = SPA_INDEX_HTML): Fetcher {
   return {
     fetch: async (input: Request | URL | string) => {
       const request = input instanceof Request ? input : new Request(String(input));

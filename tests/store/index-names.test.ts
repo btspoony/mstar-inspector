@@ -77,14 +77,14 @@ describe("migrations/0125_index_names_after_split.sql", () => {
   });
 
   test("the health index keeps 0113's four-verdict expression, 'refused' included", () => {
-    const source = readFileSync(join(import.meta.dir, "../../src/dashboard/apps-store.ts"), "utf8");
-    const constant = source.match(/const DELIVERY_VERDICT_TIER_SQL = `([^`]+)`;/)?.[1];
-    expect(constant).toBeDefined();
     const db = createMigratedTestD1();
     const sql = explicitIndexes(db).get("idx_webhook_deliveries_app_health")!;
-    // The expression is the constant byte-for-byte; a narrower arm would keep the
-    // name and column count right while silently dropping 'refused' into ELSE.
-    expect(sql).toContain(`(${constant}) DESC`);
+    // The expression arm must keep all four outcomes; a narrower arm would keep
+    // the name and column count right while silently dropping 'refused' into ELSE.
+    for (const outcome of ["'ok'", "'paused'", "'rejected'", "'refused'"]) {
+      expect(sql, outcome).toContain(outcome);
+    }
+    expect(sql).toContain("THEN 0 ELSE 1 END");
   });
 
   test("the owner/name index keeps COLLATE NOCASE on both name columns", () => {

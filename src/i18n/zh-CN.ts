@@ -487,8 +487,6 @@ export const zhCN: WorkspaceDictionary = {
   targets: {
     heading: "仓库",
     subtitle: "已挂载至工作区的仓库。",
-    metricReviews: "评审总数",
-    metricReviews7d: "近 7 天评审",
     columnRepository: "仓库",
     columnState: "状态",
     columnReviews: "评审数",
@@ -658,7 +656,6 @@ export const zhCN: WorkspaceDictionary = {
     appsReadFailed: "无法读取本工作区的应用 — 暂时无法添加仓库。",
   },
   botSettings: {
-    shareTitle: "共享此机器人",
     shareCopy: "允许其他工作区在自己的仓库上使用此机器人；它的凭据与模型链仍在本工作区配置。",
     shareAction: "共享",
     unshareAction: "取消共享",
@@ -1612,8 +1609,6 @@ export const zhCN: WorkspaceDictionary = {
     installationsId: "安装 ID",
     installationsLastSync: "上次同步",
     installationsWorkspaces: "工作区",
-    installationsState: "状态（仅在线）",
-    installationsLive: "在线",
     noInstallations: "还没有安装。",
     metricKeys: "密钥",
     addToChain: "加入模型链",

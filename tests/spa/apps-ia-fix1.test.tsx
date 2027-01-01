@@ -9,7 +9,7 @@ import { describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { t, isDictionaryKey } from "../../src/i18n";
+import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { AppsPage, AppsView, withoutRetiredListTab } from "../../src/spa/pages/AppsPage";
 import type { AppsPayload, AvailableAppCard } from "../../src/spa/pages/data";
@@ -156,17 +156,3 @@ describe("membership is a card fact, never inferred locally", () => {
 
 });
 
-describe("the two section headings", () => {
-  test("both sections are titled, in reading order, with no tab strip", () => {
-    const html = render(payload([card()]));
-    const available = html.indexOf(t("en", "apps.availableTitle"));
-    const created = html.indexOf(t("en", "apps.createdTitle"));
-    expect(available).toBeGreaterThanOrEqual(0);
-    expect(created).toBeGreaterThan(available);
-    expect(html.match(/role="tab"/g) ?? []).toHaveLength(0);
-    // The list-tab copy is retired from the dictionary, so it cannot come back
-    // through a stale caller either.
-    expect(isDictionaryKey("apps.tabInstalled")).toBe(false);
-    expect(isDictionaryKey("apps.tabCreated")).toBe(false);
-  });
-});

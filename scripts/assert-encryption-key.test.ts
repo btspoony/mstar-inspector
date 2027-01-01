@@ -56,11 +56,6 @@ describe("encryptionKeyVerdict: the key shapes the runtime parser rejects", () =
     });
   }
 
-  test("the base64url fixture really is outside the standard alphabet", () => {
-    expect(KEY_32_URL).toMatch(/[-_]/);
-    expect(keyOf(32)).not.toBe(KEY_32_URL);
-  });
-
   test("a trailing newline passes: atob ignores ASCII whitespace, so the key is the same 32 bytes", async () => {
     const verdict = await encryptionKeyVerdict(`${KEY_32}\n`);
     expect(verdict.ok).toBe(true);

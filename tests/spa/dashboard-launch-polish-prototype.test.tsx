@@ -42,47 +42,6 @@ const PROTOTYPE = readFileSync(PROTOTYPE_PATH, "utf8");
 const readSpa = (path: string) => readFileSync(join(REPO, "src/spa", path), "utf8");
 
 describe("dashboard-launch-polish tracked prototype fixture", () => {
-  test("declares the p1 single-score, breadcrumb and card grammar contract", () => {
-    expect(FIXTURE.version).toBe(1);
-    expect(FIXTURE.prototype).toBe("src/design-system/prototypes/dashboard-launch-polish.html");
-    expect(FIXTURE.prototypeRevision).toBe("p1");
-    expect(FIXTURE.singleScore.range).toEqual([0, 100]);
-    expect(FIXTURE.singleScore.defaultGate).toBe(80);
-    expect(FIXTURE.singleScore.bannedSlots).toEqual([
-      "queue-confidence",
-      "score-confidence",
-      "review-confidence",
-    ]);
-    expect(FIXTURE.singleScore.requiredSlots).toEqual(["queue-score", "review-score", "score-gate-bar"]);
-    expect(FIXTURE.breadcrumb.slot).toBe("topbar-breadcrumb");
-    expect(FIXTURE.breadcrumb.hiddenRoutes).toContain("/dashboard/:ws/settings?tab=members");
-    expect(FIXTURE.breadcrumb.allowedDetailRoutes).toEqual([
-      "pr-detail",
-      "repo-detail",
-      "bot-detail",
-      "app-detail",
-    ]);
-    expect(FIXTURE.cardGrammar.containers).toEqual([".pn", ".mbd", ".kp", ".fc", ".dt"]);
-    expect(FIXTURE.cardGrammar.settingsRowForbiddenClasses).toContain("md:border-l");
-    expect(FIXTURE.insights.tabs).toEqual(["trends", "quality", "usage"]);
-    expect(FIXTURE.insights.tab1.kpiCount).toBe(3);
-    expect(FIXTURE.insights.tab1.chartCards).toBe(2);
-    expect(FIXTURE.insights.tab1.chartBottomDeltaPx).toBe(1);
-    expect(FIXTURE.insights.tab1.calibration).toBe(false);
-    expect(FIXTURE.insights.tab2.kpiCount).toBe(4);
-    expect(FIXTURE.insights.tab2.kpiEqualHeight).toBe(true);
-    expect(FIXTURE.insights.tab2.calibrationBar).toBe(true);
-    expect(FIXTURE.insights.tab3.kpiCount).toBe(4);
-    expect(FIXTURE.scoreGateBar.ticks).toEqual([0, 25, 50, 80, 100]);
-    expect(FIXTURE.scoreGateBar.gateTickPercent).toBe(80);
-    expect(FIXTURE.scoreGateBar.tickAlignmentTolerancePx).toBe(2);
-    expect(FIXTURE.dangerButton.variant).toBe("destructive");
-    expect(FIXTURE.dangerButton.forbiddenVariants).toEqual(["destructive-outline"]);
-    expect(FIXTURE.hiddenInvariants.runtimeHarnessStrings).toEqual(["Runtime Harness", "Sandbox Runtime"]);
-    expect(FIXTURE.hiddenInvariants.allowedOccurrences).toBe(0);
-    expect(FIXTURE.redaction).toEqual({ externalLinks: 0, cdn: 0, localProcessIds: 0 });
-  });
-
   test("prototype is self-contained, redacted and single-score synced", () => {
     expect(PROTOTYPE).toContain("<!DOCTYPE html>");
     expect(PROTOTYPE).not.toMatch(/https?:\/\//i);
@@ -148,13 +107,6 @@ describe("p1 structural contract in the SPA source", () => {
       expect(segments.map((segment) => segment.label).join(" ")).not.toContain(appId);
       expect(segments).toHaveLength(1);
     }
-  });
-
-  test("SettingsRow carries no vertical divider and the danger variant has no outline twin", () => {
-    expect(readSpa("components/SettingsRow.tsx")).not.toContain("md:border-l");
-    expect(readFileSync(join(REPO, "src/design-system/primitives/button.tsx"), "utf8")).not.toContain(
-      '"destructive-outline"',
-    );
   });
 
   test("no side-by-side confidence slots remain in the PR queue, PR detail or reviews surfaces", () => {

@@ -77,7 +77,7 @@ export function initialFakeCommenterState(): FakeCommenterState {
  * selection "selected" — the three reads the sandbox path really exercises
  * (clone + `gh pr diff`).
  */
-export function fakeSandboxGrant(token: string, input: TokenInput): InstallationTokenGrant {
+function fakeSandboxGrant(token: string, input: TokenInput): InstallationTokenGrant {
   return {
     token,
     permissions: { contents: "read", metadata: "read", pull_requests: "read" },
@@ -155,6 +155,3 @@ export function createFakeCommenter(state: FakeCommenterState, calls: CommenterC
     }),
   };
 }
-
-export type { Discussion, ResolveOutcome, DiscoveryResult, DegradedDeleteOutcome, UpsertPlan };
-

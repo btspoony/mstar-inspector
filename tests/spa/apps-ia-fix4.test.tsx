@@ -68,13 +68,6 @@ describe("F10 — the bots table branches on quota_error", () => {
     expect(html).not.toContain(`title="${t("en", "credits.unbounded")}"`);
   });
 
-  test("a KNOWN unlimited plan reads the unlimited form and label", () => {
-    const html = renderBots(botsPayload({ plan_monthly_rp: null }));
-    expect(html).toContain("0.04 /");
-    expect(html).toContain(`title="${t("en", "credits.unbounded")}"`);
-    expect(html).toContain(`<span class="sr-only">${t("en", "credits.unbounded")}</span>`);
-    expect(html).not.toContain(t("en", "bots.monthUnknown"));
-  });
 });
 
 // ------------------------------------------------------- F10: bot detail

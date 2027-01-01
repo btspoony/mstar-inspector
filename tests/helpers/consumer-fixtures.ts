@@ -314,7 +314,7 @@ export const TEST_INSTALLATION_ID = 123;
 export const TEST_OWNER = "acme";
 export const TEST_REPO = "widgets";
 /** GitHub's numeric id for `acme/widgets` — the target's identity (0067). */
-export const TEST_REPO_ID = 4242;
+const TEST_REPO_ID = 4242;
 export const TEST_PR_NUMBER = 42;
 
 function gitOpsCommandsFor(payload: {
@@ -498,7 +498,7 @@ export type FakeSandboxState = {
   gate: { released: Promise<void>; markReached: () => void } | undefined;
 };
 
-export function initialFakeSandboxState(): FakeSandboxState {
+function initialFakeSandboxState(): FakeSandboxState {
   return {
     calls: [],
     gitOps: new Map(DEFAULT_GITOPS),

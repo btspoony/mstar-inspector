@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createMigratedTestD1, seedWorkspaceMember, type TestD1 } from "../store/helpers";
+import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { isServedChainProduct } from "../../src/contracts/rp-limits";
 

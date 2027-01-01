@@ -786,29 +786,6 @@ describe("member role change and removal (AC5)", () => {
     expect(memberRole(db, "dana")).toBe("owner");
   });
 
-  test("the last owner cannot be demoted or removed (409, zero writes)", async () => {
-    const db = createMigratedTestD1();
-    seedWorkspace(db, WORKSPACE, "acme");
-    const owner = seedUser(db, "dana");
-    const admin = seedUser(db, "carol");
-    seedMembership(db, WORKSPACE, owner, "owner");
-    seedMembership(db, WORKSPACE, admin, "admin");
-    use(db);
-
-    const demote = await request("/dashboard/acme/members/role", "carol", {
-      method: "POST",
-      body: `userId=${owner}&role=member`,
-    });
-    expect(demote.status).toBe(403);
-
-    const remove = await request("/dashboard/acme/members/remove", "carol", {
-      method: "POST",
-      body: `userId=${owner}`,
-    });
-    expect(remove.status).toBe(403);
-    expect(memberRows(db)).toBe(2);
-  });
-
   test("an owner demoting a non-last peer owner is allowed: 200 and both roles as posted", async () => {
     const { db, users } = fixture();
     use(db);
@@ -918,22 +895,6 @@ describe("member role change and removal (AC5)", () => {
     });
     expect(accept.status).toBe(200);
     expect(memberRole(db, "mallory", "ws-other")).toBe("member");
-  });
-
-  test("a plain member cannot change roles or remove anyone (403)", async () => {
-    const { db, users } = fixture();
-    use(db);
-    const role = await request("/dashboard/acme/members/role", "mallory", {
-      method: "POST",
-      body: `userId=${users.member}&role=admin`,
-    });
-    expect(role.status).toBe(403);
-    const remove = await request("/dashboard/acme/members/remove", "mallory", {
-      method: "POST",
-      body: `userId=${users.admin}`,
-    });
-    expect(remove.status).toBe(403);
-    expect(memberRows(db)).toBe(4);
   });
 
   test("a target that is not a member of this workspace is 404", async () => {

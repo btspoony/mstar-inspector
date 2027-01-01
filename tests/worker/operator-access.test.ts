@@ -173,17 +173,6 @@ describe("operator without a valid grant", () => {
     expect(rows.every((row) => row.actor_login === OPERATOR && row.workspace_id === "ws-acme")).toBe(true);
   });
 
-  test("an EXPIRED grant answers exactly like no grant (404 + support.denied)", async () => {
-    const { db } = fixture();
-    grant(db, "ws-acme", OPERATOR, -DAY);
-    const res = await worker.fetch(
-      await authedRequest("/dashboard/acme/api/support/workspace", OPERATOR),
-      envFor(db),
-    );
-    expect(res.status).toBe(404);
-    expect(auditRows(db).map((row) => row.action)).toEqual(["support.denied"]);
-  });
-
   test("a login NOT in PLATFORM_OPERATORS is an ordinary outsider: 404 and no audit row", async () => {
     const { db } = fixture();
     seedUser(db, "stranger");

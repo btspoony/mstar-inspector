@@ -26,7 +26,7 @@ export const TAIL_PREREQUISITES = [
 ] as const;
 
 /** note: The directory-derived tail after the shared anchor. */
-export const DERIVED_TAIL = migrationsAfter(TAIL_ANCHOR);
+const DERIVED_TAIL = migrationsAfter(TAIL_ANCHOR);
 
 /** note: One migration's DDL — the single place the fixture migrations path is resolved. */
 export function migrationSql(name: string): string {

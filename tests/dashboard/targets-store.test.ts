@@ -1792,16 +1792,6 @@ describe("create revives a removed target", () => {
     expect(targetRow(db, removedId).deleted_at).not.toBeNull();
   });
 
-  /** One installation row already tombstoned by GitHub. */
-  function seedInstallationIsRemoved(db: TestD1, appId: string, installationId: number): void {
-    db.raw
-      .prepare(
-        `INSERT INTO github_app_installations
-           (id, app_id, installation_id, account_login, seen_at, removed_at)
-         VALUES (?, ?, ?, 'acme', datetime('now'), datetime('now'))`,
-      )
-      .run(`inst-${installationId}`, appId, installationId);
-  }
 });
 
 describe("per-setting review configuration overrides", () => {

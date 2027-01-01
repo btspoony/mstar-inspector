@@ -3390,7 +3390,7 @@ describe("the preempted wake path", () => {
   });
 
   test("the generation-fence refuses a persisted result once isCurrent answers false", async () => {
-    const { h, deps, db, payload, terminalized } = await preemptFixture(makePayload({ generation: 7 }));
+    const { deps, db, payload, terminalized } = await preemptFixture(makePayload({ generation: 7 }));
     const steps: string[] = [];
     const checked: unknown[] = [];
     let finished = 0;

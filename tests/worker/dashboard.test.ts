@@ -1783,9 +1783,6 @@ describe("shared private-key normalization (packages/shared/src/private-key.ts)"
     expect(example).toContain("DASHBOARD_ENCRYPTION_KEY");
     const envTs = await Bun.file(new URL("../../src/worker/env.ts", import.meta.url)).text();
     expect(envTs).not.toContain("CLOUDFLARE_");
-    const manifestTs = await Bun.file(new URL("../../src/dashboard/manifest.ts", import.meta.url)).text();
-    expect(manifestTs).not.toContain("api.cloudflare.com");
-    expect(manifestTs).not.toContain("secrets-bulk");
   });
 });
 
@@ -2750,8 +2747,6 @@ describe("/dashboard placeholder lock + legacy home retirement", () => {
 });
 
 describe("SSR views honor the stored theme (F-13)", () => {
-  const readViews = () => readFileSync(join(import.meta.dir, "../../src/dashboard/views.ts"), "utf8");
-
   function renderedStyle(): string {
     const html = errorPage("boom");
     return html.slice(html.indexOf("<style>"), html.indexOf("</style>"));
@@ -2789,9 +2784,9 @@ describe("SSR views honor the stored theme (F-13)", () => {
   });
 
   test("the OS-light fallback is deleted — unset stays dark in every browser (deterministic default)", () => {
-    const views = readViews();
-    expect(views).not.toContain("@media (prefers-color-scheme: light)");
-    expect(views).not.toContain(':root:not([data-theme="dark"])');
+    const style = renderedStyle();
+    expect(style).not.toContain("@media (prefers-color-scheme: light)");
+    expect(style).not.toContain(':root:not([data-theme="dark"])');
   });
 
   test("the onboarding CTA never puts a target id in the workspace-ref slot", () => {

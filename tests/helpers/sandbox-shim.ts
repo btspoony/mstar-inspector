@@ -7,7 +7,7 @@
 import type { ExecOutput } from "@cloudflare/workers-types";
 
 /** The shim's argv[0] inside the review image (pinned by the Dockerfile). */
-export const SHIM_PATH = "/usr/local/bin/sandbox-shim";
+const SHIM_PATH = "/usr/local/bin/sandbox-shim";
 
 /** One 10-byte protocol-v1 success frame: magic, version 1, kind 0, zero payload. */
 const SUCCESS_FRAME = new Uint8Array([0x53, 0x42, 0x58, 0x46, 1, 0, 0, 0, 0, 0]);

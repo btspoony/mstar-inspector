@@ -266,7 +266,7 @@ export function failureRows(db: TestD1): Array<Record<string, unknown>> {
 }
 
 /** The §7.10 coverage line's four numbers. */
-export type CoverageNumbers = {
+type CoverageNumbers = {
   assessed: number;
   selected: number;
   invalidOutput: number;

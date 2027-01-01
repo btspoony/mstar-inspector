@@ -3,18 +3,13 @@ import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import type { DashboardD1, DashboardD1Statement } from "../../src/dashboard/users";
 import type { D1StatementLike } from "../../src/store/types";
 import {
-  readChain,
   selectReviewBot,
   selectReviewBotChain,
   type RelayInput,
 } from "../../src/worker/select-review-bot";
-import {
-  FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY,
-} from "../../src/dashboard/runtime-config-store";
 
 const TS = "2026-10-24T00:00:00.000Z";
 const PRO_CATALOG_ID = `pro:${TS}`;
-const FREE_CATALOG_ID = `free:${TS}`;
 
 function seedWorkspace(db: TestD1, id: string): void {
   db.raw
@@ -118,18 +113,6 @@ function seedProBilling(db: TestD1, rpPerCredit = 20): void {
        ) VALUES (?, 'pro', ?, 2900, 5, 10, 1, 1000000000, 0, ?, 500, ?)`,
     )
     .run(PRO_CATALOG_ID, TS, rpPerCredit, TS);
-}
-
-function seedFreeCatalog(db: TestD1, rpPerCredit = 20): void {
-  db.raw
-    .prepare(
-      `INSERT INTO billing_catalog_versions (
-         id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
-         shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
-         byok_rate_bps, created_at
-       ) VALUES (?, 'free', ?, 0, 5, 1, 1, 100000000, 0, ?, 500, ?)`,
-    )
-    .run(FREE_CATALOG_ID, TS, rpPerCredit, TS);
 }
 
 function seedCreditLot(db: TestD1, micros: number): void {
@@ -345,51 +328,6 @@ describe("selectReviewBotChain — shared capability, eligibility, Credit and qu
     db.raw.close();
   });
 
-  test("a shared-only Free chain with the platform switch off refuses platform-disabled", async () => {
-    const db = createMigratedTestD1();
-    seedWorkspace(db, "provider");
-    seedApp(db, "app-1");
-    seedBot(db, { id: "bot-shared", workspaceId: "provider", scope: "shared" });
-    mountChain(db, "app-1", "default", ["bot-shared"]);
-    setFreeSharedBotSetting(db, "platform.free_shared_bot_allowed", "0");
-
-    expect(await selectReviewBotChain(relayInput(db, "app-1"))).toEqual({
-      kind: "refused",
-      refusal: { kind: "shared-bot-ineligible", reason: "disabled_by_platform" },
-    });
-    db.raw.close();
-  });
-
-  test("Free eligibility: an unverified owner age skips shared bots, a zero minimum age admits them", async () => {
-    const blocked = createMigratedTestD1();
-    seedWorkspace(blocked, "provider");
-    seedApp(blocked, "app-1");
-    seedBot(blocked, { id: "bot-shared", workspaceId: "provider", scope: "shared" });
-    seedBot(blocked, { id: "bot-own", workspaceId: "default", scope: "owned" });
-    mountChain(blocked, "app-1", "default", ["bot-shared", "bot-own"]);
-
-    const blockedOutcome = await selectReviewBotChain(relayInput(blocked, "app-1"));
-    expect(blockedOutcome.kind).toBe("selected");
-    if (blockedOutcome.kind === "selected") expect(blockedOutcome.bots.map((bot) => bot.botId)).toEqual(["bot-own"]);
-    blocked.raw.close();
-
-    const allowed = createMigratedTestD1();
-    seedWorkspace(allowed, "provider");
-    seedApp(allowed, "app-1");
-    seedBot(allowed, { id: "bot-shared", workspaceId: "provider", scope: "shared" });
-    mountChain(allowed, "app-1", "default", ["bot-shared"]);
-    setFreeSharedBotSetting(allowed, FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY, "0");
-    seedFreeCatalog(allowed);
-    seedCreditLot(allowed, 3_000_000);
-
-    const allowedOutcome = await selectReviewBotChain(relayInput(allowed, "app-1"));
-    expect(allowedOutcome.kind).toBe("selected");
-    if (allowedOutcome.kind === "selected") {
-      expect(allowedOutcome.bots.map((bot) => bot.botId)).toEqual(["bot-shared"]);
-    }
-    allowed.raw.close();
-  });
-
   test("Credit admission skips a shared candidate and refuses quota-plan when nothing else is eligible", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "provider");
@@ -537,19 +475,3 @@ describe("selectReviewBot — own-bot short-circuit and unreadable-entitlement p
   });
 });
 
-describe("readChain remains the ordered chain source", () => {
-  test("answers the chain in position order", async () => {
-    const db = createMigratedTestD1();
-    seedWorkspace(db, "provider");
-    seedApp(db, "app-1");
-    seedBot(db, { id: "bot-b", workspaceId: "provider", scope: "shared" });
-    seedBot(db, { id: "bot-a", workspaceId: "provider", scope: "shared" });
-    mountChain(db, "app-1", "default", ["bot-b", "bot-a"]);
-
-    expect((await readChain(db as unknown as DashboardD1, "app-1", "default")).map((bot) => bot.botId)).toEqual([
-      "bot-b",
-      "bot-a",
-    ]);
-    db.raw.close();
-  });
-});

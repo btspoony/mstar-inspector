@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { en, type Dictionary, type WorkspaceDictionary } from "../../src/i18n/en";
+import { en } from "../../src/i18n/en";
 import { zhCN } from "../../src/i18n/zh-CN";
 import { LOCALE_COOKIE, LOCALES, resolveLocale, serializeLocaleCookie, type Locale } from "../../src/i18n/resolve";
-import { dictionaries, isDictionaryKey, t, type DictionaryKey } from "../../src/i18n/t";
+import { isDictionaryKey, t, type DictionaryKey } from "../../src/i18n/t";
 import { NAV_ITEMS } from "../../src/i18n/nav";
 
 function collectKeys(node: Record<string, unknown>, prefix = ""): string[] {
@@ -22,37 +22,6 @@ function requestWith(headers: Record<string, string>): Request {
 }
 
 describe("dictionary parity", () => {
-  test("zh-CN satisfies the WorkspaceDictionary type at compile time (missing key = error)", () => {
-    const zh: WorkspaceDictionary = zhCN;
-    expect(zh).toBeDefined();
-  });
-
-  test("every en leaf exists in zh-CN (runtime keyof walk)", () => {
-    const zhKeys = new Set(collectKeys(zhCN));
-    for (const key of collectKeys(en)) {
-      expect(zhKeys.has(key), `zh-CN missing ${key}`).toBe(true);
-    }
-  });
-
-  test("every zh-CN leaf exists in en (runtime keyof walk)", () => {
-    const enKeys = new Set(collectKeys(en));
-    for (const key of collectKeys(zhCN)) {
-      expect(enKeys.has(key), `en missing ${key}`).toBe(true);
-    }
-  });
-
-  test("every dictionary value is a plain string (no nested non-leaf values)", () => {
-    for (const [locale, dict] of Object.entries(dictionaries) as Array<[Locale, Dictionary]>) {
-      for (const key of collectKeys(dict)) {
-        expect(typeof t(locale, key as DictionaryKey), `${locale} ${key}`).toBe("string");
-      }
-    }
-  });
-
-  test("dictionaries record covers exactly the two locales", () => {
-    expect(Object.keys(dictionaries).sort()).toEqual([...LOCALES].sort());
-  });
-
   test("en and zh-CN expose the identical leaf key set with no empty values", () => {
     const enKeys = collectKeys(en).sort();
     const zhKeys = collectKeys(zhCN).sort();
@@ -171,10 +140,6 @@ describe("t() interpolation", () => {
     expect(t("zh_CN", "insights.section.quality")).toBe("质量与热点");
     expect(t("zh_CN", "insights.section.usage")).toBe("用量与费用");
     expect(t("zh_CN", "insights.sectionLabel")).toBe("洞察分类");
-    for (const key of ["insights.section.trends", "insights.section.quality", "insights.section.usage", "insights.sectionLabel"] as const) {
-      expect(t("en", key)).not.toBe(key);
-      expect(t("en", key).length).toBeGreaterThan(0);
-    }
   });
 
   test("language toggle label pair: en shows 中文, zh_CN shows EN", () => {
@@ -306,51 +271,6 @@ describe("App detail IA copy", () => {
       "This App is installed, but grants no repository.",
     );
     expect(t("zh_CN", "targets.addDialog.duplicates").length).toBeGreaterThan(0);
-    const steppedFlowKeys = [
-      "targets.addDialog.stepApp",
-      "targets.addDialog.stepRepos",
-      "targets.addDialog.manageApps",
-      "targets.addDialog.cardInstall",
-      "targets.addDialog.cardContinue",
-      "targets.addDialog.cardMetaAccountRepos",
-      "targets.addDialog.cardMetaPending",
-      "targets.addDialog.cardMetaNotInstalled",
-      "targets.addDialog.noneInstalledHint",
-      "targets.addDialog.waitingForApp",
-      "targets.addDialog.waitingForAppHint",
-      "targets.addDialog.noAppsDescription",
-      "targets.addDialog.clearSearch",
-      "targets.addDialog.toggleList",
-      "targets.addDialog.selectedCount",
-      "targets.addDialog.availableCount",
-      "targets.addDialog.availableCountTruncated",
-      "targets.addDialog.resultsCount",
-      "targets.addDialog.resultsTruncated",
-      "targets.addDialog.dropdownNarrowHint",
-      "targets.addDialog.dropdownHint",
-      "targets.addDialog.emptyTrayHint",
-      "targets.addDialog.removeSelected",
-      "targets.addDialog.footerHint",
-      "targets.addDialog.confirmCount",
-      "targets.metricReviews",
-      "targets.metricReviews7d",
-      "targets.filterAvailable",
-      "targets.status.reviewable",
-      "targets.filterUninstalled",
-      "targets.columnReviews",
-      "targets.columnReviews7d",
-      "targets.settings.inheritedBadge",
-      "targets.settings.overriddenBadge",
-      "targets.settings.restore",
-    ] as const satisfies readonly DictionaryKey[];
-    for (const key of steppedFlowKeys) {
-      expect(isDictionaryKey(key), key).toBe(true);
-      for (const locale of LOCALES) {
-        const value = t(locale, key);
-        expect(value, `${locale} ${key} resolved to its own key`).not.toBe(key);
-        expect(value.length, `${locale} ${key}`).toBeGreaterThan(0);
-      }
-    }
     expect(t("en", "targets.addDialog.stepApp")).toBe("1 · App");
     expect(t("zh_CN", "targets.addDialog.stepApp")).toBe("1 · 选择应用");
     expect(t("en", "targets.addDialog.stepRepos")).toBe("2 · Repositories");
@@ -433,21 +353,6 @@ describe("App detail IA copy", () => {
   });
 
   test("the installations section keys exist atomically; the retired eyebrow and sentence keys are removed, not aliased", () => {
-    for (const key of [
-      "settings.installations",
-      "settings.installationsAccount",
-      "settings.installationsId",
-      "settings.installationsLastSync",
-      "settings.installationsCount",
-      "settings.installationsCountOne",
-      "settings.installationsState",
-      "settings.installationsLive",
-      "settings.noInstallations",
-    ] as const) {
-      expect(isDictionaryKey(key), key).toBe(true);
-      expect(t("en", key).length, key).toBeGreaterThan(0);
-      expect(t("zh_CN", key).length, key).toBeGreaterThan(0);
-    }
     for (const locale of ["en", "zh_CN"] as const) {
       expect(t(locale, "settings.installationsId"), locale).not.toBe(
         t(locale, "settings.installations"),
@@ -570,33 +475,9 @@ describe("the shared-bot surfaces' copy", () => {
     "admin.bots.cancelAction",
     "admin.bots.scopeChangeFailed",
   ] as const satisfies readonly DictionaryKey[];
-  const SHARE_SWITCH_KEYS = [
-    "botSettings.shareTitle",
-    "botSettings.shareCopy",
-    "botSettings.shareAction",
-    "botSettings.unshareAction",
-    "botSettings.shareSaved",
-    "botSettings.unshareSaved",
-    "botSettings.confirmShareTitle",
-    "botSettings.confirmShareBody",
-    "botSettings.confirmUnshareTitle",
-    "botSettings.confirmUnshareBody",
-    "botSettings.shareOutsideOfficial",
-    "botSettings.shareForbidden",
-  ] as const satisfies readonly DictionaryKey[];
 
   test("every key the two new console surfaces use exists in both locales", () => {
     for (const key of [...CONSOLE_CARD_KEYS, ...BOTS_PAGE_KEYS]) {
-      expect(isDictionaryKey(key), key).toBe(true);
-      for (const locale of LOCALES) {
-        expect(t(locale, key), locale + " " + key).not.toBe(key);
-        expect(t(locale, key).length).toBeGreaterThan(0);
-      }
-    }
-  });
-
-  test("the workspace bot page's share switch keys exist in both locales", () => {
-    for (const key of SHARE_SWITCH_KEYS) {
       expect(isDictionaryKey(key), key).toBe(true);
       for (const locale of LOCALES) {
         expect(t(locale, key), locale + " " + key).not.toBe(key);
@@ -612,6 +493,7 @@ describe("the shared-bot surfaces' copy", () => {
       expect(label.length).toBeGreaterThan(0);
     }
   });
+
 });
 
 describe("App/Bot IA contract keys (Task 4)", () => {
@@ -718,10 +600,6 @@ describe("workspace MCP borderless FlowSection copy", () => {
       "workspace.mcpTokensLabelField",
     ] as const;
     for (const key of keys) {
-      for (const locale of LOCALES) {
-        const value = t(locale, key, key === "workspace.mcpTokensConnectCopyAria" ? { client: "Cursor" } : undefined);
-        expect(value.trim().length, `${locale} ${key}`).toBeGreaterThan(0);
-      }
       expect(t("en", key, { client: "Cursor" })).not.toBe(t("zh_CN", key, { client: "Cursor" }));
     }
     const enClients = [

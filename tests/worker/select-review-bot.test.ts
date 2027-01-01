@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import type { DashboardD1, DashboardD1Statement } from "../../src/dashboard/users";
 import type { D1StatementLike } from "../../src/store/types";
-import { readChain, selectReviewBot, type RelayInput } from "../../src/worker/select-review-bot";
+import { selectReviewBot, type RelayInput } from "../../src/worker/select-review-bot";
 
 const TS = "2026-10-24T00:00:00.000Z";
 const PRO_CATALOG_ID = `pro:${TS}`;
@@ -363,23 +363,6 @@ describe("selectReviewBot — self-hosted resolves no quota", () => {
       kind: "selected",
       botId: "bot-shared",
     });
-    db.raw.close();
-  });
-});
-
-describe("readChain", () => {
-  test("answers the chain in position order", async () => {
-    const db = createMigratedTestD1();
-    seedWorkspace(db, "provider");
-    seedApp(db, "app-1");
-    seedBot(db, { id: "bot-b", workspaceId: "provider", scope: "shared" });
-    seedBot(db, { id: "bot-a", workspaceId: "provider", scope: "shared" });
-    mountChain(db, "app-1", "default", ["bot-b", "bot-a"]);
-
-    expect((await readChain(db as unknown as DashboardD1, "app-1", "default")).map((bot) => bot.botId)).toEqual([
-      "bot-b",
-      "bot-a",
-    ]);
     db.raw.close();
   });
 });

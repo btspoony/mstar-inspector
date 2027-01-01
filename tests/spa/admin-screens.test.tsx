@@ -794,108 +794,86 @@ describe("Runtime screen", () => {
     await surface.close();
   });
 
-  const FREE_SHARED_BOT_ALLOWED = { value: true, degraded: false };
   const FREE_SHARED_BOT_MIN_AGE = { value: 30, min: 0, max: 3650, degraded: false };
 
-  test("the Free shared bot switch shows the stored value and one save fires exactly one PATCH", async () => {
-    const surface = await runtimeScreen((request) =>
-      request.method === "PATCH"
-        ? json({ freeSharedBotAllowed: false })
-        : json({ ...RUNTIME, freeSharedBotAllowed: FREE_SHARED_BOT_ALLOWED }),
-    );
-    expect(
-      surface.container.querySelector('[data-free-shared-bot-allowed="current"]')?.textContent,
-    ).toBe("On — Free workspaces may use the shared bot");
-    await surface.click(surface.container.querySelector("#free-shared-bot-allowed"));
+  const RUNTIME_SWITCHES = [
+    {
+      name: "Free shared bot",
+      cardId: "free-shared-bot-allowed",
+      wireKey: "freeSharedBotAllowed",
+      storedValue: true,
+      stored: { value: true, degraded: false },
+      copyOn: "On — Free workspaces may use the shared bot",
+      copyOff: "Off — Free workspaces cannot use the shared bot",
+      refusedCopy: "Could not change the Free shared bot switch.",
+      serverDetail: "free_shared_bot_allowed must be a boolean",
+    },
+    {
+      name: "LLM proxy",
+      cardId: "llm-proxy-enabled",
+      wireKey: "llmProxyEnabled",
+      storedValue: false,
+      stored: { value: false, degraded: false },
+      copyOn: "On — Reviews use the platform LLM proxy",
+      copyOff: "Off — Reviews use provider keys directly",
+      refusedCopy: "Could not change the LLM proxy switch.",
+      serverDetail: "llm_proxy_enabled must be a boolean",
+    },
+  ] as const;
 
-    await surface.click(
-      surface.container.querySelector("#free-shared-bot-allowed")!.closest("form")!.querySelector('button[type="submit"]'),
-    );
+  test.each(RUNTIME_SWITCHES.map((row) => [row.name, row] as const))(
+    "the %s switch shows the stored value and one save fires exactly one PATCH",
+    async (_name, row) => {
+      const surface = await runtimeScreen((request) =>
+        request.method === "PATCH"
+          ? json({ [row.wireKey]: !row.storedValue })
+          : json({ ...RUNTIME, [row.wireKey]: row.stored }),
+      );
+      const current = () =>
+        surface.container.querySelector(`[data-${row.cardId}="current"]`)?.textContent;
+      expect(current()).toBe(row.storedValue ? row.copyOn : row.copyOff);
+      await surface.click(surface.container.querySelector(`#${row.cardId}`));
 
-    expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
-      { url: "/_internal_admin/api/runtime", method: "PATCH", body: { freeSharedBotAllowed: false } },
-    ]);
-    expect(surface.text()).toContain("Saved.");
-    expect(
-      surface.container.querySelector('[data-free-shared-bot-allowed="current"]')?.textContent,
-    ).toBe("Off — Free workspaces cannot use the shared bot");
-    await surface.close();
-  });
+      await surface.click(
+        surface.container.querySelector(`#${row.cardId}`)!.closest("form")!.querySelector('button[type="submit"]'),
+      );
 
-  test("a refused Free shared bot switch shows the server's detail and keeps the stored value", async () => {
-    const surface = await runtimeScreen((request) =>
-      request.method === "PATCH"
-        ? json({ error: "free_shared_bot_allowed must be a boolean" }, 400)
-        : json({ ...RUNTIME, freeSharedBotAllowed: FREE_SHARED_BOT_ALLOWED }),
-    );
-    const toggle = surface.container.querySelector("#free-shared-bot-allowed")!;
-    expect(toggle.getAttribute("aria-pressed")).toBe("true");
-    await surface.click(toggle);
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
-    const form = toggle.closest("form")!;
-    await act(async () => {
-      form.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
-    });
+      expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
+        { url: "/_internal_admin/api/runtime", method: "PATCH", body: { [row.wireKey]: !row.storedValue } },
+      ]);
+      expect(surface.text()).toContain("Saved.");
+      expect(current()).toBe(row.storedValue ? row.copyOff : row.copyOn);
+      await surface.close();
+    },
+  );
 
-    expect(surface.text()).toContain("Could not change the Free shared bot switch.");
-    expect(surface.text()).toContain("free_shared_bot_allowed must be a boolean");
-    expect(toggle.getAttribute("aria-pressed")).toBe("true");
-    expect(
-      surface.container.querySelector('[data-free-shared-bot-allowed="current"]')?.textContent,
-    ).toBe("On — Free workspaces may use the shared bot");
-    await surface.close();
-  });
+  test.each(RUNTIME_SWITCHES.map((row) => [row.name, row] as const))(
+    "a refused %s switch shows the server's detail and keeps the stored value",
+    async (_name, row) => {
+      const surface = await runtimeScreen((request) =>
+        request.method === "PATCH"
+          ? json({ error: row.serverDetail }, 400)
+          : json({ ...RUNTIME, [row.wireKey]: row.stored }),
+      );
+      const toggle = surface.container.querySelector(`#${row.cardId}`)!;
+      const storedPressed = String(row.storedValue);
+      expect(toggle.getAttribute("aria-pressed")).toBe(storedPressed);
+      await surface.click(toggle);
+      expect(toggle.getAttribute("aria-pressed")).toBe(String(!row.storedValue));
+      const form = toggle.closest("form")!;
+      await act(async () => {
+        form.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+      });
 
-  const LLM_PROXY_ENABLED = { value: false, degraded: false };
-
-  test("the LLM proxy switch shows the stored value and one save fires exactly one PATCH", async () => {
-    const surface = await runtimeScreen((request) =>
-      request.method === "PATCH"
-        ? json({ llmProxyEnabled: true })
-        : json({ ...RUNTIME, llmProxyEnabled: LLM_PROXY_ENABLED }),
-    );
-    expect(
-      surface.container.querySelector('[data-llm-proxy-enabled="current"]')?.textContent,
-    ).toBe("Off — Reviews use provider keys directly");
-    await surface.click(surface.container.querySelector("#llm-proxy-enabled"));
-
-    await surface.click(
-      surface.container.querySelector("#llm-proxy-enabled")!.closest("form")!.querySelector('button[type="submit"]'),
-    );
-
-    expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
-      { url: "/_internal_admin/api/runtime", method: "PATCH", body: { llmProxyEnabled: true } },
-    ]);
-    expect(surface.text()).toContain("Saved.");
-    expect(
-      surface.container.querySelector('[data-llm-proxy-enabled="current"]')?.textContent,
-    ).toBe("On — Reviews use the platform LLM proxy");
-    await surface.close();
-  });
-
-  test("a refused LLM proxy switch shows the server's detail and keeps the stored value", async () => {
-    const surface = await runtimeScreen((request) =>
-      request.method === "PATCH"
-        ? json({ error: "llm_proxy_enabled must be a boolean" }, 400)
-        : json({ ...RUNTIME, llmProxyEnabled: LLM_PROXY_ENABLED }),
-    );
-    const toggle = surface.container.querySelector("#llm-proxy-enabled")!;
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
-    await surface.click(toggle);
-    expect(toggle.getAttribute("aria-pressed")).toBe("true");
-    const form = toggle.closest("form")!;
-    await act(async () => {
-      form.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
-    });
-
-    expect(surface.text()).toContain("Could not change the LLM proxy switch.");
-    expect(surface.text()).toContain("llm_proxy_enabled must be a boolean");
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
-    expect(
-      surface.container.querySelector('[data-llm-proxy-enabled="current"]')?.textContent,
-    ).toBe("Off — Reviews use provider keys directly");
-    await surface.close();
-  });
+      expect(surface.text()).toContain(row.refusedCopy);
+      expect(surface.text()).toContain(row.serverDetail);
+      expect(toggle.getAttribute("aria-pressed")).toBe(storedPressed);
+      expect(
+        surface.container.querySelector(`[data-${row.cardId}="current"]`)?.textContent,
+      ).toBe(row.storedValue ? row.copyOn : row.copyOff);
+      await surface.close();
+    },
+  );
 
   const LLM_PROXY_POLICY = {
     value: DEFAULT_LLM_PROXY_POLICY,
@@ -5426,139 +5404,112 @@ describe("Pager stale-page recovery", () => {
     for (let turn = 0; turn < 8; turn += 1) await act(async () => {});
   };
 
-  test("workspaces table recovers an overrange page to the valid last page", async () => {
-    let stale = false;
-    const surface = await workspacesScreen((request) => {
-      if (request.method !== "GET" || !request.url.includes("/api/workspaces")) return json({});
-      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
-      if (page === 3) {
-        stale = true;
-        return json({
-          workspaces: [],
-          officialWorkspaceId: null,
-          officialWorkspaceName: null,
-          pagination: { page: 3, limit: 1, total: 2, totalPages: 2 },
-        });
-      }
-      const total = stale ? 2 : 3;
-      return json({
-        workspaces: [page === 2 ? WORKSPACES[1]! : WORKSPACES[0]!],
-        officialWorkspaceId: null,
-        officialWorkspaceName: null,
-        pagination: { page, limit: 1, total, totalPages: total },
-      });
-    });
-    try {
-      const next = () =>
+  const TABLES = [
+    {
+      name: "workspaces table",
+      screen: workspacesScreen,
+      apiPath: "/api/workspaces",
+      payloadKey: "workspaces",
+      rows: WORKSPACES,
+      extra: { officialWorkspaceId: null, officialWorkspaceName: null },
+      pages: ["1", "1", "2", "3", "2"],
+      filterByPath: true,
+      initialNeedle: "Acme",
+      midNeedle: "Guild",
+      rowNeedle: "Guild",
+      next: (surface: Surface) =>
         [...surface.container.querySelectorAll("button")].filter((button) => button.textContent === "Next").at(-1) ??
-        null;
-      expect(rowContaining(surface, "Acme")).not.toBeNull();
-      await surface.click(next());
-      expect(rowContaining(surface, "Guild")).not.toBeNull();
-      await surface.click(next());
-      await flush();
-      expect(requestedPages(surface, "/api/workspaces")).toEqual(["1", "1", "2", "3", "2"]);
-      const pager = [...surface.container.querySelectorAll('[data-slot="long-list-pagination"]')].at(-1)!;
-      expect(pager.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 2 of 2");
-      expect(pager.querySelector('[data-slot="long-list-status"]')?.textContent).toBe("2–2 / 2");
-      expect(rowContaining(surface, "Guild")).not.toBeNull();
-      expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
-    } finally {
-      await surface.close();
-    }
-  });
+        null,
+    },
+    {
+      name: "bots table",
+      screen: botsScreen,
+      apiPath: "/api/bots",
+      payloadKey: "bots",
+      rows: BOTS,
+      extra: {},
+      pages: ["1", "2", "3", "2"],
+      filterByPath: false,
+      initialNeedle: null,
+      midNeedle: null,
+      rowNeedle: "team-a-reviewer",
+      next: (surface: Surface) => buttonNamed(surface, "Next"),
+    },
+    {
+      name: "users table",
+      screen: usersScreen,
+      apiPath: "/api/users",
+      payloadKey: "users",
+      rows: USERS,
+      extra: {},
+      pages: ["1", "2", "3", "2"],
+      filterByPath: false,
+      initialNeedle: null,
+      midNeedle: null,
+      rowNeedle: "ops",
+      next: (surface: Surface) => buttonNamed(surface, "Next"),
+    },
+    {
+      name: "usage table",
+      screen: usageScreen,
+      apiPath: "/api/usage",
+      payloadKey: "workspaces",
+      rows: USAGE.workspaces,
+      extra: { month: USAGE.month },
+      pages: ["1", "2", "3", "2"],
+      filterByPath: false,
+      initialNeedle: null,
+      midNeedle: null,
+      rowNeedle: "Gamma",
+      next: (surface: Surface) => buttonNamed(surface, "Next"),
+    },
+  ] as const;
 
-  test("bots table recovers an overrange page to the valid last page", async () => {
-    let stale = false;
-    const surface = await botsScreen((request) => {
-      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
-      if (page === 3) {
-        stale = true;
-        return json({ bots: [], pagination: { page: 3, limit: 1, total: 2, totalPages: 2 } });
-      }
-      const total = stale ? 2 : 3;
-      return json({
-        bots: [page === 2 ? BOTS[1]! : BOTS[0]!],
-        pagination: { page, limit: 1, total, totalPages: total },
-      });
-    });
-    try {
-      const next = () => buttonNamed(surface, "Next");
-      await surface.click(next());
-      await surface.click(next());
-      await flush();
-      expect(requestedPages(surface, "/api/bots")).toEqual(["1", "2", "3", "2"]);
-      expect(surface.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 2 of 2");
-      expect(surface.container.querySelector('[data-slot="long-list-status"]')?.textContent).toBe("2–2 / 2");
-      expect(rowContaining(surface, "team-a-reviewer")).not.toBeNull();
-      expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
-    } finally {
-      await surface.close();
-    }
-  });
-
-  test("users table recovers an overrange page to the valid last page", async () => {
-    let stale = false;
-    const surface = await usersScreen((request) => {
-      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
-      if (page === 3) {
-        stale = true;
-        return json({ users: [], pagination: { page: 3, limit: 1, total: 2, totalPages: 2 } });
-      }
-      const total = stale ? 2 : 3;
-      return json({
-        users: [page === 2 ? USERS[1]! : USERS[0]!],
-        pagination: { page, limit: 1, total, totalPages: total },
-      });
-    });
-    try {
-      const next = () => buttonNamed(surface, "Next");
-      await surface.click(next());
-      await surface.click(next());
-      await flush();
-      expect(requestedPages(surface, "/api/users")).toEqual(["1", "2", "3", "2"]);
-      expect(surface.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 2 of 2");
-      expect(surface.container.querySelector('[data-slot="long-list-status"]')?.textContent).toBe("2–2 / 2");
-      expect(rowContaining(surface, "ops")).not.toBeNull();
-      expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
-    } finally {
-      await surface.close();
-    }
-  });
-
-  test("usage table recovers an overrange page to the valid last page", async () => {
-    let stale = false;
-    const surface = await usageScreen((request) => {
-      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
-      if (page === 3) {
-        stale = true;
+  test.each(TABLES.map((row) => [row.name, row] as const))(
+    "%s recovers an overrange page to the valid last page",
+    async (_name, row) => {
+      let stale = false;
+      const surface = await row.screen((request) => {
+        if (row.filterByPath && (request.method !== "GET" || !request.url.includes(row.apiPath))) {
+          return json({});
+        }
+        const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+        if (page === 3) {
+          stale = true;
+          return json({
+            ...row.extra,
+            [row.payloadKey]: [],
+            pagination: { page: 3, limit: 1, total: 2, totalPages: 2 },
+          });
+        }
+        const total = stale ? 2 : 3;
         return json({
-          month: USAGE.month,
-          workspaces: [],
-          pagination: { page: 3, limit: 1, total: 2, totalPages: 2 },
+          ...row.extra,
+          [row.payloadKey]: [page === 2 ? row.rows[1]! : row.rows[0]!],
+          pagination: { page, limit: 1, total, totalPages: total },
         });
-      }
-      const total = stale ? 2 : 3;
-      return json({
-        month: USAGE.month,
-        workspaces: [page === 2 ? USAGE.workspaces[1]! : USAGE.workspaces[0]!],
-        pagination: { page, limit: 1, total, totalPages: total },
       });
-    });
-    try {
-      const next = () => buttonNamed(surface, "Next");
-      await surface.click(next());
-      await surface.click(next());
-      await flush();
-      expect(requestedPages(surface, "/api/usage")).toEqual(["1", "2", "3", "2"]);
-      expect(surface.container.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 2 of 2");
-      expect(surface.container.querySelector('[data-slot="long-list-status"]')?.textContent).toBe("2–2 / 2");
-      expect(rowContaining(surface, "Gamma")).not.toBeNull();
-      expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
-    } finally {
-      await surface.close();
-    }
-  });
+      try {
+        if (row.initialNeedle !== null) {
+          expect(rowContaining(surface, row.initialNeedle)).not.toBeNull();
+        }
+        await surface.click(row.next(surface));
+        if (row.midNeedle !== null) {
+          expect(rowContaining(surface, row.midNeedle)).not.toBeNull();
+        }
+        await surface.click(row.next(surface));
+        await flush();
+        expect(requestedPages(surface, row.apiPath)).toEqual([...row.pages]);
+        const pager = [...surface.container.querySelectorAll('[data-slot="long-list-pagination"]')].at(-1)!;
+        expect(pager.querySelector('[data-slot="long-list-page"]')?.textContent).toBe("Page 2 of 2");
+        expect(pager.querySelector('[data-slot="long-list-status"]')?.textContent).toBe("2–2 / 2");
+        expect(rowContaining(surface, row.rowNeedle)).not.toBeNull();
+        expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+      } finally {
+        await surface.close();
+      }
+    },
+  );
 
   test("workspace picker recovers an overrange page to the valid last page", async () => {
     let stale = false;

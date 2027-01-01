@@ -21,7 +21,7 @@ import {
   type SettingsPayload,
   type SettingsUntargetedPayload,
 } from "../../src/spa/pages/data";
-import { AppDetailPage, AppDetailView, InstalledAppFace, InstalledChainSection, loadAppDetail, TargetHeader } from "../../src/spa/pages/AppDetailPage";
+import { AppDetailPage, AppDetailView, InstalledChainSection, loadAppDetail, TargetHeader } from "../../src/spa/pages/AppDetailPage";
 import { DeliveryStatusView } from "../../src/spa/pages/AppDeliveryTab";
 import { apiBase } from "../../src/spa/workspace-base";
 import { APP_VERSION } from "../../src/version";
@@ -243,30 +243,6 @@ describe("TargetHeader mounted bots metric on self-hosted", () => {
       );
       expect(full).toContain(`data-slot="metric-value"`);
       expect(full).toContain(`>${expected}</span>`);
-
-      await withMarkup(
-        renderToStaticMarkup(
-          createElement(InstalledAppFace, {
-            locale: "en",
-            appId: "app-demo",
-            payload: base,
-            notice: null,
-            deploymentMode,
-            onReload: noReload,
-          }),
-        ),
-        (container) => {
-          const values = [...container.querySelectorAll('[data-slot="metric-value"]')].map((el) => el.textContent);
-          expect(values[0]).toBe(expected);
-          const section = container.querySelector('[data-slot="installed-chain"]');
-          const rows = [...(section?.querySelectorAll("ul > li") ?? [])].map((el) => el.textContent ?? "");
-          expect(rows).toHaveLength(Number(expected));
-          expect(rows.some((text) => text.includes("Owned One"))).toBe(true);
-          expect(rows.some((text) => text.includes("Owned Two"))).toBe(true);
-          expect(rows.some((text) => text.includes("Platform Shared"))).toBe(deploymentMode === "saas");
-          expect(rows.some((text) => text.includes("Owned Shared"))).toBe(deploymentMode === "saas");
-        },
-      );
     }
   });
 });
@@ -1482,27 +1458,14 @@ describe("the creator face carries no chain (ADR)", () => {
       );
     });
 
-  test("a creator member's face renders no chain table, no 添加机器人, no move controls", async () => {
-    const markup = renderDetail(
-      {
-        ...identityPayload,
-        chain: [chainRow({ position: 1, bot_id: "bot-a", name: "Mstar Standard", owned: false, scope: "shared", multiplier: 1.5 })],
-      },
-    );
-    expect(markup).not.toContain('data-slot="app-chain"');
-    expect(markup).not.toContain(t("en", "apps.chain.title"));
-    expect(markup).not.toContain(t("en", "apps.chain.addBot"));
-    expect(markup).not.toContain(t("en", "apps.chain.moveUp", { bot: "Mstar Standard" }));
-    expect(await chainRows(markup)).toEqual([]);
-  });
-
-  test("a creator manager's face renders no chain table, no 添加机器人, no move controls", async () => {
-    const markup = renderDetail(
-      {
-        ...managePayload,
-        chain: [chainRow({ position: 1, bot_id: "bot-a", name: "Mstar Standard", owned: false, scope: "shared", multiplier: 1.5 })],
-      },
-    );
+  test.each([
+    ["member", identityPayload],
+    ["manager", managePayload],
+  ] as const)("a creator %s's face renders no chain table, no 添加机器人, no move controls", async (_role, payload) => {
+    const markup = renderDetail({
+      ...payload,
+      chain: [chainRow({ position: 1, bot_id: "bot-a", name: "Mstar Standard", owned: false, scope: "shared", multiplier: 1.5 })],
+    });
     expect(markup).not.toContain('data-slot="app-chain"');
     expect(markup).not.toContain(t("en", "apps.chain.title"));
     expect(markup).not.toContain(t("en", "apps.chain.addBot"));

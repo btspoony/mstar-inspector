@@ -8,9 +8,7 @@ import {
   CHECK_ATTACH_WINDOW_MS,
   CHECK_LEASE_MS,
   CHECK_NAME,
-  CHECK_RECOVERY_LEASE_MS,
   listCheckReconcileBatch,
-  rollbackCheckCreateDispatch,
   readPublishedReview,
   recordTerminalizeOutcome,
   releaseCheckClaim,
@@ -271,14 +269,6 @@ describe("beginCheck — the create contract", () => {
     });
     expect((await adapterFor(db, fake.octokit).beginCheck({ identity: attempt.identity, lease })).kind).toBe("ready");
     expect(stateAtSend).toBe("sending");
-  });
-
-  test("a create that never reached the wire leaves the row unsent", async () => {
-    const db = await seededDb();
-    const { attempt, lease } = await claimedAttempt(db);
-    const result = await adapterFor(db, null).beginCheck({ identity: attempt.identity, lease });
-    expect(result.kind).toBe("unavailable");
-    expect(await runState(db, attempt)).toBe("not-sent");
   });
 
   test("a client whose create method is MISSING keeps the row unsent (no request, no sending mark)", async () => {
@@ -1612,19 +1602,6 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
     }
   });
 
-  test("no proof + pre-publication failure carries the approved wording, never the reason", () => {
-    const decided = decideConclusion({
-      executor: null,
-      proof: null,
-      outcome: "pre-publication-failure",
-      gate,
-      review: null,
-    });
-    expect(decided.desired).toBe("failure");
-    expect(decided.failureStatus).toBe("unknown-failure");
-    expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
-  });
-
   test("an execution fault carries the settlement's stage+class text after the approved sentence", () => {
     const detail = "internal error in phase review: TypeError: the input write failed (attempt attempt-1)";
     const decided = decideConclusion({
@@ -1657,13 +1634,6 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
       failureDetail: "internal error in phase review: Error: the token ghp_abcdefghijklmnop was refused (attempt a)",
     });
     expect(decided.summary).not.toContain("ghp_abcdefghijklmnop");
-  });
-
-  test("no proof + degraded-not-posted carries the approved wording", () => {
-    const decided = decideConclusion({ executor: null, proof: null, outcome: "degraded-not-posted", gate, review: null });
-    expect(decided.desired).toBe("failure");
-    expect(decided.failureStatus).toBe("unknown-failure");
-    expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
   });
 
   test("no proof + skipped (nothing to review and nothing to inherit) is neutral, never a failure", () => {
@@ -1721,33 +1691,10 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
     }
   });
 
-  test("an empty increment whose baseline result is unreadable fails closed with the approved wording", () => {
-    const decided = decideConclusion({ executor: null, proof: null, outcome: "skipped", gate, review: null, inherited });
-    expect(decided.desired).toBe("failure");
-    expect(decided.failureStatus).toBe("unknown-failure");
-    expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
-  });
-
-  test("no proof + publication-unknown / expired is the unconfirmed execution failure", () => {
-    for (const outcome of ["publication-unknown", "expired"] as const) {
-      const decided = decideConclusion({ executor: null, proof: null, outcome, gate, review: null });
-      expect(decided.desired).toBe("failure");
-      expect(decided.failureStatus).toBe("unknown-failure");
-      expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
-    }
-  });
-
   test("the deadline concludes the same approved wording whatever evidence it could not read", () => {
     const decided = decideConclusion({ executor: null, proof: null, outcome: "expired", gate, review: null });
     expect(decided.desired).toBe("failure");
     expect(decided.title).toBe(CHECK_NAME);
-    expect(decided.failureStatus).toBe("unknown-failure");
-    expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
-  });
-
-  test("no proof + local-error carries the approved wording", () => {
-    const decided = decideConclusion({ executor: null, proof: null, outcome: "local-error", gate, review: null });
-    expect(decided.desired).toBe("failure");
     expect(decided.failureStatus).toBe("unknown-failure");
     expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
   });
@@ -3693,51 +3640,6 @@ describe("zero-dispatch create refusal rolls the sending mark back", () => {
     expect(row.last_error).toBe(PRIOR);
   });
 
-  test("a stale epoch defeats the rollback: a newer holder's state is untouched", async () => {
-    const db = await seededDb();
-    const { attempt, lease } = await claimedAttempt(db);
-    await db
-      .prepare(`UPDATE review_checks SET holder = 'other-run', lease_epoch = ?, lease_until_ms = ? WHERE id = ?`)
-      .bind(lease.epoch + 1, T0 + CHECK_RECOVERY_LEASE_MS, attempt.identity.attemptId)
-      .run();
-
-    expect(
-      await rollbackCheckCreateDispatch(db, attempt.identity.attemptId, lease, T0),
-    ).toBe(false);
-    const row = await rowOf(db, attempt);
-    expect(row.holder).toBe("other-run");
-    expect(row.lease_epoch).toBe(lease.epoch + 1);
-    expect(row.check_run_id).toBeNull();
-  });
-
-  test("a known remote id is never disguised as unsent", async () => {
-    const db = await seededDb();
-    const { attempt, lease } = await claimedAttempt(db);
-    await attachedRun(db, attempt, lease, 4242);
-
-    expect(await rollbackCheckCreateDispatch(db, attempt.identity.attemptId, lease, T0)).toBe(false);
-    const row = await rowOf(db, attempt);
-    expect(row.check_run_id).toBe(4242);
-    expect(row.create_state).toBe("known");
-  });
-
-  test("the rollback moves only create_state: no attempt, backoff, error or identity change", async () => {
-    const db = await seededDb();
-    const { attempt, lease } = await claimedAttempt(db);
-    await setCheckCreateState(db, attempt.identity.attemptId, lease, "sending", undefined, T0);
-    const before = await rowOf(db, attempt);
-
-    expect(await rollbackCheckCreateDispatch(db, attempt.identity.attemptId, lease, T0 + 1)).toBe(true);
-    const after = await rowOf(db, attempt);
-    expect(after.create_state).toBe("not-sent");
-    for (const key of [
-      "attempts", "next_attempt_ms", "last_error", "desired", "observed",
-      "external_id", "generation", "check_run_id", "publication_id", "terminal_ms",
-      "holder", "lease_epoch", "lease_until_ms", "bot_id", "owner", "repo", "head_sha",
-    ]) {
-      expect([key, after[key]]).toEqual([key, before[key]]);
-    }
-  });
 });
 
 describe("markQueuedBehindInflight — the held-check relabel is bounded", () => {

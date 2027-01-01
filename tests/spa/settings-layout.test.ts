@@ -1474,11 +1474,6 @@ describe("App workflow boundaries", () => {
 });
 
 describe("notice channel (reviewer handoffs)", () => {
-  test("success and warn notices are announced via role=status; errors keep role=alert", () => {
-    const source = readFileSync(join(import.meta.dir, "../../src/spa/pages/PageNotice.tsx"), "utf8");
-    expect(source).toContain('role={kind === "error" ? "alert" : "status"}');
-  });
-
   test("a deleted App reports its own irreversible outcome, not the generic saved notice", () => {
     const source = readFileSync(join(import.meta.dir, "../../src/spa/pages/AppDetailPage.tsx"), "utf8");
     const deleteBranch = source.slice(
@@ -2044,15 +2039,6 @@ describe("bot-scoped sections left the target detail", () => {
     }
   });
 
-  test("the settings view carries no bot-scoped op and no bot-scoped section component", () => {
-    const viewBody = componentBody(
-      readFileSync(join(import.meta.dir, "../../src/spa/pages/SettingsPage.tsx"), "utf8"),
-      "SettingsView",
-    );
-    for (const op of ["save-sandbox-image", "add-key", "add-chain", "save-roles", "add-custom-provider"]) {
-      expect(viewBody, op).not.toContain(op);
-    }
-  });
 });
 
 describe("app credentials dirty form", () => {

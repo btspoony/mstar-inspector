@@ -332,7 +332,6 @@ describe("shell models", () => {
 
 describe("navbar theme toggle", () => {
   const layoutSource = () => readFileSync(join(import.meta.dir, "../../src/spa/Layout.tsx"), "utf8");
-  const shellSource = () => readFileSync(join(import.meta.dir, "../../src/spa/index.html"), "utf8");
 
   test("the theme toggle writes documentElement.dataset.theme — client state only, no reload", () => {
     const source = layoutSource();
@@ -343,12 +342,6 @@ describe("navbar theme toggle", () => {
   test("theme toggle never renders the retired visible-label key", () => {
     const source = layoutSource();
     expect(source).not.toContain('{t(boot.locale, "nav.themeToggle")}');
-  });
-
-  test("pre-paint bootstrap reads the primary and legacy theme keys", () => {
-    const shell = shellSource();
-    expect(shell).toContain('localStorage.getItem("mstar-theme")');
-    expect(shell).toContain('localStorage.getItem("mstar.dashboard.theme")');
   });
 
   test("toggle copy is complete in both locales (aria + toggled-state semantics; the visible label key is retired)", () => {

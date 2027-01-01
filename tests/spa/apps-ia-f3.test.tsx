@@ -20,7 +20,7 @@ import type { SpaBoot } from "../../src/spa/boot";
 import { DeliveryStatusView } from "../../src/spa/pages/AppDeliveryTab";
 import { BotsView, type BotsReadState } from "../../src/spa/pages/BotsPage";
 import { usageCeilingDisplay } from "../../src/spa/pages/credits";
-import type { AppsPayload, AvailableAppCard, UsableBotsPayload } from "../../src/spa/pages/data";
+import type { AppsPayload, UsableBotsPayload } from "../../src/spa/pages/data";
 import { AppDetailView } from "../../src/spa/pages/AppDetailPage";
 import type { SettingsPayload } from "../../src/spa/pages/data";
 import { legacyBotsTabRedirect } from "../../src/spa/routes";
@@ -44,47 +44,8 @@ const app = (overrides: Partial<AppsPayload["apps"][number]> = {}): AppsPayload[
   ...overrides,
 });
 
-const card = (overrides: Partial<AvailableAppCard> = {}): AvailableAppCard => ({
-  id: "app-1",
-  github_app_id: 101,
-  name: "Demo App",
-  slug: "demo",
-  avatar_url: null,
-  description: null,
-  owner_workspace_name: "Acme",
-  owned: true,
-  is_platform: false,
-  installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
-  ...overrides,
-});
-
 
 describe("item 9 — one bot directory", () => {
-  test("the Apps page renders the two sections and no bot surface", () => {
-    const html = withLocation("/dashboard/acme/apps", () =>
-      renderToStaticMarkup(
-        createElement(AppsView, {
-          locale: "en",
-          state: "ok",
-          payload: {
-            viewer: { login: "mallory", role: "admin" },
-            apps: [app({ installed: true })],
-            available_apps: [card()],
-            shared_bots: [],
-            default_app: null,
-          },
-          canCreate: true,
-          onRetry: () => {},
-        }),
-      ),
-    );
-    expect(html).toContain(t("en", "apps.availableTitle"));
-    expect(html).toContain(t("en", "apps.createdTitle"));
-    // No tab strip survives the split, and no bot surface rides along.
-    expect((html.match(/role="tab"/g) ?? []).length).toBe(0);
-    expect(html).not.toContain('data-slot="bots-filter"');
-  });
-
   test("the legacy ?tab=bots spelling redirects to the same workspace's /bots", () => {
     expect(legacyBotsTabRedirect("/dashboard/acme/apps", "?tab=bots")).toBe("/dashboard/acme/bots");
     expect(legacyBotsTabRedirect("/dashboard/acme/apps", "?tab=bots&other=1")).toBe("/dashboard/acme/bots");
@@ -297,6 +258,7 @@ describe("item 13 — one ceiling presentation on /bots", () => {
     expect(row).toContain('aria-hidden="true"');
     expect(row).not.toContain(t("en", "credits.unboundedOwn"));
     expect(html).not.toContain("3.00 Credits");
+    expect(html).not.toContain(t("en", "bots.monthUnknown"));
   });
 
   test.each(["en", "zh_CN"] as const)(
@@ -325,42 +287,6 @@ describe("item 13 — one ceiling presentation on /bots", () => {
     },
   );
 
-  test("shared_bot_allowed false keeps the shared header with a Free notice row, keeping the owned group", () => {
-    const shared = bot({
-      id: "bot-shared",
-      name: "Hidden shared",
-      owned: false,
-      scope: "shared",
-      month_used_rp: 90,
-      effective_ceiling: 3000,
-    });
-    const html = renderBots([bot({ name: "Owned team bot" }), shared], 100000, { sharedBotAllowed: false });
-    expect(html).toContain("Owned team bot");
-    const groupRows = html.split("<tr ").filter((part) => part.includes('data-slot="table-group-row"'));
-    expect(groupRows).toHaveLength(2);
-    const sharedHeader = groupRows.find((part) => part.includes(t("en", "bots.list.sharedSection"))) ?? "";
-    expect(sharedHeader).toContain('data-slot="table-group-row"');
-    expect(sharedHeader).toContain(">0</span>");
-    expect(html.split('data-slot="shared-free-notice"')).toHaveLength(2);
-    expect(html).toContain(t("en", "bots.sharedFree.upgradeBody"));
-    expect(html).not.toContain("Hidden shared");
-    expect(html).not.toContain('data-slot="metric-band"');
-  });
-
-  test("an unshared bot reports ×1 in the list; a shared one shows its stored multiplier", () => {
-    const html = renderBots(
-      [
-        bot({ id: "bot-own", name: "Own bot", owned: true, scope: "owned", multiplier: 3 }),
-        bot({ id: "bot-pub", name: "Published", owned: false, scope: "shared", multiplier: 4 }),
-      ],
-      null,
-    );
-    const ownRow = html.split("<tr ").find((part) => part.includes("Own bot")) ?? "";
-    const pubRow = html.split("<tr ").find((part) => part.includes("Published")) ?? "";
-    expect(ownRow).toContain("×1");
-    expect(ownRow).not.toContain("×3");
-    expect(pubRow).toContain("×4");
-  });
 });
 
 describe("item 13 — the shared cell helper", () => {

@@ -304,7 +304,7 @@ describe("FeedbackPromotionCandidatesCard", () => {
         canManage: true,
       }),
       {
-        fetchImpl: recordingFetch(calls, (url, init) => {
+        fetchImpl: recordingFetch(calls, (_url, init) => {
           if (init?.method === "POST") {
             return json({ value: "Only reproducible defects.", feedback_updated: 4, rules: {} });
           }
