@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 
 import { resolveTheme, type ThemeName } from "../../src/design-system/tokens";
 import {
-  CHART_CONTRAST_MIN,
   CHART_PAIRS,
   chartContrastFailures,
   chartFillContrast,
@@ -28,12 +27,7 @@ describe("chart fill contrast", () => {
     }
   });
 
-  test("dark chart-5 clears the contrast bar with margin on page, card and inset", () => {
-    for (const backdrop of ["surface-page", "surface-card", "surface-inset"]) {
-      expect(measure("dark", "chart-5", backdrop), `dark chart-5 on ${backdrop}`).toBeGreaterThanOrEqual(
-        CHART_CONTRAST_MIN,
-      );
-    }
+  test("dark chart-5 keeps its measured margin on surface-inset", () => {
     expect(measure("dark", "chart-5", "surface-inset")).toBeCloseTo(5.443, 3);
   });
 

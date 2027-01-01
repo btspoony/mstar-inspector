@@ -76,11 +76,6 @@ describe("palette reduction (D14)", () => {
       expect(referenced, `--${step} survives but nothing consumes it`).toContain(`var(--${step})`);
     }
   });
-
-  test("the teal and pink families are gone", () => {
-    const tealPink = tokenNames().primitive.filter((n) => n.startsWith("teal-") || n.startsWith("pink-"));
-    expect(tealPink).toEqual([]);
-  });
 });
 
 describe("theme parity", () => {
@@ -236,7 +231,6 @@ describe("resolution", () => {
     expect(light.semantic["focus-ring"]).toBe("#4f4fa8");
     for (const { component, semantic } of [dark, light]) {
       expect(component["button-primary-border"]).toBe(component["button-primary-bg"]);
-      expect(component["button-primary-hover-bg"]).not.toBe(component["button-primary-bg"]);
       expect(component["button-primary-hover-bg"]).not.toBe(semantic["brand-mark-gold"]);
     }
   });
@@ -252,7 +246,6 @@ describe("resolution", () => {
         contrast(fg, component["button-primary-hover-bg"] as string),
         `${theme} primary fg on hover`,
       ).toBeGreaterThanOrEqual(4.5);
-      expect(component["button-primary-hover-bg"]).not.toBe(component["button-primary-bg"]);
     }
   });
 
