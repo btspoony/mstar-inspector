@@ -642,8 +642,9 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
       }
     }
   }
-  // The review-result signal lane, right after the comment-claim outbox and only
-  // when the queue producer binding is present. It is warn-only and owns nothing
+  // The review-result signal lane, after the outboxes above and only when the
+  // queue producer binding is present (see docs/specs/architecture/review-result-signals.md).
+  // It is warn-only and owns nothing
   // but its own rows, so a queue failure never touches a review or this sweep's
   // result. Its three tunables come from the operator group (defaults on a
   // degraded read), so a broken settings read can neither widen a retry bound

@@ -212,10 +212,11 @@ function repoWhereSql(alias: string): string {
 const REPO_WHERE_SQL = repoWhereSql("r");
 
 /**
- * The live-target tenant predicate for `alias` (`reviews r` or
- * `review_findings rf`): workspace arm resolves to the workspace's live
+ * The live-target tenant predicate for `alias` (`reviews r`, `review_findings
+ * rf`, or `finding_feedback ff`): workspace arm resolves to the workspace's live
  * targets, target arm binds the target id AND the workspace that must own it.
- * Constant shape — one subquery, never one bind per target.
+ * Constant shape — one subquery, never one bind per target. See
+ * docs/specs/architecture/insights-window-bucketing.md.
  */
 function tenantWhereSql(alias: string, kind: InsightsScope["kind"]): string {
   return kind === "workspace"

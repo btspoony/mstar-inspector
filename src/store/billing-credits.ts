@@ -354,13 +354,15 @@ async function fefoLots(db: D1Like, workspaceId: string, at: string): Promise<Fe
 /**
  * Compose the FEFO consumption for one execution.
  *
- * One append-only `INSERT OR IGNORE` per lot, guarded on the remainder the FEFO
- * read saw: the balance move and both authoritative checks (commit-time expiry,
- * FEFO position among the live lots) belong to the schema trigger, which only
- * runs when a row was actually inserted. A duplicate entry is ignored and
- * therefore never debits, and a lot that changed after the read matches no row
- * so the trailing guard aborts the batch instead of charging a partial amount.
- * A token that already has its consumption entries composes nothing — replay.
+ * One statement for the whole debit: the lot plan travels as one JSON
+ * parameter expanded by `json_each`, and each row inserts only while its entry
+ * is absent (`WHERE NOT EXISTS`, never `OR IGNORE`, so a trigger CHECK refusal
+ * is not swallowed). The balance move and both authoritative checks
+ * (commit-time expiry, FEFO position among the live lots) belong to the schema
+ * trigger, which only runs when a row was actually inserted. A lot that
+ * changed after the read matches no row, so the total-allocation guard aborts
+ * the batch instead of charging a partial amount. A token that already has its
+ * consumption entries composes nothing — replay.
  *
  * A zero amount allocates nothing and records one lot-less `consume` entry, so
  * a zero-rate BYOK review still has its ledger identity.

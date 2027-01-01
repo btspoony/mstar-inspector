@@ -1,12 +1,14 @@
 /**
- * The review-result signal outbox lane (architecture note
- * `review-result-monitoring-architecture` §4.5).
+ * The review-result signal outbox lane — see
+ * docs/specs/architecture/review-result-signals.md.
  *
  * One bounded sweep pass enqueues the due `review_signal_outbox` rows onto the
  * Cloudflare Queue producer (`REVIEW_SIGNAL_QUEUE`) as raw `review-result/v1`
  * JSON bodies. The row was made durable by migration 0167's triggers, so this
- * lane is the only sender: it never reads review facts, never touches
- * settlement state, and its outcome is the row's own delivery state.
+ * lane is the only sender: the send pass reads only the outbox and never
+ * touches settlement state, while the bounded backfill passes derive missing
+ * rows from `review_attempt_handoffs` / `review_failures`. The outcome is the
+ * row's own delivery state.
  *
  * A resolved `sendBatch` is the enqueue acknowledgement. A rejected send retries
  * with bounded exponential backoff until the attempt cap files the row

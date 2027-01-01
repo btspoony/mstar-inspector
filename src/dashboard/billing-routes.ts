@@ -11,7 +11,8 @@
  * `billing_gateway_commands` before the send, sends one signed generic request,
  * and records the answer, so a retry replays instead of charging twice.
  * Subscription, payment, cancellation and refund state arrives only through
- * canonical events (Tasks 5/10), never from this module.
+ * canonical events, never from this module. See
+ * docs/specs/architecture/billing-and-credits.md.
  */
 import type {
   BillingEntryKind,

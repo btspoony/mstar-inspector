@@ -877,35 +877,6 @@ export function maintenanceResponse(c: DashboardContext, mode: MaintenanceMode):
   return res;
 }
 
-/**
- * The maintenance gate (D20) — the ONE middleware both dashboard mounts use.
- * Every workspace route table `access` class is unchanged: this gate sits
- * ahead of dispatch, so it closes the surface wholesale rather than widening
- * or narrowing any route's declared access.
- *
- * Mounted twice, for the same reason `dashboardTenantGate` is: the SPA shell
- * pages are answered by `spaDispatch` in `src/worker/index.ts` BEFORE
- * `app.route("/dashboard", dashboardApp)`, so a gate mounted only inside
- * `dashboardApp` would let `GET /dashboard` and every browser page load through
- * while closing the API. The worker mount covers every page and API request;
- * the `dashboardApp` mount (after the workspace/member gate) keeps a direct
- * mount correct. The first run wins, so the read happens once per request.
- *
- * Ungated: `/healthz` is an `app` route and `/_internal_admin/*` mounts on the
- * operator sub-app, so none is under the `/dashboard/*` prefix
- * this gate is mounted on. `/dashboard/login` and `/dashboard/oauth/callback`
- * stay open (the member guard's own exempt pair): the console that reopens the
- * platform needs a session, so an expired cookie must be renewable during the
- * window. Both answer a page the window has nothing to add to.
- * `/dashboard/locale` and `/dashboard/logout` join them
- * ({@link WINDOW_OPEN_PATHS}): the login page this gate still serves carries the
- * EN/中文 toggle, and a closed platform must never trap a cookie on the browser
- * — neither route touches workspace data.
- *
- * The window is read ONCE per request and parked on the context; an unreadable
- * window (`getMaintenanceMode`) counts as CLOSED — the fence around the
- * destructive backfill must not vanish because a settings read broke.
- */
 function isSpaShellNavigation(c: DashboardContext): boolean {
   const method = c.req.method;
   if (method !== "GET" && method !== "HEAD") return false;
@@ -994,6 +965,34 @@ async function readBatchedMaintenanceAndAuth(
   }
 }
 
+/**
+ * The maintenance gate (D20) — the ONE middleware both dashboard mounts use.
+ * Every workspace route table `access` class is unchanged: this gate sits
+ * ahead of dispatch, so it closes the surface wholesale rather than widening
+ * or narrowing any route's declared access.
+ *
+ * Mounted twice, for the same reason `dashboardTenantGate` is: the SPA shell
+ * pages are answered by `spaDispatch` in `src/worker/index.ts` BEFORE
+ * `app.route("/dashboard", dashboardApp)`, so a gate mounted only inside
+ * `dashboardApp` would let `GET /dashboard` and every browser page load through
+ * while closing the API. The worker mount covers every page and API request;
+ * the `dashboardApp` mount (after the workspace/member gate) keeps a direct
+ * mount correct. The first run wins, so the read happens once per request.
+ *
+ * Ungated: `/healthz` is an `app` route and `/_internal_admin/*` mounts on the
+ * operator sub-app, so none is under the `/dashboard/*` prefix
+ * this gate is mounted on. `WINDOW_OPEN_PATHS` stays open: the member guard's
+ * exempt trio (`/dashboard/login`, `/dashboard/oauth/callback`,
+ * `/dashboard/oauth/app-callback` — the console that reopens the platform
+ * needs a session, so an expired cookie must be renewable during the window)
+ * plus `/dashboard/locale` and `/dashboard/logout` (the login page this gate
+ * still serves carries the EN/中文 toggle, and a closed platform must never
+ * trap a cookie on the browser — none of them touches workspace data).
+ *
+ * The window is read ONCE per request and parked on the context; an unreadable
+ * window (`getMaintenanceMode`) counts as CLOSED — the fence around the
+ * destructive backfill must not vanish because a settings read broke.
+ */
 export const dashboardMaintenanceGate: Handler<{
   Bindings: Env;
   Variables: DashboardVariables;
@@ -7601,9 +7600,10 @@ const setupCompleteRoute = async (c: DashboardContext): Promise<Response> => {
 
 /**
  * The installation's own state, read at the callback. The App-level admission
- * is the caller's lookup: the POST route reads a shared App, the setup route
- * and the callback read a claimable one (owner or shared), so what is left
- *  here is whether THIS installation may still be bound.
+ * is the caller's lookup: `appBindInstallationRoute` reads the owner's scoped
+ * App or a bindable shared App, and the callback reads a claimable one (owner
+ * or shared), so what is left here is whether THIS installation may still be
+ * bound. See docs/specs/feature/bot-scope-and-claiming.md.
  */
 async function bindAdmission(
   apps: ReturnType<typeof createReviewBotsStore>,
@@ -7665,8 +7665,11 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
-/** The intent cookie's lifetime: enough to read the page, short enough to expire. */
 const SETUP_INTENT_COOKIE = "__Host-mstar-setup-intent";
+/**
+ * The intent cookie's lifetime: enough to read the page, short enough to expire.
+ * See docs/specs/feature/bot-scope-and-claiming.md.
+ */
 const SETUP_INTENT_MAX_AGE_SEC = 600;
 /**
  * Reuse floor for a GET. A form handed out with seconds left would expire while

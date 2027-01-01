@@ -387,12 +387,12 @@ const USER_INSTALLATIONS_PER_PAGE = 100;
 /** GitHub's setup-URL guidance tolerates a handful of pages; more is a refusal. */
 const USER_INSTALLATIONS_PAGE_CAP = 5;
 /**
- * The runaway guard for a repository listing walk. 100 pages is 10 000
+ * The runaway guard for a repository listing walk. 1 000 pages is 100 000
  * repositories; the real bound is {@link LISTING_BUDGET_MS}, so this only
  * stops a pathological `Link rel="next"` chain before it burns the budget in
  * one synchronous burst. It is NOT a size limit: an installation larger than
  * the budget can walk must be told apart from a malformed one, so the walk
- * reports which bound it hit.
+ * reports which bound it hit. See docs/specs/feature/bot-scope-and-claiming.md.
  */
 const LISTING_MAX_PAGES = 1000;
 

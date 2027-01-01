@@ -1287,11 +1287,6 @@ export async function setAttemptCap(capMs: number, stored: AttemptCapConfig): Pr
   return { ...stored, capMs, saved: true, degraded: false };
 }
 /**
- * Save the lost-reply observation window, answering the value the server
- * stored. Same rule as `setAttemptCap`: the echo is the stored number, and a
- * 2xx with an unreadable body still landed, so the request value stands in.
- */
-/**
  * Save the past-due grace window, answering the value the server stored. A 2xx
  * whose body is unreadable still landed the write, so the accepted request
  * value stands in for the missing echo — the same rule as `setProAppLimit`.
@@ -1329,6 +1324,11 @@ export async function setBillingLowBalanceWarnPercent(percent: number): Promise<
   }
   return percent;
 }
+/**
+ * Save the lost-reply observation window, answering the value the server
+ * stored. Same rule as `setAttemptCap`: the echo is the stored number, and a
+ * 2xx with an unreadable body still landed, so the request value stands in.
+ */
 export async function setLostReplySettleMs(
   settleMs: number,
   stored: LostReplySettleConfig,

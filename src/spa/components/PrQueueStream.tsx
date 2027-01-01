@@ -184,7 +184,9 @@ export function PrQueueStream({
   const groups = groupPrQueueRows(visibleRows);
   const flatRows = groups.flatMap((group) => group.rows);
   const activeIndex = flatRows.findIndex((row) => rowKey(row) === activeKey);
-  // Only keyboard navigation highlights a row; no pre-highlight before the first key.
+  // Highlight the active row only while it is still visible: keyboard navigation
+  // and row clicks set activeKey, and filtering can drop it.
+  // See docs/specs/feature/dashboard-spa-root.md.
   const effectiveActiveKey = activeIndex >= 0 ? activeKey : null;
 
   useEffect(() => {
