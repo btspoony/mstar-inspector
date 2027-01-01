@@ -221,6 +221,7 @@ export function BotPricingSection({
                   aria-checked={draftScope === "shared"}
                   aria-label={t(locale, "botDetail.share.switch")}
                   variant={draftScope === "shared" ? "destructive" : "secondary"}
+                  className="orbit-toggle"
                   onClick={() => setDraftScope(draftScope === "shared" ? "owned" : "shared")}
                 >
                   {t(locale, draftScope === "shared" ? "botSettings.unshareAction" : "botSettings.shareAction")}

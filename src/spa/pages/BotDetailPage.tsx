@@ -502,12 +502,14 @@ function BotProfileEditor({
             saveProfile(app.name ?? "", description.trim() === "" ? null : description)
           }
           editor={
-            <textarea
-              aria-label={t(locale, "botDetail.identity.description")}
-              className="min-h-20 w-full rounded-sm border border-input bg-transparent px-3 py-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
-              value={description}
-              onChange={(event) => setDescription(event.target.value)}
-            />
+            <div className="orbit-field rounded-(--radius-control)">
+              <textarea
+                aria-label={t(locale, "botDetail.identity.description")}
+                className="min-h-20 w-full rounded-(--radius-control) bg-transparent px-3 py-2 text-sm text-(--text-primary) outline-none placeholder:text-(--text-muted) disabled:cursor-not-allowed disabled:opacity-50"
+                value={description}
+                onChange={(event) => setDescription(event.target.value)}
+              />
+            </div>
           }
         />
       </div>

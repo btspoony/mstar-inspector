@@ -1118,9 +1118,9 @@ export function InstalledAppFace({
       ) : null}
       <AppInstallHealthSlots
         locale={locale}
-        installation={payload.installation}
+        installation={"installation" in payload ? payload.installation : null}
         status={payload.app.status}
-        reviewEnabled={payload.app.review_enabled ?? true}
+        reviewEnabled={"review_enabled" in payload.app ? payload.app.review_enabled ?? true : true}
         mountedCount={visibleChain.length}
       />
       {payload.can_manage && !payload.blocked && payload.installation !== null &&
@@ -1284,9 +1284,9 @@ export function TargetHeader({
       {blockedMessage ? <PageNotice kind="warn" message={blockedMessage} /> : null}
       <AppInstallHealthSlots
         locale={locale}
-        installation={payload.installation}
+        installation={"installation" in payload ? payload.installation : null}
         status={payload.app.status}
-        reviewEnabled={payload.app.review_enabled ?? true}
+        reviewEnabled={"review_enabled" in payload.app ? payload.app.review_enabled ?? true : true}
         mountedCount={mountedBotCount(visibleChain)}
       />
     </>

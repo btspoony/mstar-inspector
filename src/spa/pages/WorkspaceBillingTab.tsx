@@ -177,7 +177,7 @@ function LotsGroupCard({
         <div
           role="group"
           aria-label={t(locale, "workspace.billingLotsFilterLabel")}
-          className="inline-flex flex-wrap items-center overflow-hidden rounded-md border border-(--border-default) bg-(--surface-recessed)"
+          className="orbit-segmented inline-flex flex-wrap items-center gap-0.5 rounded-(--radius-pill) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
         >
           {LOTS_FILTERS.map((value) => (
             <button
@@ -185,7 +185,7 @@ function LotsGroupCard({
               type="button"
               aria-pressed={filter === value}
               data-filter={value}
-              className="border-r border-(--border-subtle) px-2.5 py-1 text-xs text-(--text-muted) last:border-r-0 aria-pressed:bg-(--surface-raised) aria-pressed:font-medium aria-pressed:text-(--text-primary) hover:text-(--text-primary)"
+              className="orbit-segmented-item orbit-capsule inline-flex cursor-pointer items-center justify-center rounded-(--radius-pill) px-2.5 py-1 text-xs font-medium text-(--text-muted) transition-colors hover:text-(--text-primary) aria-pressed:text-(--text-primary)"
               onClick={() => {
                 if (filter === value) return;
                 setItems([]);

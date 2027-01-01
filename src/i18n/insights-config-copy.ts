@@ -43,6 +43,10 @@ const enCopy = {
       mountedBotsOne: "1 mounted bot",
     },
   },
+  workspace: {
+    defaultsScope: "{count} repositories in this workspace",
+    defaultsScopeOne: "1 repository in this workspace",
+  },
 } as const;
 
 type CopyShape<T> = {
@@ -91,6 +95,10 @@ const zhCopy: CopyShape<typeof enCopy> = {
       mountedBots: "{count} 个已挂载 Bot",
       mountedBotsOne: "1 个已挂载 Bot",
     },
+  },
+  workspace: {
+    defaultsScope: "此工作区共 {count} 个仓库",
+    defaultsScopeOne: "此工作区共 1 个仓库",
   },
 };
 

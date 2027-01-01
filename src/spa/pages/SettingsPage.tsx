@@ -1045,7 +1045,8 @@ export function ChainsSection({
               <div
                 key={tab.id}
                 data-slot="model-chain-item"
-                className="rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) px-3 py-2.5"
+                data-expanded={editingId === tab.id}
+                className="orbit-card rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) px-3 py-2.5"
               >
               <SettingsRow
                 locale={locale}
@@ -1283,7 +1284,8 @@ export function DraftChainPanel({
   return (
     <div
       data-slot="chain-create-panel"
-      className="flex flex-col gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-4"
+      data-expanded="true"
+      className="orbit-card flex flex-col gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-4"
       onKeyDown={(event) => {
         if (event.key === "Escape" && !busy) {
           event.preventDefault();
