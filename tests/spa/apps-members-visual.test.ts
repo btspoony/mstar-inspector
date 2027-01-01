@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { appAvatarUrl } from "../../src/contracts/app-avatar";
 import { isDictionaryKey, t } from "../../src/i18n";
+import { tc } from "../../src/i18n/insights-config-copy";
 import { AppsList, AppsPage, AppsView } from "../../src/spa/pages/AppsPage";
 import { MembersPage } from "../../src/spa/pages/MembersPage";
 import { type AppsPayload } from "../../src/spa/pages/data";
@@ -206,7 +207,8 @@ describe("AppsPage table reinforcement (AD-581)", () => {
     expect(headers).toEqual([
       t("en", "apps.tableName"),
       t("en", "apps.tableStatus"),
-      t("en", "apps.tableHealth"),
+      tc("en", "apps.installStatus"),
+      tc("en", "apps.runtimeHealth"),
       t("en", "apps.tableCreator"),
     ]);
   });

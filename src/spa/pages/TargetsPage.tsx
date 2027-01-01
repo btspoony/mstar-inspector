@@ -11,6 +11,7 @@ import {
 } from "react";
 import { ArrowLeft, ArrowUpRight, Check, RefreshCw } from "lucide-react";
 import { t } from "../../i18n";
+import { tc } from "../../i18n/insights-config-copy";
 import {
   Button,
   Dialog,
@@ -269,10 +270,30 @@ export function TargetsView({
           </a>
         );
       },
-      meta: (row) => row.app_name,
     },
     {
-      header: t(locale, "targets.columnState"),
+      header: tc(locale, "targets.columnApp"),
+      cell: (row) => <span className="text-sm text-(--text-primary)">{row.app_name}</span>,
+    },
+    {
+      header: tc(locale, "targets.columnBot"),
+      cell: (row) => (
+        <span className="font-mono text-xs text-(--text-muted) tabular-nums">{row.bot_id}</span>
+      ),
+    },
+    {
+      header: tc(locale, "targets.columnPolicy"),
+      cell: (row) => (
+        <span
+          data-slot={row.follow_workspace_defaults === 1 ? "target-policy-inherited" : "target-policy-custom"}
+          className="text-xs text-(--text-secondary)"
+        >
+          {tc(locale, row.follow_workspace_defaults === 1 ? "targets.policyInherited" : "targets.policyCustom")}
+        </span>
+      ),
+    },
+    {
+      header: tc(locale, "targets.columnStatus"),
       cell: (row) => {
         const pill = targetStatusPill(locale, row);
         return (

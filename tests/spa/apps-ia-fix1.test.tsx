@@ -130,10 +130,13 @@ describe("the retired list tabs", () => {
 });
 
 describe("membership is a card fact, never inferred locally", () => {
-  test("an App row marked installed does not make its card installed", () => {
+  test("an App row marked installed does not make its card installed", async () => {
     const html = render(payload([card()], { apps: [appRow({ installed: true })] }));
-    expect(html).toContain(t("en", "apps.cardStateNotInstalled"));
-    expect(html).not.toContain(t("en", "apps.cardStateInstalled"));
+    await withMarkup(html, (container) => {
+      const cardNode = container.querySelector('[data-slot="available-app-card"]');
+      expect(cardNode?.textContent ?? "").toContain(t("en", "apps.cardStateNotInstalled"));
+      expect(cardNode?.textContent ?? "").not.toContain(t("en", "apps.cardStateInstalled"));
+    });
   });
 
   test("an App row without a card never invents one", async () => {

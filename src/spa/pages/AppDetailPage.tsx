@@ -11,6 +11,7 @@ import {
 } from "react";
 import { AlertTriangle, ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, ChevronRight, Search, X } from "lucide-react";
 import { t } from "../../i18n";
+import { tc } from "../../i18n/insights-config-copy";
 import { PageHeader } from "@/components/PageHeader";
 import { MetricBand, type Metric } from "@/components/MetricBand";
 import {
@@ -45,7 +46,7 @@ import { useActivatedTabs } from "../components/use-activated-tabs";
 import { fetchJson, patchJson, refreshAppMetadata } from "../api";
 import type { SpaBoot } from "../boot";
 import { spaClick } from "../spa-click";
-import { loadUsableBots } from "./AppsPage";
+import { loadUsableBots, sanitizeAppDescription } from "./AppsPage";
 import { creditAmount, effectiveMultiplier } from "./credits";
 import { apiBase } from "../workspace-base";
 import { BREADCRUMB_LABELS_EVENT } from "../shell";
@@ -66,6 +67,7 @@ import {
   type AppDetailSearch,
   type AppChainEntry,
   type BlockedReason,
+  type BoundInstallation,
   type SettingsPayload,
   type TargetSettingsPayload,
 } from "./data";
@@ -1066,6 +1068,7 @@ export function InstalledAppFace({
   const isSelfHosted = deploymentMode === "self-hosted";
   const visibleChain = isSelfHosted ? chain.filter((row) => row.owned && row.scope !== "shared") : chain;
   const installations = payload.installations ?? [];
+  const description = sanitizeAppDescription(payload.app.github_description);
   const monthSpendRp = visibleChain.reduce((sum, row) => sum + row.month_used_rp, 0);
   const monthValue =
     visibleChain.length === 0
@@ -1096,6 +1099,9 @@ export function InstalledAppFace({
                 <span className="font-mono tabular-nums">{payload.app.github_app_id}</span>
               </>
             )}
+            {description === null ? null : (
+              <span className="mt-1 block text-sm text-(--text-secondary)">{description}</span>
+            )}
           </>
         }
         actions={
@@ -1110,6 +1116,13 @@ export function InstalledAppFace({
       {payload.blocked && payload.blocked_reason ? (
         <PageNotice kind="warn" message={t(locale, BLOCKED_REASON_KEYS[payload.blocked_reason])} />
       ) : null}
+      <AppInstallHealthSlots
+        locale={locale}
+        installation={payload.installation}
+        status={payload.app.status}
+        reviewEnabled={payload.app.review_enabled ?? true}
+        mountedCount={visibleChain.length}
+      />
       {payload.can_manage && !payload.blocked && payload.installation !== null &&
       payload.app.github_app_id !== null ? (
         // A bound installation is not a confirmed one: the setup read decides
@@ -1184,6 +1197,54 @@ const BLOCKED_REASON_KEYS = {
   bot_not_shared: "appDetail.blockedBotNotShared",
 } as const satisfies Record<BlockedReason, string>;
 /**
+ * Installation status (the bound installation fact the payload carries) and
+ * runtime health (App status plus the mounted chain) are separate slots so the
+ * two facts never read as one badge.
+ */
+function AppInstallHealthSlots({
+  locale,
+  installation,
+  status,
+  reviewEnabled,
+  mountedCount,
+}: {
+  locale: SpaBoot["locale"];
+  installation: BoundInstallation | null;
+  status: string | null;
+  reviewEnabled?: boolean | number;
+  mountedCount: number;
+}) {
+  const installLabel = !installation
+    ? tc(locale, "apps.installState.notInstalled")
+    : installation.removed
+      ? tc(locale, "apps.installState.removed")
+      : tc(locale, "apps.installState.installed");
+  const healthLabel = [
+    appStatusPill(locale, { status, review_enabled: reviewEnabled }).label,
+    tc(locale, mountedCount === 1 ? "apps.health.mountedBotsOne" : "apps.health.mountedBots", {
+      count: mountedCount,
+    }),
+  ].join(" · ");
+  return (
+    <div className="grid gap-3 sm:grid-cols-2">
+      <section
+        data-slot="app-install-status"
+        className="flex min-w-0 flex-col gap-1 rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4"
+      >
+        <h2 className="text-xs font-medium text-(--text-faint)">{tc(locale, "apps.installStatus")}</h2>
+        <p className="text-sm font-medium text-(--text-primary)">{installLabel}</p>
+      </section>
+      <section
+        data-slot="app-runtime-health"
+        className="flex min-w-0 flex-col gap-1 rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4"
+      >
+        <h2 className="text-xs font-medium text-(--text-faint)">{tc(locale, "apps.runtimeHealth")}</h2>
+        <p className="font-mono text-xs text-(--text-secondary) tabular-nums">{healthLabel}</p>
+      </section>
+    </div>
+  );
+}
+/**
  * The identity header both detail pages render: the GitHub display name (D6
  * fallback chain), the creator, the status pill and the four figures the
  * manager payload proves. The route `appId` stays the address, never the
@@ -1221,6 +1282,13 @@ export function TargetHeader({
         metrics={<MetricBand metrics={metrics} />}
       />
       {blockedMessage ? <PageNotice kind="warn" message={blockedMessage} /> : null}
+      <AppInstallHealthSlots
+        locale={locale}
+        installation={payload.installation}
+        status={payload.app.status}
+        reviewEnabled={payload.app.review_enabled ?? true}
+        mountedCount={mountedBotCount(visibleChain)}
+      />
     </>
   );
 }
@@ -1409,7 +1477,10 @@ export function AppDetailView({
               <div className="rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) px-4 py-2 [&>section]:border-b-0 [&_section]:border-b-0">
                 <AppInfoSection
                   locale={locale}
-                  app={payload.app}
+                  app={{
+                    ...payload.app,
+                    github_description: sanitizeAppDescription(payload.app.github_description),
+                  }}
                   workspaceId={payload.workspace_id}
                   canManage={true}
                   onReload={onReload}

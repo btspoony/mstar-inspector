@@ -15,7 +15,7 @@ import { AppInstallIdentity } from "../components/AppInstallIdentity";
 import { postJson } from "../api";
 import { apiBase } from "../workspace-base";
 import type { OpNotice } from "./PageNotice";
-import type { TargetPolicyPayload } from "./TargetSettingsTab";
+import { TargetTopologySummary, type TargetPolicyPayload } from "./TargetSettingsTab";
 
 /**
  * The 仓库设置 tab: the bound App's identity (read-only) and the destructive
@@ -66,6 +66,7 @@ export function TargetConnectionTab({
   }
   return (
     <div className="flex flex-col gap-4">
+      <TargetTopologySummary locale={locale} target={target} />
       <FlowSection
         title={t(locale, "targets.connection.boundApp")}
         className="rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4 first:pt-4 last:pb-4"

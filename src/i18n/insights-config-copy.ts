@@ -7,6 +7,42 @@ const enCopy = {
       openQueueAll: "Open filtered PR queue",
     },
   },
+  targets: {
+    columnApp: "App",
+    columnBot: "Bot",
+    columnPolicy: "Policy",
+    columnStatus: "Status",
+    policyInherited: "Inherited from workspace",
+    policyCustom: "Custom policy",
+    topology: {
+      connection: "GitHub connection",
+      app: "Review app",
+      bot: "Review bot",
+      policy: "Review policy",
+      botEnabled: "Reviews enabled",
+      botPaused: "Reviews paused",
+      ownershipRepository: "Repository",
+      ownershipApp: "App",
+      ownershipBot: "Bot",
+      ownershipPolicy: "Policy",
+    },
+  },
+  apps: {
+    installStatus: "Installation status",
+    runtimeHealth: "Runtime health",
+    installState: {
+      installed: "Installed",
+      notInstalled: "Not installed",
+      removed: "Removed on GitHub",
+    },
+    health: {
+      rejectedRecent: "{count} rejected recently",
+      readyBots: "{count} ready bots",
+      readyBotsOne: "1 ready bot",
+      mountedBots: "{count} mounted bots",
+      mountedBotsOne: "1 mounted bot",
+    },
+  },
 } as const;
 
 type CopyShape<T> = {
@@ -18,6 +54,42 @@ const zhCopy: CopyShape<typeof enCopy> = {
     hotspots: {
       openQueue: "打开 {repo} 的筛选 PR 队列",
       openQueueAll: "打开筛选 PR 队列",
+    },
+  },
+  targets: {
+    columnApp: "应用",
+    columnBot: "机器人",
+    columnPolicy: "策略",
+    columnStatus: "状态",
+    policyInherited: "继承工作区",
+    policyCustom: "自定义",
+    topology: {
+      connection: "GitHub 连接",
+      app: "审查应用",
+      bot: "审查机器人",
+      policy: "审查策略",
+      botEnabled: "评审已启用",
+      botPaused: "评审已暂停",
+      ownershipRepository: "仓库",
+      ownershipApp: "应用",
+      ownershipBot: "机器人",
+      ownershipPolicy: "策略",
+    },
+  },
+  apps: {
+    installStatus: "安装状态",
+    runtimeHealth: "运行健康",
+    installState: {
+      installed: "已安装",
+      notInstalled: "未安装",
+      removed: "已在 GitHub 移除",
+    },
+    health: {
+      rejectedRecent: "最近拒绝 {count} 次",
+      readyBots: "{count} 个就绪 Bot",
+      readyBotsOne: "1 个就绪 Bot",
+      mountedBots: "{count} 个已挂载 Bot",
+      mountedBotsOne: "1 个已挂载 Bot",
     },
   },
 };
