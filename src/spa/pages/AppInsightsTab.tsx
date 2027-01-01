@@ -20,7 +20,6 @@ import {
   readScopeKey,
   scopedInsightsSummaryUrl,
   parseTokenUsage,
-  scopedPullRequestsUrl,
   scopedTokenUsageUrl,
   type TokenUsagePayload,
   type TokenUsageBucket,
@@ -1221,10 +1220,14 @@ export function QualityMetricsSection({
   ];
 
   const queueBase = apiBase();
-  const effectiveScope: ReadScope = scope ?? { kind: "workspace" };
   const hotspotQueueHref = (row: QualityMetrics["hotspot_files"][number]): string => {
-    const repoFilter = scope?.kind === "target" ? "" : (row.repo ?? repo);
-    return scopedPullRequestsUrl(queueBase, effectiveScope, repoFilter || undefined);
+    if (scope?.kind === "target") {
+      return `${queueBase}/repos/${encodeURIComponent(scope.targetId)}?tab=pull-requests`;
+    }
+    const repoFilter = row.repo ?? repo;
+    return repoFilter === ""
+      ? `${queueBase}/prs`
+      : `${queueBase}/prs?repo=${encodeURIComponent(repoFilter)}`;
   };
   const hotspotRepoColumn: DataTableColumn<QualityMetrics["hotspot_files"][number]> = {
     header: t(locale, "insights.quality.repo"),

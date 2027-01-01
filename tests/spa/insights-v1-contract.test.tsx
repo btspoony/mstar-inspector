@@ -446,8 +446,11 @@ describe("insights charts and hotspots", () => {
         const link = row.querySelector("a[href]");
         expect(link).not.toBeNull();
         const href = link?.getAttribute("href") ?? "";
-        expect(href).toContain("/pull-requests");
-        expect(new URL(href, "http://localhost").searchParams.get("repo")).toBe(expectedRepos[index] ?? null);
+        const url = new URL(href, "http://localhost");
+        expect(url.pathname).toMatch(/\/prs$/);
+        expect(url.pathname).not.toContain("/api/");
+        expect(url.pathname).not.toContain("/pull-requests");
+        expect(url.searchParams.get("repo")).toBe(expectedRepos[index] ?? null);
       });
     });
 
