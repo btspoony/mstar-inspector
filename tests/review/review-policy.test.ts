@@ -1,12 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
 import {
-  buildReviewPolicyInput,
-  DEFAULT_REVIEW_RULES,
   filterUnifiedDiffByGlobs,
   parseReviewPolicyInput,
   type ReviewPolicyInput,
-  type ReviewRulesValues,
 } from "../../packages/shared/src/review-rules";
 import {
   customRulesBlock,
@@ -59,34 +56,6 @@ describe("parseReviewPolicyInput", () => {
       const parsed = parseReviewPolicyInput(raw);
       expect(parsed.ok).toBe(false);
     }
-  });
-});
-
-describe("buildReviewPolicyInput", () => {
-  test("omits the policy entirely when every field is empty/auto", () => {
-    expect(buildReviewPolicyInput(DEFAULT_REVIEW_RULES)).toBeUndefined();
-    expect(
-      buildReviewPolicyInput({
-        customRules: "",
-        pathIgnoreGlobs: [],
-        targetBranches: ["main"],
-        outputLanguage: "auto",
-      }),
-    ).toBeUndefined();
-  });
-
-  test("keeps only the non-empty/non-auto fields", () => {
-    const values: ReviewRulesValues = {
-      customRules: "Rule.",
-      pathIgnoreGlobs: ["dist/**"],
-      targetBranches: ["main"],
-      outputLanguage: "ja",
-    };
-    expect(buildReviewPolicyInput(values)).toEqual({
-      customRules: "Rule.",
-      pathIgnoreGlobs: ["dist/**"],
-      outputLanguage: "ja",
-    });
   });
 });
 

@@ -36,7 +36,6 @@ import {
   type ReviewOutput,
 } from "../../src/review/schema";
 import {
-  CALIBRATION_STATUSES,
   SCORING_V2_CALIBRATION_STATUS,
   SCORING_V2_SCORE_VERSION,
   DELIVERY_FACTOR_CODES,
