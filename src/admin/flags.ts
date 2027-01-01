@@ -1,5 +1,6 @@
 import type { DashboardD1, DashboardD1Statement } from "../dashboard/users";
 
+/** The flags the console exposes; the API refuses any other key. */
 const SERVER_FLAG_KEYS = [
   "review_global",
   "signup_open",

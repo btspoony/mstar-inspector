@@ -18,6 +18,7 @@ export type TokenUsageTotals = {
   cost_usd: number;
 };
 
+/** One (provider, model) bucket of the scoped token-usage aggregate. */
 type TokenUsageBucketRow = TokenUsageTotals & { provider: string; model: string };
 
 /** One zero-filled time bucket of the trend, carrying its own attempt count. */
@@ -59,6 +60,15 @@ const zeroTotals = (): TokenUsageTotals => ({
   cost_usd: 0,
 });
 
+/**
+ * The tenant predicate every token query shares. Target reads bind the
+ * caller-resolved target plus its workspace (both ride the rows at write
+ * time, so a path-supplied workspace can never widen the read). Workspace
+ * reads bind the caller's workspace through the live-target join, so a
+ * deleted target's spend leaves the aggregate. A repo filter joins
+ * `review_targets` and matches the LIVE target's current owner/name (NOCASE),
+ * the same identity the Insights repo selector offers.
+ */
 function tokenScope(scope: InsightsScope, repo?: { owner: string; repo: string }) {
   const joins: string[] = [];
   const where: string[] = [];
@@ -159,6 +169,9 @@ export async function readTokenUsage(
   const aggregate = { results: aggregateResult!.results as TokenUsageBucketRow[] };
   const trendRows = { results: trendResult!.results as TokenUsageTrendPoint[] };
 
+  // `total` and `attempts` come from the trend result set, so the displayed
+  // arithmetic shares one snapshot; the provider/model aggregate only feeds
+  // `buckets`.
   const total = zeroTotals();
   let attempts = 0;
   for (const bucket of trendRows.results) {
@@ -172,6 +185,9 @@ export async function readTokenUsage(
     attempts += bucket.attempts;
   }
 
+  // Zero-fill the full shared grid and union observed bucket starts — the
+  // clock-drift guard the findings distribution uses. Observed rows carry
+  // real aggregates, so the union can only add observed buckets.
   const grid = granularity === "week" ? weekGrid(days, nowMs) : dayGrid(days, nowMs);
   const starts = [
     ...new Set([...grid, ...trendRows.results.map((row) => row.bucket_start)]),

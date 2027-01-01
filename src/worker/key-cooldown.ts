@@ -1,3 +1,9 @@
+/**
+ * Per-app LLM proxy key cooldown Durable Object and its pure TTL/key helpers.
+ * Cooldown records carry only keyId-scoped metadata — never plaintext keys,
+ * headers or response bodies.
+ */
+
 import { DurableObject } from "cloudflare:workers";
 import type { DurableObjectNamespace, DurableObjectStorage } from "@cloudflare/workers-types";
 import type { LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";

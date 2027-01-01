@@ -1,4 +1,11 @@
 
+/**
+ * Closed `audit_events.action` vocabulary (free TEXT in the DDL, checked
+ * here). The two `support.grant.*` rows are the console's grant maintenance:
+ * the actor is the operator who wrote, the workspace is the grant's target.
+ * `target.park` is the workspace manager's overlapping-claim repair — its row
+ * also names the target it parked.
+ */
 type SupportAuditAction =
   | "support.read"
   | "support.forbidden"
@@ -18,6 +25,7 @@ export type SupportGrantRow = {
   expires_at: string;
 };
 
+/** An `audit_events` row (migration 0029). */
 type AuditEventRow = {
   id: string;
   workspace_id: string;

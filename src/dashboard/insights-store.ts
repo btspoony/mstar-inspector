@@ -17,13 +17,22 @@ export type InsightsScope =
 /** Optional filters for the insights aggregation (AL-22-1). */
 export type InsightsWindow = InsightsScope & {
   windowDays?: number;
+  /** Workspace-scope live-target owner/name; a target-scope read ignores it — the id already names one repo. */
   repo?: { owner: string; repo: string };
   includeRepos?: boolean;
 };
 
+/** One severity bucket of findingsBySeverity. */
 type SeverityCount = { severity: string; count: number };
+/** One verdict bucket of verdictDistribution. */
 type VerdictCount = { verdict: string; count: number };
+/** One Monday-anchored UTC week bucket of weeklyTrend. */
 type WeekBucket = { week_start: string; reviews: number; findings: number };
+/**
+ * One UTC day bucket of dailyTrend (additive `daily_trend`, window-bucketing
+ * contract 2026-09-20) — the day-granularity mirror of WeekBucket: the same
+ * count semantics, bucketed by day.
+ */
 type DayBucket = { day_start: string; reviews: number; findings: number };
 /**
  * One per-bucket distribution row of findingsDistribution (AD-652).
@@ -183,6 +192,16 @@ export function weekBucketSql(column: string): string {
 
 const WEEK_BUCKET_SQL = weekBucketSql("r.reviewed_at");
 
+/**
+ * The workspace-scope repo filter matches the LIVE target identity, never the
+ * historical owner/repo strings on review rows: a rename updates
+ * `repo_owner/repo_name` in place on the same target, so one selection keeps
+ * the review and token cards on the same repository. A target-scope read never
+ * applies it: the target id already names one repository and survives a
+ * rename, so a stale saved name must not zero the target's history.
+ * Constant shape — one subquery, one workspace
+ * bind — and the same NOCASE collation as the target store's identity rules.
+ */
 function repoWhereSql(alias: string): string {
   return `${alias}.target_id IN (
       SELECT t.id FROM review_targets t
@@ -192,18 +211,27 @@ function repoWhereSql(alias: string): string {
 
 const REPO_WHERE_SQL = repoWhereSql("r");
 
+/**
+ * The live-target tenant predicate for `alias` (`reviews r` or
+ * `review_findings rf`): workspace arm resolves to the workspace's live
+ * targets, target arm binds the target id AND the workspace that must own it.
+ * Constant shape — one subquery, never one bind per target.
+ */
 function tenantWhereSql(alias: string, kind: InsightsScope["kind"]): string {
   return kind === "workspace"
     ? `${alias}.target_id IN (SELECT t.id FROM review_targets t WHERE t.workspace_id = ? AND t.deleted_at IS NULL)`
     : `${alias}.target_id = ? AND EXISTS (SELECT 1 FROM review_targets t WHERE t.id = ${alias}.target_id AND t.workspace_id = ? AND t.deleted_at IS NULL)`;
 }
 
+/** Integer-ms window predicate (`review_findings` / `review_finding_rounds`). */
 function windowMsSql(alias: string): string {
   return `${alias}.created_ms >= CAST(strftime('%s','now','-' || ? || ' days') AS INTEGER) * 1000`;
 }
 
+/** ISO-8601 window predicate (`usage_events.occurred_at`). */
 const USAGE_WINDOW_SQL = "u.occurred_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-' || ? || ' days')";
 
+/** ISO-8601 window predicate (`billing_credit_entries.created_at`). */
 const LEDGER_WINDOW_SQL = "e.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-' || ? || ' days')";
 
 const DIMENSION_KEYS = [
@@ -857,6 +885,7 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   let verifiedFixCount = 0;
   let nonFixDismissalCount = 0;
   let unverifiableCount = 0;
+  // Null prototype so a reason such as "__proto__" cannot pollute Object.prototype.
   const unverifiableReasons: Record<string, number> = Object.create(null);
   for (const row of recheckRows) {
     const count = Number(row.count);

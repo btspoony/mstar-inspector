@@ -1,3 +1,9 @@
+/**
+ * Shared Top-Up pack commands for the operator Admin routes and the signed Ops
+ * control plane. Every accepted write appends exactly one `platform_audit_events`
+ * row in the same batch; the pack's price is Gateway-owned and never accepted
+ * from these bodies.
+ */
 import type { DashboardD1 } from "../dashboard/users";
 import {
   createTopupPack,

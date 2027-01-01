@@ -310,6 +310,12 @@ const PAUSED_APPS_SQL = `
     FROM github_apps
    WHERE deleted_at IS NULL AND review_enabled = 0`;
 
+/**
+ * The Apps link from the membership rows already read in the snapshot batch:
+ * the operator's managed workspace, else the resolved workspace, else the first
+ * membership. Empty memberships answer no link — an operator who belongs to no
+ * workspace has no Apps page to open.
+ */
 function appsHrefOf(
   access: WorkspaceAccess | null,
   memberships: readonly WorkspaceMembershipOption[],
@@ -325,11 +331,20 @@ type RuntimeSnapshot = {
   officialWorkspaceId: string | null;
   pausedApps: number | null;
   admissionDrops: AdmissionDropCounts | null;
+  /** `null` = the count could not be read; never a measured zero. */
   githubRateLimited24h: number | null;
   platform: ReviewPlatformRead;
   appsHref: string | null;
 };
 
+/**
+ * The snapshot's non-auth D1 reads in ONE batch: every setting row once (with
+ * the designation its own value resolves to), the paused-App count, both
+ * failure gauges, the uncached `review_global` flag, and the membership rows
+ * the Apps link is derived from. A failed batch leaves every reading unread —
+ * the derived answer degrades honestly instead of throwing — so the card can
+ * still say which read could not be asked.
+ */
 async function readRuntimeSnapshot(db: DashboardD1, login: string): Promise<RuntimeSnapshot> {
   try {
     const [settings, pausedApps, drops, rateLimited, platformFlag, access, memberships] = await db.batch([
@@ -1370,6 +1385,8 @@ async function assignOfficialWorkspace(c: AdminContext): Promise<Response> {
         workspaceId: value,
         actor: login,
         now: new Date().toISOString(),
+        // The operator console is mounted only on `saas` (`src/worker/index.ts`),
+        // so this route never runs in the unlimited `self-hosted` shape.
         mode: "saas",
       }),
     });
@@ -1506,6 +1523,11 @@ async function readUsage(c: AdminContext): Promise<Response> {
   });
 }
 
+/**
+ * Deployment-operator removal of one user account: tombstone and row delete
+ * commit together (the store's batch), and the acting operator is recorded as
+ * `removed_by`. Refuses removing oneself and refuses a sole workspace owner.
+ */
 async function removeUserRoute(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
@@ -1571,6 +1593,18 @@ async function assignPlan(c: AdminContext): Promise<Response> {
   return c.json({ workspaceId, planId: outcome.planId });
 }
 
+/**
+ * `POST /api/workspaces/:id/credit-grants` — the one operator comp writer.
+ *
+ * It applies an audited `credit.comp_granted` event: a `comp` lot, never a
+ * top-up purchase, so nothing here can stand in for a paid Phase 2 product. The
+ * amount is positive safe-integer micro-Credits and the reason is required,
+ * because the audit row is the operator's only record.
+ *
+ * A refused grant is a CLIENT error, never a 500: the store reports the
+ * canonical rejection (`rejected`) or an unapplyable state (`refused`), and only
+ * an applied grant answers 201 with its id.
+ */
 async function grantCredits(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
@@ -1837,6 +1871,7 @@ function parseWorkspaceBillingQuery(get: (name: string) => string | undefined): 
   };
 }
 
+/** `GET /api/workspaces/:id/billing` — read-only billing troubleshooting view. */
 async function readWorkspaceBilling(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
@@ -2053,6 +2088,7 @@ async function replayMaintenanceDeferred(c: AdminContext): Promise<Response> {
   return c.json({ failureId, state: outcome.state }, 202);
 }
 
+/** The scope/work identity one operator retry addresses (validated once). */
 type LifecycleRetryRequest = {
   scope: { appId: string; installationId: number; owner: string; repo: string; prNumber: number };
   publicationId: string;
@@ -2081,6 +2117,12 @@ function parseLifecycleRetry(raw: unknown): LifecycleRetryRequest | null {
   };
 }
 
+/**
+ * Operator retry of ONE parked review publication row. The operator session
+ * login is the audited actor and the reason is required; the store writes its
+ * append-only audit in the same transaction, and a refused transition
+ * (terminal phase, live lease, unknown row) changes nothing.
+ */
 async function retryLifecycleWork(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();

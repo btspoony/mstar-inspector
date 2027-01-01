@@ -9,6 +9,7 @@ import {
   MEMBER_CAP_REFUSAL,
 } from "./entitlement";
 
+/** Invite role inside one workspace (migration 0028 CHECK domain; no `owner`). */
 type InviteRole = "admin" | "member";
 
 /**
@@ -19,6 +20,10 @@ type InviteRole = "admin" | "member";
  */
 export type WorkspaceMemberRole = "owner" | "admin" | "member";
 
+/**
+ * Invite lifecycle (migration 0028 CHECK domain). `expired` is written only by
+ * the write-path flip — never by a caller.
+ */
 type InviteStatus = "pending" | "accepted" | "revoked" | "expired";
 
 /** A `workspace_invites` row (migration 0028). `invited_by` is null once the

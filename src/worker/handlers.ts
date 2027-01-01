@@ -31,6 +31,7 @@ import {
 import type { Env } from "./env";
 import { writeWorkerLog } from "../observability/workers-log";
 
+/** Seven-field structured event log (along M0 gateway semantics). */
 type WorkerEventLog = {
   event: ReviewJobPayload["triggered_by"];
   action: string;
@@ -68,18 +69,33 @@ export type HandlerDeps = {
   env: Pick<Env, "IDEMPOTENCY_KV" | "REVIEW_QUEUE" | "PR_COORDINATOR"> & { DB: D1Database };
   log: HandlerLog;
   beforeEnqueue?: (payload: ReviewJobPayload) => Promise<ReviewJobPayload | void>;
+  /** The invocation's lifetime: queued diagnostic writes must outlive the answer. */
   waitUntil?: (promise: Promise<unknown>) => void;
+  /** The delivery's real GitHub delivery id, when the webhook face carried one. */
   githubDeliveryId?: string;
+  /**
+   * This request's diagnostic queue. One request owns one queue, shared by the
+   * route-gate refusal and `handleReviewJob`; it is never the isolate's.
+   */
   events?: DiagnosticQueue;
+  /** Who requested a manual rerun when the payload names no actor. */
   manualRerunRequestedBy?: string;
 };
 
+/**
+ * Manual rerun claim TTL: one hour, matching the review_inflight convention of
+ * outliving the whole round (max 900s round budget + tail). A crashed enqueue
+ * leaves an active claim that expires on the next claim for the same head.
+ */
 const MANUAL_RERUN_CLAIM_TTL_MS = 60 * 60 * 1000;
 
 type HandleOutcome =
+  /** The payload the queue accepted — the delivery's FINAL admitted identity. */
   | { kind: "enqueued"; payload: ReviewJobPayload }
   | { kind: "skipped"; reason: string }
+  /** A retryable admission fault: answer non-2xx, send nothing. */
   | { kind: "retry"; reason: string }
+  /** A manual rerun claim already holds this head: nothing was sent or claimed. */
   | { kind: "already_running"; reason?: string };
 
 /** Default sink: structured objects on stdout. No secrets are logged. */
@@ -88,6 +104,13 @@ export const defaultLog: HandlerLog = {
   warn: (fields, msg) => writeWorkerLog("warn", fields, msg),
 };
 
+/**
+ * Diagnostic writes are submitted after the previous one, so each fact keeps
+ * the writer's timestamp/id order. Nothing awaits the chain: a slow or blocked
+ * store never delays the webhook answer. The queue is per request — the
+ * route-gate refusal and `handleReviewJob` share one through the request's
+ * `waitUntil` (or an explicit sink field), never through module state.
+ */
 const webhookQueues = new WeakMap<object, DiagnosticQueue>();
 
 function webhookQueueOf(sink: WebhookEventSink): DiagnosticQueue {
@@ -107,6 +130,7 @@ function queueWebhookEvents(
   waitUntil: ((promise: Promise<unknown>) => void) | undefined,
   queue: DiagnosticQueue,
 ): void {
+  // The fact's time is fixed here, at submission, not when the queue reaches it.
   const submittedAt = Date.now();
   const stamped = events.map((event) =>
     event.ts_ms === undefined ? { ...event, ts_ms: submittedAt } : event,
@@ -115,6 +139,7 @@ function queueWebhookEvents(
   waitUntil?.(settled);
 }
 
+/** What a webhook-face diagnostic write needs: the store and the invocation's lifetime. */
 type WebhookEventSink = Pick<HandlerDeps, "env" | "waitUntil" | "events">;
 
 /**
@@ -150,6 +175,7 @@ function toEventLog(payload: ReviewJobPayload): WorkerEventLog {
   };
 }
 
+/** What the idempotency pre-check decides for one delivery. */
 type IdempotencyDecision = { hit: boolean; abandonedDelivery: boolean };
 
 /**
@@ -189,6 +215,11 @@ export async function idempotencyHit(
     events?: DiagnosticQueue;
   },
 ): Promise<IdempotencyDecision> {
+  // The two reads are independent, so they start together and the delivery
+  // waits on the slower one instead of their sum. The D1 answer is only
+  // CONSULTED on a trajectory that needs it, and a fault is kept so the path
+  // that needs it still fails closed (a retryable admission fault) while a
+  // `done` KV answer stays authoritative.
   let abandonmentFault: unknown;
   const abandonmentRead =
     abandoned === undefined
@@ -220,10 +251,12 @@ export async function idempotencyHit(
       );
     }
   }
+  // `done` outranks any abandonment: the review completed.
   if (value === IDEM_DONE) return { hit: true, abandonedDelivery: false };
   const claimed = value === IDEM_ENQUEUED;
   if (abandonmentRead === null) return { hit: claimed, abandonedDelivery: false };
   const delivered = await abandonmentRead;
+  // Deliberately rethrown: a D1 read fault is a retryable admission fault.
   if (abandonmentFault !== undefined) throw abandonmentFault;
   return delivered
     ? { hit: false, abandonedDelivery: true }
@@ -291,6 +324,13 @@ async function runBeforeEnqueue(
   }
 }
 
+/**
+ * The abandoned delivery's replacement payload: the SAME delivery under its one
+ * replacement attachment id. A claim fault (or a vanished abandonment) MUST
+ * propagate — enqueueing the original payload would land on the abandoned
+ * `created` handoff and be acked without a replacement. The webhook then
+ * answers a retryable failure and GitHub's redelivery retries the claim.
+ */
 async function replacementDelivery(
   payload: ReviewJobPayload,
   deps: HandlerDeps,
@@ -326,6 +366,7 @@ export type DeliveryRefusal =
   | { kind: "no-review-bot" }
   | { kind: "entitlement-unreadable" };
 
+/** The `review_failures.stage` a refusal is attributed to. */
 function deliveryRefusalStage(refusal: DeliveryRefusal): FailureStage {
   switch (refusal.kind) {
     case "quota-exhausted":
@@ -369,6 +410,11 @@ export function deliveryRefusalReason(refusal: DeliveryRefusal): string {
   }
 }
 
+/**
+ * The closed code a refusal is recorded under: the shared-bot kinds are the
+ * deferred delivery the author reads, while a quota refusal and an unreadable
+ * gate each say what actually happened.
+ */
 function deliveryRefusalCode(refusal: DeliveryRefusal): FailureCode {
   switch (refusal.kind) {
     case "quota-exhausted":
@@ -489,6 +535,9 @@ export async function handleReviewJob(
         })
       : null;
 
+  // Carried out of the idempotency branch: the comment-claim path below must
+  // requeue its unique row when this delivery is the abandoned one's
+  // replacement, and dedupe with `DO NOTHING` for every healthy delivery.
   let abandonedDelivery = false;
   if (key !== null) {
     let decision: IdempotencyDecision;
@@ -500,6 +549,10 @@ export async function handleReviewJob(
         events,
       });
     } catch (err) {
+      // A D1 fault cannot prove the delivery is healthy: send NOTHING (the
+      // original key would land on the abandoned handoff) and let the webhook
+      // answer a retryable non-2xx. Manual GitHub redelivery is the supported
+      // recovery; once D1 answers, the redelivery reuses this delivery's facts.
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(
         fields,
@@ -523,6 +576,12 @@ export async function handleReviewJob(
     }
     if (decision.abandonedDelivery) {
       abandonedDelivery = true;
+      // The abandoned delivery's own replacement generation. Re-enqueueing its
+      // key would land on the abandoned handoff's `created` state and be acked
+      // without a start; a replacement attachment id names a DIFFERENT delivery,
+      // so `deliveryKeyOf` changes and the consumer starts one new attempt. The
+      // id is minted once and reused, so duplicate redeliveries name the same
+      // replacement and the consumer's `created` handoff stops a second start.
       try {
         payload = await replacementDelivery(payload, deps);
       } catch (err) {
@@ -599,6 +658,11 @@ export async function handleReviewJob(
   const commentId = payload.comment_id;
   if (commentId !== undefined) {
     const nowMs = Date.now();
+    // A healthy duplicate keeps the primary-key proof (`DO NOTHING`). The
+    // abandoned delivery's replacement requeues the SAME unique key to a
+    // consumable `queued` row bound to its replacement payload, resetting the
+    // outbox attempt counter; the minted attachment id is reused by every
+    // redelivery, so duplicates still name one replacement.
     const claim = await deps.env.DB.prepare(
       `INSERT INTO comment_trigger_claims
          (installation_id, owner, repo, pr_number, comment_id, state, payload_json, attempts, created_ms, queued_ms)
@@ -639,6 +703,8 @@ export async function handleReviewJob(
     "pre-enqueue hook failed — enqueueing anyway",
   );
 
+  // The enqueue fact is timestamped when the send is submitted, so a consumer
+  // fact produced by this message can never sort before it.
   const sentAtMs = Date.now();
   // The coordinator module links cloudflare:workers at module-link time; the
   // fetch-path tests run without the workerd builtin, so load it only when bound.
@@ -659,6 +725,13 @@ export async function handleReviewJob(
       await deps.env.REVIEW_QUEUE.send(outgoing);
     }
   } catch (err) {
+    // A HEALTHY delivery's failed send deletes the claim so GitHub's retry can
+    // insert it again. The abandoned delivery's replacement is different: its
+    // row is the terminal tombstone AND the only copy of the replacement
+    // payload, so deleting it would erase the dedupe proof and let a late
+    // redelivery re-insert and execute. Leave it `queued`: the outbox/orphan
+    // recovery lane re-sends it, and a redelivery reuses the same replacement
+    // id.
     if (manualClaimId !== null) {
       try {
         await deleteUnenqueuedManualRerunClaim(deps.env.DB, manualClaimId);
@@ -699,6 +772,8 @@ export async function handleReviewJob(
     });
     throw err;
   }
+  // Submitted before the idempotency claim: the send already happened, so the
+  // enqueue fact must exist (and be timestamped) ahead of any consumer fact.
   queueWebhookEvents(
     deps.env.DB,
     [
@@ -708,6 +783,7 @@ export async function handleReviewJob(
         delivery_key: deliveryKeyOf(outgoing),
         outcome: "ok",
         data: {
+          // The webhook face holds GitHub's delivery id, not this handler.
           github_delivery_id: deps.githubDeliveryId ?? null,
           event: outgoing.triggered_by,
           action: outgoing.action,

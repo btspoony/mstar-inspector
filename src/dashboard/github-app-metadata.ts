@@ -176,6 +176,13 @@ export function githubAppSlugFromHtmlUrl(htmlUrl: string | null | undefined): st
   return segments.length === 2 && segments[0] === "apps" ? segments[1]! : null;
 }
 
+/**
+ * The fetch result: `{ ok: true, metadata }` carries exactly the cached
+ * profile fields — the `saveGithubMetadata` input shape, so the caller
+ * persists it verbatim. `{ ok: false }` = any failure of the App request
+ * (bad key, network/timeout, non-200, unexpected payload); the caller keeps
+ * its cached values and responds fail-open.
+ */
 type FetchAppMetadataResult =
   | { ok: true; metadata: GithubAppMetadataInput }
   | { ok: false };
@@ -279,6 +286,12 @@ export async function fetchAppClientId(
   }
 }
 
+/**
+ * The authoritative installation list for this App, reduced to the ids the
+ * local `bot_installations` rows are keyed by. `{ ok: false }` = the whole
+ * answer is unusable (bad key, network/timeout, non-200, a payload that is not
+ * an id array); the caller then changes NO row and keeps its own result.
+ */
 type FetchAppInstallationsResult =
   | { ok: true; installationIds: number[] }
   | { ok: false };
@@ -362,12 +375,25 @@ export async function fetchAppInstallations(
 /** One repository an installation grants — the add-repository dialog's option. */
 export type InstallationRepository = { repo_id: number; owner: string; name: string };
 
+/**
+ * One installation's repositories, or `null` when that installation's answer
+ * was unusable. The caller decides whether a partial answer is degraded.
+ */
 type FetchInstallationRepositoriesResult = InstallationRepository[] | null;
 
 const GITHUB_INSTALLATION_REPOSITORIES_URL = "https://api.github.com/installation/repositories";
 const USER_INSTALLATIONS_URL = "https://api.github.com/user/installations";
 const USER_INSTALLATIONS_PER_PAGE = 100;
+/** GitHub's setup-URL guidance tolerates a handful of pages; more is a refusal. */
 const USER_INSTALLATIONS_PAGE_CAP = 5;
+/**
+ * The runaway guard for a repository listing walk. 100 pages is 10 000
+ * repositories; the real bound is {@link LISTING_BUDGET_MS}, so this only
+ * stops a pathological `Link rel="next"` chain before it burns the budget in
+ * one synchronous burst. It is NOT a size limit: an installation larger than
+ * the budget can walk must be told apart from a malformed one, so the walk
+ * reports which bound it hit.
+ */
 const LISTING_MAX_PAGES = 1000;
 
 /**
@@ -519,6 +545,8 @@ export async function isInstallationVisibleToUser(
   installationId: number,
 ): Promise<boolean> {
   let url: string | null = `${USER_INSTALLATIONS_URL}?per_page=${USER_INSTALLATIONS_PER_PAGE}`;
+  // Same overall budget as the sibling paginated listings: no more than
+  // LISTING_BUDGET_MS for the whole walk, whatever the page count.
   const deadline = Date.now() + LISTING_BUDGET_MS;
   for (let page = 0; page < USER_INSTALLATIONS_PAGE_CAP && url !== null; page += 1) {
     const remainingMs = deadline - Date.now();
@@ -553,6 +581,7 @@ export async function isInstallationVisibleToUser(
   return false;
 }
 
+/** The user's installation ids for ONE App, or why the walk could not answer completely. */
 type FetchUserInstallationsResult =
   | { ok: true; installationIds: number[] }
   | { ok: false; reason: "unusable" | "too_many" };
@@ -614,6 +643,7 @@ export async function fetchUserInstallations(
         if (typeof row.app_id !== "number" || !Number.isSafeInteger(row.app_id) || row.app_id <= 0) {
           return { ok: false, reason: "unusable" };
         }
+        // Other Apps' installations are not this flow's business.
         if (row.app_id === githubAppId) installationIds.push(row.id);
       }
       const next = nextListPage(res.headers.get("link"), `${base}?`);
@@ -631,6 +661,7 @@ export async function mintInstallationJwt(githubAppId: number, decryptedPem: str
   return mintAppJwt(githubAppId, decryptedPem);
 }
 
+/** One repository of a user-authorized installation, with the user's admin bit. */
 type UserInstallationRepository = {
   repo_id: number;
   owner: string;
@@ -640,12 +671,36 @@ type UserInstallationRepository = {
 
 const USER_INSTALLATION_REPOSITORIES_URL = "https://api.github.com/user/installations";
 
+/** A repository identity part: non-empty, no path separator, no control character. */
 const REPO_NAME_PART_FORBIDDEN = /[\u0000-\u001f\u007f/\u0080-\u009f]/;
 
 function isRepoNamePart(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !REPO_NAME_PART_FORBIDDEN.test(value);
 }
 
+/**
+ * One installation's repositories as the USER's token sees them — `GET
+ * /user/installations/{id}/repositories?per_page=100`, walking `Link
+ * rel="next"` for as long as {@link LISTING_BUDGET_MS} allows. This is where
+ * the per-repository `permissions.admin` bit lives; the installation token's
+ * listing has none.
+ *
+ * The walk is BUDGET-bounded, not page-bounded: a 6-page installation is an
+ * ordinary answer, and {@link LISTING_MAX_PAGES} only stops a runaway chain.
+ * The two failures are told apart because the caller's answer differs:
+ * `"too_large"` means this listing's own deadlines ran out — pages still
+ * queued, a request still in flight, or a body still streaming in when the
+ * budget hit — while `"unusable"` means a page or row was malformed, a request
+ * failed or a foreign next link appeared. Neither ever returns a partial list,
+ * so a caller can never mistake a truncated answer for "you administer
+ * nothing".
+ *
+ * `admin` is `row.permissions.admin` when it is a boolean and `false` when the
+ * key is absent (fail closed — the claim eligibility is a proven admin bit,
+ * never an inferred one). Every other field is validated the same way: the id
+ * must be a positive safe integer and the owner/name non-empty strings without
+ * a path separator or control character.
+ */
 type UserInstallationListing =
   | { ok: true; repositories: UserInstallationRepository[] }
   | { ok: false; reason: "unusable" | "too_large" };
@@ -653,6 +708,7 @@ type UserInstallationListing =
 export async function fetchUserInstallationRepositories(
   userToken: string,
   installationId: number,
+  /** The whole walk's budget; overridable so tests exercise the abort paths. */
   budgetMs: number = LISTING_BUDGET_MS,
 ): Promise<UserInstallationListing> {
   const base = `${USER_INSTALLATION_REPOSITORIES_URL}/${installationId}/repositories`;
@@ -669,6 +725,7 @@ export async function fetchUserInstallationRepositories(
     let url: string | null = `${base}?per_page=100`;
     const deadline = Date.now() + budgetMs;
     for (let page = 0; url !== null; page++) {
+      // Both bounds leave a next page unread: that is "too large", not "bad".
       if (page >= LISTING_MAX_PAGES) return tooLarge;
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) return tooLarge;
@@ -677,6 +734,8 @@ export async function fetchUserInstallationRepositories(
       let data: unknown;
       let linkHeader: string | null = null;
       try {
+        // The one signal covers the request AND the body read: a page whose
+        // bytes are still arriving when the budget expires aborts right here.
         const res = await fetch(url, { signal: controller.signal, headers });
         if (!res.ok) {
           await res.body?.cancel();
@@ -685,6 +744,10 @@ export async function fetchUserInstallationRepositories(
         linkHeader = res.headers.get("link");
         data = await res.json();
       } catch (err) {
+        // The deadline aborts through OUR controller, so an `AbortError` on this
+        // fetch's signal is always this listing's own budget — a request still
+        // in flight or a body still streaming in when the budget expired —
+        // never an upstream fault.
         if (err instanceof Error && err.name === "AbortError") return tooLarge;
         throw err;
       } finally {
@@ -700,6 +763,9 @@ export async function fetchUserInstallationRepositories(
         const repoId = row?.id;
         const name = row?.name;
         const owner = row?.owner?.login;
+        // Every row is either fully usable or the whole answer is (fail closed):
+        // a bad id could collide with another repository's claim, and a bad name
+        // would land in the claim row a result page prints.
         if (typeof repoId !== "number" || !Number.isSafeInteger(repoId) || repoId <= 0) return unusable;
         if (!isRepoNamePart(name) || !isRepoNamePart(owner)) return unusable;
         const admin = row?.permissions?.admin;
@@ -716,6 +782,11 @@ export async function fetchUserInstallationRepositories(
   }
 }
 
+/**
+ * The two states an anonymous `GET /apps/{slug}` can prove. `null` from
+ * {@link fetchAppVisibility} is not a third state — it means "no answer", and
+ * every caller keeps the stored value on it.
+ */
 type GithubAppVisibilityProbe = "public" | "private";
 
 /**

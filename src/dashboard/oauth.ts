@@ -110,6 +110,9 @@ export async function exchangeCodeForToken(
   if (data && typeof data.access_token === "string" && data.access_token.length > 0) {
     return data.access_token;
   }
+  // GitHub's own error code (`bad_verification_code`,
+  // `incorrect_client_credentials`, `redirect_uri_mismatch`, …) tells a rotated
+  // secret from a stale code; it is not a secret, so it may be logged.
   logOAuthFailure(
     "token_exchange",
     "unexpected_payload",
@@ -121,6 +124,7 @@ export async function exchangeCodeForToken(
 export type GitHubUser = {
   login: string;
   name: string | null;
+  /** RFC3339 `created_at` normalized to UTC ISO-8601, or null when absent/malformed. */
   githubCreatedAt: string | null;
 };
 
@@ -159,6 +163,15 @@ export async function fetchGitHubUser(accessToken: string): Promise<GitHubUser |
   return null;
 }
 
+/**
+ * The token's user's relationship to `org` — `GET /user/memberships/orgs/{org}`
+ * with the user's own token (needs `read:org`).
+ *
+ * Tri-state on purpose: `"admin"` and `"member"` are ANSWERS, while `"unknown"`
+ * means GitHub could not tell us (non-2xx, a payload without a role/state, a
+ * timeout). A caller may compensate for `"unknown"`; it must never treat a
+ * proven `"member"` as one.
+ */
 type OrgAdminStatus = "admin" | "member" | "unknown";
 
 export async function orgAdminStatus(accessToken: string, org: string): Promise<OrgAdminStatus> {
@@ -179,6 +192,22 @@ export async function orgAdminStatus(accessToken: string, org: string): Promise<
   }
 }
 
+/**
+ * Whether the signed-in user can see `installationId` — GitHub's own answer,
+ * `GET /user/installations`, via {@link fetchUserInstallations}. This is the
+ * attachment proof that replaces an organization-membership read; no
+ * `/user/memberships` call is ever made here.
+ *
+ * Three answers, because the caller's next step differs:
+ * - `visible: true` — the id is in the user's listing for this App, so the
+ *   installation is attached. Its repository count is irrelevant: an
+ *   installation with no repositories is a valid, visible installation.
+ * - `visible: false` — the listing ANSWERED and the id is not in it (another
+ *   account's installation, another App's, or a stale id). Refuse.
+ * - `ok: false` — the listing could not answer (`unusable`: malformed page,
+ *   HTTP failure, foreign next link; `too_many`: budget/pages exhausted). No
+ *   proof exists, so a caller must fail closed rather than attach.
+ */
 type InstallationVisibility =
   | { ok: true; visible: boolean }
   | { ok: false; reason: "unusable" | "too_many" };

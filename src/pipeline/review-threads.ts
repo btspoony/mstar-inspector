@@ -523,6 +523,11 @@ type ReviewThreadsCapture = {
   headRefOid: string;
 };
 
+/**
+ * Bounded PR-wide review-thread scan for discovery (spec §7.5): at most FIVE
+ * pages of `reviewThreads(first:100, after:cursor)`. Each node contributes
+ * its root comment via `comments(first:1)` (the oldest comment IS the root).
+ */
 async function fetchReviewThreads(
   octokit: GraphqlOctokit,
   input: { owner: string; repo: string; prNumber: number },
@@ -596,6 +601,11 @@ type PrReviewStub = {
   commitOid: string | null;
 };
 
+/**
+ * Bounded review-batch scan (spec §7.5: "inspect the known PR's bounded
+ * review batches"): the PR's last 50 reviews with their bodies (the
+ * line-batch marker proof) and commit oids (the original review commit SHA).
+ */
 async function fetchPrReviews(
   octokit: GraphqlOctokit,
   input: { owner: string; repo: string; prNumber: number },
@@ -623,6 +633,7 @@ async function fetchPrReviews(
 }
 
 
+/** Association lease duration (spec §7.7 step-8 parity: 120s, epoch-fenced). */
 const ASSOCIATION_LEASE_MS = 120_000;
 
 type AssociationRow = {
@@ -933,6 +944,12 @@ async function currentIssueDigest(ctx: AppContext, scope: Scope): Promise<string
   return issueDigestOf({ headSha: capture.headRefOid, comments: capture.comments });
 }
 
+/**
+ * Resolve one verified association (spec §7.5 "Resolve order" verbatim).
+ * Every fence compares against the snapshots ACTUALLY sent to the reviewer —
+ * the expected digest is never refreshed to bless new replies. See the
+ * module docblock for the full gate ordering.
+ */
 async function resolveFindingThreadWithDeps(
   deps: ReviewThreadsDeps,
   input: { scope: Scope; associationId: string; verified: VerifiedResolution },

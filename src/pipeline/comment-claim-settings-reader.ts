@@ -19,6 +19,7 @@ export type CommentClaimSettingsLogFields = {
   outbox_cap: number;
 };
 
+/** Warn-only view of the sweep's log channel; the fields are this module's payload (see the header). */
 type CommentClaimSettingsLog = {
   warn: (fields: CommentClaimSettingsLogFields, msg?: string) => void;
 };

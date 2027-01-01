@@ -620,14 +620,23 @@ export async function setWorkspaceName(
   return results[0] ?? null;
 }
 
+/** The retire's outcome: whether THIS call retired it, and why it refused. */
 type WorkspaceDeleteOutcome = "deleted" | "not_found" | "official_workspace";
 
+/**
+ * The one condition a retire needs: the workspace is live and is NOT the
+ * workspace `platform.official_workspace_id` names. It rides every statement
+ * of the batch, so a refusal writes nothing at all — not a canceled
+ * subscription, not a dropped membership. The operator transfers or clears the
+ * designation first.
+ */
 const retirableConditionSql = (workspaceRef: string) => `EXISTS (
            SELECT 1 FROM workspaces w WHERE w.id = ${workspaceRef} AND w.deleted_at IS NULL)
        AND NOT EXISTS (
            SELECT 1 FROM review_runtime_settings s
             WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = ${workspaceRef})`;
 
+/** Total batch executions when a retirement keeps losing the system allocation (so at most two restarts). */
 const RETIREMENT_ALLOCATION_ATTEMPTS = 3;
 
 /**
@@ -662,6 +671,17 @@ export async function deleteWorkspace(
   deploymentMode: "saas" | "self-hosted",
 ): Promise<WorkspaceDeleteOutcome> {
   const retirable = retirableConditionSql("?1");
+  // Retirement closes the subscription through the canonical inbox, so no
+  // direct subscription writer survives beside event application. The event
+  // and its expiry statements carry the same retirable guard, and they are
+  // APPENDED after the facts pair below so its result indexes stay stable.
+  //
+  // That allocation compares the system counter it read before the batch, so a
+  // competing writer can take the position first and the batch's sentinel
+  // aborts it. The abort commits nothing, and the receipt identity is
+  // deterministic (`system:retire:<workspaceId>`), so rebuilding the statements
+  // against the fresh counter retries the same retirement. Any other failure is
+  // real and propagates at once.
   for (let attempt = 1; ; attempt += 1) {
     const billing =
       deploymentMode === "saas"
@@ -684,6 +704,9 @@ export async function deleteWorkspace(
               WHERE workspace_id = ?1 AND deleted_at IS NULL AND ${retirable}`,
           )
           .bind(workspaceId, deletedAt),
+        // The retired targets are the whole ownership surface, so the
+        // cross-workspace "taken" filters release those repositories with the
+        // same retirement guard as the detach.
         db
           .prepare(`UPDATE workspaces SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL AND ${retirable}`)
           .bind(workspaceId, deletedAt),
@@ -694,6 +717,8 @@ export async function deleteWorkspace(
                              WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = ?1) AS official`,
           )
           .bind(workspaceId),
+        // The stamp above already set `deleted_at`, so `retirable` would match
+        // zero rows here; guard on the official-workspace veto alone.
         db
           .prepare(
             `UPDATE workspace_mcp_tokens SET revoked_at = ?2, revoked_by = 'system:workspace-retired'
@@ -716,6 +741,8 @@ export async function deleteWorkspace(
     const facts = results[billing.length + 4]?.results[0] as
       | { live: number; official: number }
       | undefined;
+    // Live but not stamped: the official-workspace veto is the only guard the
+    // stamp could have hit.
     if (facts !== undefined && facts.live === 1 && facts.official === 1) return "official_workspace";
     return "not_found";
   }

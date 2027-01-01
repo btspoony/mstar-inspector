@@ -110,6 +110,10 @@ export function effectiveAppCap(
   return catalogCap;
 }
 
+/**
+ * A resolved row with its LIVE App cap. Applied once over the whole map, so the
+ * seeded-`free` fallback and a real subscription row cannot diverge.
+ */
 function withAppCap(limits: PlanLimits, proApps: number | null): PlanLimits {
   const appsPerWorkspace = effectiveAppCap(limits.id, limits.appsPerWorkspace, proApps);
   return appsPerWorkspace === limits.appsPerWorkspace ? limits : { ...limits, appsPerWorkspace };
@@ -464,6 +468,8 @@ export async function resolveWorkspacePlans(
     resolved.set(id, free);
   }
 
+  // Free's shared-bot capability is the live runtime switch, not the frozen
+  // catalogue column. Read at most once and only when a Free row resolved.
   let freeSharedBotAllowed: boolean | null = null;
   for (const [workspaceId, limits] of resolved) {
     if (limits.id !== FREE_PLAN_ID) continue;
@@ -475,6 +481,10 @@ export async function resolveWorkspacePlans(
     }
   }
 
+  // The App cap is not the catalogue column for every tier: `free` owns none
+  // and `pro` follows the operator's setting, read at most ONCE per call and
+  // only when a pro row resolved. `checkEntitlement` compares against `0`
+  // directly — no sentinel — so Free refuses at any live count.
   let proApps: number | null = null;
   if (options?.includeAppCaps !== false) {
     for (const limits of resolved.values()) {
@@ -502,6 +512,25 @@ type FreeSlotCtx = Omit<Base, "workspaceId"> & {
   freeMembershipCount: () => Promise<number>;
 };
 
+/**
+ * One question and the counters it is judged against. Counters are caller
+ * inputs because they are read inside the caller's own statements (a seats
+ * count in the same batch as the guarded insert); the plan is this module's
+ * read.
+ *
+ * `app-count`'s counter is a thunk: the branch only reads it when the plan HAS a
+ * cap, so an uncapped plan — and `self-hosted`, which answers the unlimited
+ * constant — never touches the Apps tables.
+ *
+ * `member-slot`'s `seats` is nullable ON PURPOSE: a number is the route's
+ * fast-fail count, while `null` says "the caller's own guarded SQL is the atomic
+ * authority" — that branch never refuses and still carries `plan`, so the
+ * guarded insert binds its limit without a second plan read.
+ *
+ * `shared-bot`'s `botScope` exists because only the platform's SHARED bot is a
+ * plan capability: an own bot is admitted without consulting the column, though
+ * the verdict still carries the plan like every other kind.
+ */
 type EntitlementCtx =
   | (Base & { kind: "member-slot"; seats: number | null })
   | FreeSlotCtx
@@ -515,10 +544,22 @@ export type EntitlementRefusal =
   | { kind: "shared-bot"; planId: string }
   | { kind: "app-count"; limit: number; count: number };
 
+/**
+ * The verdict. `plan` rides BOTH branches, so an allowed caller that must bind a
+ * limit into its own guarded SQL reads it here instead of resolving the plan
+ * again.
+ */
 type EntitlementVerdict =
   | { ok: true; plan: PlanLimits }
   | { ok: false; plan: PlanLimits; refusal: EntitlementRefusal };
 
+/**
+ * The free-workspace-slot verdict. Its ALLOWED case carries no plan: the
+ * question is about the login, and two of its three callers name no workspace
+ * at all, so minting a plan there would be a read nobody uses (the SPA boot
+ * would pay it on every page load). The REFUSED case carries one — the named
+ * workspace's — so the acceptance route can log which plan its copy blamed.
+ */
 type FreeSlotVerdict =
   | { ok: true }
   | {
@@ -583,6 +624,10 @@ export async function checkEntitlement(
     case "app-count": {
       const limits = await plan(ctx.workspaceId);
       if (limits.appsPerWorkspace === null) return { ok: true, plan: limits };
+      // Free owns no App on any plan: its zero cap refuses at EVERY count, so
+      // the counter — creation-specific work the caller supplies — is never
+      // read for it. `count` is 0 because nothing was counted; callers key the
+      // Free refusal off `plan.id`, never off these numbers.
       if (isFreeTierPlan(limits.id)) {
         return {
           ok: false,
@@ -610,6 +655,17 @@ function assertSharedBotAllowed(plan: PlanLimits): SharedBotRefusal | null {
   return plan.sharedBotAllowed ? null : { kind: "shared-bot-not-included", planId: plan.id };
 }
 
+/**
+ * The shared-bot row's state on the usage card (spec
+ * [entitlement and deployment modes](../../docs/specs/architecture/entitlement-and-deployment-modes.md)
+ * §5). The plan answers first, because only that state is the reader's to
+ * change: `not-in-plan` moves with the workspace's plan, `not-designated`
+ * waits for a platform operator, `available` needs both.
+ *
+ * `self-hosted` never reaches the card at all — the console that designates a
+ * shared bot is not registered in that mode — so the row is absent there by
+ * deployment, not a fourth state here.
+ */
 type SharedBotAvailability = "available" | "not-in-plan" | "not-designated";
 
 export function sharedBotAvailability(limits: PlanLimits, sharedBotExists: boolean): SharedBotAvailability {

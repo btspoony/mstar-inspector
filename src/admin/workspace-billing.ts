@@ -1,3 +1,8 @@
+/**
+ * Read-only per-workspace billing troubleshooting view for the operator
+ * console. Every read is bounded and scoped to one workspace; nothing here
+ * writes or repairs billing state.
+ */
 import type { DashboardD1 } from "../dashboard/users";
 
 /** Default rows shown per list in the troubleshooting view. */

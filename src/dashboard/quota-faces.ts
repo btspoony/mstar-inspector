@@ -27,6 +27,7 @@ function logSettingsFailure(stage: string, appId: string, err: unknown): void {
   );
 }
 
+/** What the workspace card's credit block renders, all of it integer RP. */
 type WorkspaceQuota = {
   usedRp: number;
   limitRp: number | null;
@@ -70,6 +71,7 @@ const SHARED_BOT_MULTIPLIER_SQL = `
    ORDER BY (r.workspace_id = ?1) ASC, r.shared_at ASC, r.id ASC
    LIMIT 1`;
 
+/** The designated shared bot's consumer multiplier; 1 when none is designated. */
 async function readSharedBotMultiplier(db: DashboardD1, workspaceId: string): Promise<number> {
   const row = await db
     .prepare(SHARED_BOT_MULTIPLIER_SQL)

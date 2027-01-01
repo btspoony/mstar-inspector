@@ -224,10 +224,12 @@ export function runtimeSettingsMap(
   return new Map(rows.map(({ key, value }) => [key, value]));
 }
 
+/** One getter's `first()` row adapted for the map parsers; a missing row stays missing. */
 function singleSetting(key: string, row: RuntimeSettingRow | null): RuntimeSettings {
   return row === null ? new Map() : new Map([[key, row.value]]);
 }
 
+/** An aggregate row the fake or a malformed read answered without its fields. */
 function missingSettingRow(keys: readonly string[]): RuntimeSettings {
   return new Map(keys.map((key) => [key, undefined]));
 }
@@ -259,6 +261,10 @@ export type OfficialWorkspaceRefusal =
   | "official_workspace_default_app_disabled"
   | "official_workspace_changed";
 
+/**
+ * The operator-facing sentence of each refusal. ONE source: the error carries
+ * it to the route, which answers it with the code beside it.
+ */
 const OFFICIAL_WORKSPACE_REFUSAL_COPY: Record<OfficialWorkspaceRefusal, string> = {
   official_workspace_requires_paid_plan:
     "the Free plan reviews through the platform App, so it cannot be the official workspace — move it to a paid plan first",
@@ -1564,6 +1570,8 @@ export async function reviewRunState(db: DashboardD1, knownMaintenance?: Mainten
   } catch {
     platform = { enabled: false, unreadable: true };
   }
+  // These answers precede the maintenance overlay, so a paused platform must not
+  // pay for the window read either — the paused branch resolves before it looks.
   if (gate.reason === "read-failed" || platform.unreadable || gate.mode !== "on" || !platform.enabled) {
     return resolveReviewRunState(gate, platform, OPEN_MAINTENANCE);
   }
@@ -1571,6 +1579,7 @@ export async function reviewRunState(db: DashboardD1, knownMaintenance?: Mainten
   return resolveReviewRunState(gate, platform, maintenance);
 }
 
+/** The open window the early (maintenance-independent) branches resolve with. */
 const OPEN_MAINTENANCE: MaintenanceMode = {
   enabled: false,
   reason: null,
@@ -1856,6 +1865,7 @@ export type ReviewSignalSettings = {
   retryMs: number;
   maxAttempts: number;
   outboxCap: number;
+  /** Normalized RFC 3339 UTC instant, or `null` (window off). */
   backfillFrom: string | null;
   backfillTo: string | null;
   degraded: boolean;
@@ -1883,6 +1893,10 @@ function degradedReviewSignalSettings(): ReviewSignalSettings {
   };
 }
 
+/**
+ * One stored instant. `present: false` is an absent row (the documented "off");
+ * `instant: null` with `present: true` is a stored value the parse cannot trust.
+ */
 function parseStoredInstant(value: unknown): { present: boolean; instant: string | null } {
   if (value === undefined || value === null) return { present: false, instant: null };
   if (typeof value !== "string") return { present: true, instant: null };
@@ -1925,6 +1939,8 @@ export function parseReviewSignalSettings(
 
   const from = parseStoredInstant(settings.get(REVIEW_SIGNAL_BACKFILL_FROM_KEY));
   const to = parseStoredInstant(settings.get(REVIEW_SIGNAL_BACKFILL_TO_KEY));
+  // A window is both ends or neither; a lone end and an unreadable stored value
+  // are degradations, and an inverted window authorizes nothing.
   if (from.present !== to.present) return degradedReviewSignalSettings();
   if ((from.present && from.instant === null) || (to.present && to.instant === null)) {
     return degradedReviewSignalSettings();
@@ -2049,6 +2065,8 @@ export async function setReviewSignalSettings(
     throw new RuntimeConfigError("invalid_value", "the backfill window start must not be after its end");
   }
   const now = new Date().toISOString();
+  // A null instant turns its row off; keeping the row would leave a window half
+  // stated after the operator cleared it.
   const instantStatement = (key: string, instant: string | null): DashboardD1Statement =>
     instant === null
       ? db.prepare(`DELETE FROM review_runtime_settings WHERE key = ?`).bind(key)
@@ -2440,6 +2458,11 @@ export const PRO_APP_LIMIT_MAX = 100;
 /** The Pro App cap and whether the stored row could be trusted. */
 export type ProAppLimitRead = { value: number; degraded: boolean; reason?: DegradedReason };
 
+/**
+ * The one statement a platform setting read needs — `prepare().bind().first()`.
+ * Narrower than `DashboardD1` on purpose: the entitlement resolver's workspace
+ * store face satisfies it, so the cap is read there without a cast.
+ */
 type SettingReadD1 = {
   prepare(query: string): {
     bind(...values: unknown[]): {
@@ -2460,6 +2483,7 @@ export function parseProAppLimit(settings: RuntimeSettings | null): ProAppLimitR
   }
   const parsed = parseInRange(value, PRO_APP_LIMIT_MIN, PRO_APP_LIMIT_MAX);
   if (parsed === undefined || Number.isNaN(parsed)) {
+    // A present row that is not a stored integer — NULL, empty text, out of range — is not the absent default.
     return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "untrusted" };
   }
   return { value: parsed, degraded: false };
@@ -2771,6 +2795,7 @@ export async function setLlmProxyPolicy(
     .bind(LLM_PROXY_POLICY_KEY)
     .first<{ value?: unknown }>()
     .catch(() => null);
+  // Only valid JSON audits as a parsed `before`; absent or malformed rows audit as null.
   let before: string | null = null;
   if (typeof current?.value === "string") {
     try {
@@ -2937,6 +2962,8 @@ export function parseBillingPastDueGrace(settings: RuntimeSettings | null): Bill
   }
   const parsed = parseInRange(value, BILLING_PAST_DUE_GRACE_MIN, BILLING_PAST_DUE_GRACE_MAX);
   if (parsed === undefined || Number.isNaN(parsed)) {
+    // A present row that is not an in-range integer falls back to the default
+    // rather than pinning a deadline no operator asked for.
     return { hours: BILLING_PAST_DUE_GRACE_DEFAULT, degraded: true, reason: "untrusted" };
   }
   return { hours: parsed, degraded: false };
@@ -3034,6 +3061,8 @@ export function parseGateSecretsRetention(
     GATE_SECRETS_RETENTION_HOURS_MAX,
   );
   if (parsed === undefined || Number.isNaN(parsed)) {
+    // A present row that is not an in-range integer falls back to the default
+    // rather than pinning a window no operator asked for.
     return { hours: GATE_SECRETS_RETENTION_HOURS_DEFAULT, degraded: true, reason: "untrusted" };
   }
   return { hours: parsed, degraded: false };
@@ -3297,6 +3326,10 @@ export const OFFICIAL_WORKSPACE_KEY = "platform.official_workspace_id";
 
 const OFFICIAL_WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
+/**
+ * The designation and its live workspace's name: the console card names a
+ * designation that is not on the current table page.
+ */
 const OFFICIAL_WORKSPACE_READ_SQL = `
   SELECT w.id AS id, w.name AS name
     FROM review_runtime_settings s
@@ -3312,6 +3345,12 @@ export async function readOfficialWorkspaceId(db: DashboardD1): Promise<string |
   return row?.id ?? null;
 }
 
+/**
+ * Every setting row in ONE statement, plus the live workspace its official
+ * designation resolves to, so the operator's runtime read touches
+ * `review_runtime_settings` once and still answers `null` for a deleted or
+ * unknown target exactly as {@link officialWorkspaceIdStatement} does.
+ */
 const RUNTIME_SETTINGS_SQL = `
   SELECT s.key, s.value,
          CASE WHEN s.key = ?1
@@ -3340,11 +3379,30 @@ export function parseRuntimeSettingsRows(
   };
 }
 
+/**
+ * The plan gate: `saas` admits only a workspace with an ACTIVE subscription on a
+ * non-Free plan (an absent active row is Free); `self-hosted` is unlimited, so
+ * `?4 = 1` admits everything. This is the SAME rule as `paidPlanConditionSql`
+ * in `apps-store.ts` (`?3 = 1 OR <active non-free subscription>`) — that module
+ * imports this one, so the fragment cannot be shared; the two spellings are one
+ * rule and must change together.
+ *
+ * It is not redundant with the stored-default guard: a Free workspace that held
+ * a default App while paid keeps it through the downgrade (resolution ignores
+ * it), so without this gate a Free workspace could become the official one.
+ */
 const officialPaidPlanSql = (workspaceRef: string, selfHostedRef: string) => `(${selfHostedRef} = 1 OR EXISTS (
            SELECT 1 FROM workspace_subscriptions s
             WHERE s.workspace_id = ${workspaceRef} AND s.status = 'active'
               AND s.plan_id <> 'free'))`;
 
+/**
+ * The one condition a SET needs: the workspace is live, on a plan that may hold
+ * a default App, and stores a live default App it OWNS. An installed-only App
+ * can never be shared, so it can never become the platform App. Stated once and
+ * carried by every statement of the batch, so a refused set writes no audit row
+ * and the share cannot land on a workspace the settings upsert then rejects.
+ */
 const officialDefaultAppSql = (workspaceRef: string, selfHostedRef: string) => `(EXISTS (
            SELECT 1 FROM workspaces w
              JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
@@ -3353,6 +3411,14 @@ const officialDefaultAppSql = (workspaceRef: string, selfHostedRef: string) => `
             WHERE w.id = ${workspaceRef} AND w.deleted_at IS NULL)
        AND ${officialPaidPlanSql(workspaceRef, selfHostedRef)})`;
 
+/**
+ * The pre-batch classification of a refused SET, read BEFORE the batch so a
+ * concurrent gain of a default App cannot rewrite the reason after the fact.
+ * Zero changes are then explained by these facts, never by a later read.
+ *
+ * Precedence: liveness, the plan gate, then the stored App (present? owned?
+ * active?).
+ */
 const OFFICIAL_WORKSPACE_FACTS_SQL = `
   SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND deleted_at IS NULL) AS live,
          ${officialPaidPlanSql("?1", "?2")} AS plan_open,
@@ -3368,9 +3434,19 @@ const OFFICIAL_WORKSPACE_FACTS_SQL = `
                                       AND a.status = 'active'
                   WHERE w.id = ?1 AND w.deleted_at IS NULL) AS active`;
 
+/** Liveness alone, for the post-batch read: it decides only `unknown_workspace`. */
 const OFFICIAL_WORKSPACE_LIVE_SQL = `
   SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND deleted_at IS NULL) AS live`;
 
+/**
+ * Publishing the stored default in the same batch: App sharing is gated to the
+ * official workspace's own Apps, so requiring an already-shared App would be
+ * unsatisfiable on a fresh deployment. This row is the same audit action the
+ * App share switch writes — one vocabulary for one transition.
+ *
+ * `?2` is the workspace id, `?3`/`?4` the share and audit stamps, `?5` the actor
+ * and `?6` the `self-hosted` flag.
+ */
 const OFFICIAL_WORKSPACE_SHARE_AUDIT_SQL = `
   INSERT INTO platform_audit_events
     (id, actor_login, action, target_type, target_id, detail_json, created_at)
@@ -3468,6 +3544,8 @@ export async function setOfficialWorkspace(
     else if (facts.owned !== 1) refusal = "official_workspace_default_app_not_owned";
     else if (facts.active !== 1) refusal = "official_workspace_default_app_disabled";
   }
+  // Refuse before the batch: the reason is the state read above, and a state
+  // that improves in between must not rewrite it (nor write anything).
   if (refusal !== null) throw new OfficialWorkspaceRefusalError(refusal);
 
   const [,,, upsert] = await db.batch([
@@ -3480,6 +3558,9 @@ export async function setOfficialWorkspace(
   ]);
   if ((upsert?.meta.changes ?? 0) > 0) return id;
 
+  // The pre-read admitted this write and the batch's own guard then refused it:
+  // the workspace went away or lost one of its facts under the write. Only
+  // liveness is re-read; the plan and App conditions are not re-judged.
   const persisted = await db
     .prepare(OFFICIAL_WORKSPACE_LIVE_SQL)
     .bind(id)

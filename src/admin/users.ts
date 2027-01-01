@@ -2,6 +2,7 @@ import { NEWEST_GRANT_APPEND } from "../dashboard/operator-store";
 import type { DashboardD1 } from "../dashboard/users";
 import { batchCount, pageOffset, type AdminListQuery } from "./list-page";
 
+/** One `GET /_internal_admin/api/users` row as the statement returns it. */
 type AdminUserRow = {
   login: string;
   createdAt: string;
@@ -23,6 +24,7 @@ const SELECT_USERS = `
              AND ${NEWEST_GRANT_APPEND}) AS activeGrantCount
     FROM users u`;
 
+/** `instr` on the lowercased login, never `LIKE` (D1 pattern-complexity 500). */
 const searchSql = (ref: string) => `(${ref} = '' OR instr(lower(u.github_login), lower(${ref})) > 0)`;
 
 const LIST_USERS_SQL = `${SELECT_USERS}

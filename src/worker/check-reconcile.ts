@@ -180,6 +180,10 @@ export type CheckReconcileDeps = {
   credentials?: CheckCredentialFactory;
   log?: CheckReconcileLog;
   fetchImpl?: typeof fetch;
+  /**
+   * The scheduled invocation's lifetime hook: a diagnostic write that outlives
+   * this pass still finishes. Never awaited on the lane.
+   */
   waitUntil?: (promise: Promise<unknown>) => void;
 };
 
@@ -201,13 +205,19 @@ type CheckRecoveryOutcome =
   | "row_failed"
   | "claim_moved";
 
+/**
+ * One pass's diagnostic context: the frozen-pair reader answers once per Check
+ * row, and every write is scheduled on one tail so fact order is write order.
+ */
 type CheckEventContext = {
   db: D1Like;
   waitUntil?: (promise: Promise<unknown>) => void;
   attemptIds: Map<string, Promise<string | null>>;
+  /** This reconcile invocation's diagnostic queue; never the isolate's. */
   queue: DiagnosticQueue;
 };
 
+/** One pass's diagnostic queue, allocated with its context. */
 function checkEventContext(
   db: D1Like,
   waitUntil?: (promise: Promise<unknown>) => void,
@@ -215,6 +225,12 @@ function checkEventContext(
   return { db, waitUntil, attemptIds: new Map(), queue: createDiagnosticQueue() };
 }
 
+/**
+ * What a cataloged Check fact states. `desired` is the intent the row held at
+ * the fact, `observed` is a REMOTE conclusion only — a locally recomputed
+ * conclusion is never `observed` — and `conclusion_unproven` is null unless
+ * the fact is a conclusion.
+ */
 type CheckFact = {
   desired: CheckDesired | null;
   observed: string | null;
@@ -229,9 +245,11 @@ const NO_CHECK_FACT: CheckFact = {
   conclusion_unproven: null,
 };
 
+/** The fact a frozen intent states; `observed` is the remote conclusion or null. */
 function frozenCheckFact(
   frozen: CheckConclusion,
   observed: string | null,
+  /** `true` for a failure exit: the remote never CONFIRMED this conclusion. */
   conclusionUnproven: boolean,
 ): CheckFact {
   return {
@@ -245,6 +263,9 @@ function frozenCheckFact(
 function reviewAttemptIdOf(ctx: CheckEventContext, checkId: string): Promise<string | null> {
   const cached = ctx.attemptIds.get(checkId);
   if (cached !== undefined) return cached;
+  // The pending lookup is shared: a second fact for the same Check joins it.
+  // A failed or slow read is not evidence of a pair, so it answers `null` — and
+  // it can never hold the pass's tail past the diagnostic budget.
   const lookup = boundedReviewAttemptId(ctx.db, checkId);
   ctx.attemptIds.set(checkId, lookup);
   return lookup;
@@ -265,6 +286,13 @@ async function boundedReviewAttemptId(db: D1Like, checkId: string): Promise<stri
   }
 }
 
+/**
+ * One cataloged Check fact. The read and the write run INSIDE the tail, so a
+ * later fact never commits before an earlier one; `ts_ms` is fixed at
+ * submission. `appendAttemptEvents` never throws, so a fault can never change
+ * the pass, and the write is registered with the invocation, never awaited on
+ * the lane.
+ */
 function emitCheckEvent(
   ctx: CheckEventContext,
   checkId: string,
@@ -272,10 +300,14 @@ function emitCheckEvent(
   fact: CheckFact = NO_CHECK_FACT,
   extra: Record<string, unknown> = {},
 ): void {
+  // The fact's time is fixed at submission, not when the writer reaches it.
   const submittedAt = Date.now();
   const settled = enqueueDiagnostic(ctx.queue, async () => {
     try {
       const attemptId = await reviewAttemptIdOf(ctx, checkId);
+      // A known attempt shares the Workflow's logical clock: its persisted
+      // floor outranks a frozen or lagging wall clock. A null identity keeps
+      // submission time (there is no attempt clock to join).
       const floor = attemptId === null ? null : await readAttemptEventClock(ctx.db, attemptId, null);
       const tsMs = floor === null ? submittedAt : Math.max(submittedAt, floor + 1);
       await appendAttemptEvents(ctx.db, [
@@ -297,6 +329,7 @@ function emitCheckEvent(
         },
       ]);
     } catch {
+      // The diagnostic never changes the pass.
     }
   });
   ctx.waitUntil?.(settled);
@@ -391,6 +424,7 @@ type RunBudget = {
   rowSpent: number;
   rowActive: boolean;
   refused: boolean;
+  /** Requests/time held for the owed lane while ordinary lanes run. */
   reservedRequests: number;
   reservedMs: number;
 };
@@ -421,6 +455,9 @@ function reserve(budget: RunBudget, cost: number): void {
 }
 
 function buildTransport(budget: RunBudget, now: () => number, fetchImpl: typeof fetch = fetch): CheckTransport {
+  // A request started by an ordinary lane must also FINISH before the owed
+  // lane's reserved window: the timeout is clamped to that boundary, not only
+  // to the round deadline.
   const usableDeadline = (): number => budget.deadline - budget.reservedMs;
   const boundMs = (): number => Math.max(1, Math.min(budget.settings.checkPerRequestMs, usableDeadline() - now()));
   return {
@@ -451,6 +488,20 @@ function giveUpLine(scope: Scope, workId: string, attempts: number, reason: stri
   return `gave up after ${attempts} attempts (app=${scope.appId}, installation=${scope.installationId}, owner=${scope.owner}, repo=${scope.repo}, pr=${scope.prNumber}, work=${workId}): ${reason}`;
 }
 
+/**
+ * §7.2 owed-Check lane: an accepted trigger whose Check could not be created,
+ * concluded or linked leaves one durable obligation. This bounded pass
+ * discharges it at the authoritative head. Duplicate safety comes from durable
+ * facts, never from this pass's own memory: an existing Check linked to the
+ * publication resolves the row outright, and a known attempt id resolves it
+ * too, so the mint happens at most once per obligation.
+ */
+/**
+ * The exact target of a debt whose head WAS known when it settled: the
+ * publication journal at that exact head names the row. There is no watermark
+ * fallback — a later PR head may belong to another commit and must never be
+ * used to guess this trigger's target.
+ */
 async function resolveOwedCheckTarget(
   db: D1Like,
   scope: Scope,
@@ -488,6 +539,10 @@ async function reconcileRecoveryDebt(
       const nowMs = now();
       const retryAt = (): number => now() + backoffFor(debt.attempts + 1);
 
+      // §7.2: a debt advances only from the identity that was knowable when
+      // its trigger settled. A head unknown THEN is never inferred from a later
+      // watermark (it may be another commit): only a reliable re-delivery of
+      // this exact trigger can upgrade it.
       let publicationId = debt.publicationId;
       const headSha = debt.headSha;
       if (headSha === null) {
@@ -524,6 +579,9 @@ async function reconcileRecoveryDebt(
         await upgradeCheckRecoveryOwedTarget(db, debt.id, { publicationId, headSha, nowMs: now() });
       }
 
+      // §7.2: the action the user requested is re-executed FIRST, idempotently
+      // through its own audit, before any Check work. A link fault has no
+      // action debt of its own (a double fault is stored as a sibling row).
       if (debt.cause !== "link-failed" && publicationId !== null) {
         const triggerBudget = publicationTriggerBudgetOf(budget.settings);
         try {
@@ -572,15 +630,25 @@ async function reconcileRecoveryDebt(
               nowMs: now(),
             }).catch(() => false);
           }
+          // The ACTION debt survives: a pass without a persisted retry outcome
+          // must never fall through to a Check resolution or mint.
           continue;
         }
       }
 
+      // Discharge is proven by THIS debt's own Check identity, never by "some
+      // Check is linked to the publication": another trigger's Check cannot
+      // answer this trigger.
       if (debt.checkAttemptId !== null) {
         const own = await getCheckAttempt(db, debt.checkAttemptId);
+        // No row yet means the crash landed before the claim: the persisted id
+        // is still claimable, and the create below reuses it unchanged.
         if (own === null) {
+          // fall through to the claim with the exact persisted identity
         } else {
           const exactLinked = own.publicationId === publicationId && own.identity.headSha === headSha;
+          // A terminal row with no link may be repaired only when its head is
+          // the exact one this debt resolved to.
           const repairable =
             !exactLinked &&
             own.publicationId === null &&
@@ -600,6 +668,13 @@ async function reconcileRecoveryDebt(
               }
               resumed = (await getCheckAttempt(db, own.identity.attemptId)) ?? own;
             }
+            // The durable correction-owed state IS the Check row's own
+            // correction columns. A terminal row (whose proof may contradict
+            // it) goes through the existing proof-based terminal path, whose
+            // tri-state separates "decided" from "could not decide"; a row
+            // whose correction is already pending resumes that correction. The
+            // debt closes only after a definite decision and no pending
+            // correction — a crash anywhere replays through this branch.
             let undetermined = false;
             if (resumed.terminalMs !== null) {
               const outcome = await reopenTerminalCheck(
@@ -628,6 +703,8 @@ async function reconcileRecoveryDebt(
               (after.correctionDesired !== null ||
                 (resumed.terminalMs !== null && after.terminalMs === null))
             ) {
+              // Still a pending correction, or the resume did not conclude:
+              // never clear the obligation on a half state.
               await markCheckRecoveryOwedAttempt(db, debt.id, {
                 createState: "known",
                 alert:
@@ -643,6 +720,7 @@ async function reconcileRecoveryDebt(
             continue;
           }
           if (own.terminalMs !== null) {
+            // Unlinked terminal on another head/publication: never rewritten.
             await markCheckRecoveryOwedAttempt(db, debt.id, {
               createState: "known",
               alert: `check recovery owed: recorded Check ${own.identity.attemptId} ended without a provable publication link (publication ${own.publicationId ?? "none"}, head ${own.identity.headSha.slice(0, 7)}) — the debt stays visible; operator action required to repair or replace it`,
@@ -651,9 +729,11 @@ async function reconcileRecoveryDebt(
             });
             continue;
           }
+          // Still unlinked and live: adopt it below by its exact identity.
         }
       }
 
+      // Keep going: later debts may be dischargeable from local facts alone.
       if (!canSpend(budget, now(), CREDENTIAL_REQUESTS + 2, true)) continue;
       const scope: Scope = {
         appId: debt.appId,
@@ -692,8 +772,11 @@ async function reconcileRecoveryDebt(
           candidate.appId === scope.appId && candidate.installationId === scope.installationId
             ? resolution.adapter
             : null,
+        // Creation needs no gate; the Check lane's own next pass reads it.
         getCheckGate: async () => null,
       });
+      // Persist the identity BEFORE the remote create: a crash after the run is
+      // created (and possibly linked/released) replays this exact row.
       const plannedAttemptId = debt.checkAttemptId ?? crypto.randomUUID();
       if (debt.checkAttemptId === null) {
         await bindCheckRecoveryOwedCheckAttempt(db, debt.id, {
@@ -826,6 +909,10 @@ export async function reconcileReviewChecks(
     const credentials = deps.credentials ?? productionCheckCredentials;
     const credentialCache = new Map<string, Promise<CheckCredentialResolution>>();
     const events: CheckEventContext = checkEventContext(db, deps.waitUntil);
+    // Hoisted so the claim reconcile respects the owed lane's protected floor
+    // without reading the debt queue twice. No due debt leaves the full budget.
+    // An unreadable debt probe must never abort the pass: continue as
+    // no-known-debt and let the owed lane own its own retry/backoff.
     let dueDebt = false;
     try {
       dueDebt = (await listCheckRecoveryOwed(db, now(), 1)).length > 0;
@@ -847,11 +934,17 @@ export async function reconcileReviewChecks(
         ? last === "owed" ? "ordinary" : "owed"
         : last === "ordinary" ? "owed" : "ordinary";
     }
+    // A rotating ordinary-first pass owns the whole round (reservedMs = 0), so
+    // it keeps the full budget; owed-first and non-rotating due-debt passes
+    // leave the owed lane's protected floor untouched.
     const claimReconcileDeadlineMs =
       budget.deadline -
       (dueDebt && rotationFirst !== "ordinary" ? owedReserve.ms : 0);
 
     try {
+      // Same run budget and injected clock as ordinary/owed lanes: once the
+      // deadline is spent (including the owed lane owning the whole clock)
+      // this pass does no claim-reconcile D1 work at all.
       const reconciled = await reconcileOrphanedManualRerunClaims(db, {
         nowMs: now(),
         deadlineMs: claimReconcileDeadlineMs,
@@ -873,6 +966,9 @@ export async function reconcileReviewChecks(
       );
     }
 
+    // With a reserved debt window, EVERY ordinary step — not only a request —
+    // must yield once the window opens: a local query or a slow re-enable probe
+    // otherwise eats the debt's time.
     const ordinaryOpen = (): boolean => !outOfOrdinaryTime(budget, now());
     const runOrdinary = async (): Promise<void> => {
       if (!ordinaryOpen()) return;
@@ -906,6 +1002,7 @@ export async function reconcileReviewChecks(
       }
     };
     const runOwed = async (): Promise<void> => {
+      // The owed lane owns whatever the ordinary lanes left alone.
       budget.reservedRequests = 0;
       budget.reservedMs = 0;
       try {
@@ -922,6 +1019,12 @@ export async function reconcileReviewChecks(
     };
 
     if (rotationFirst !== null) {
+      // The round cannot fund a cold row AND a debt: serve one lane per pass
+      // and alternate, so neither a persistent backlog nor a steady ordinary
+      // stream can starve the other. When the debt's time share is the whole
+      // run, the SAME rotation applies with the whole round given to the first
+      // lane: a cursor of `owed` gives ordinary the entire pass (so a persistent
+      // backlog cannot lock ordinary out), anything else gives owed the pass.
       const first = rotationFirst;
       if (first === "ordinary") {
         budget.reservedRequests = 0;
@@ -929,6 +1032,8 @@ export async function reconcileReviewChecks(
         await runOrdinary();
         await runOwed();
       } else {
+        // With the debt owning the clock the whole pass belongs to owed: its
+        // floor is the entire round, and ordinary gets no window afterwards.
         if (owedOwnsTheClock) {
           budget.reservedRequests = settings.values.checkMaxRequests;
           budget.reservedMs = settings.values.checkRunBudgetMs;
@@ -942,6 +1047,9 @@ export async function reconcileReviewChecks(
       }
       await writeCheckLaneRotation(db, first);
     } else {
+      // Carve the owed lane's floor out before any ordinary work runs: a busy
+      // ordinary batch must never leave a due debt unprocessed every pass. No
+      // due debt means no share is held back, so ordinary work keeps the round.
       if (dueDebt) {
         budget.reservedRequests = owedReserve.requests;
         budget.reservedMs = owedReserve.ms;
@@ -1133,9 +1241,12 @@ async function reopenTerminalCheck(
   const attemptId = row.identity.attemptId;
   const scope = row.identity.scope;
   const publicationId = row.publicationId;
+  // No publication: the terminal conclusion is the whole answer, decided.
   if (publicationId === null) return "decided";
   const proofRead = await readProof(db, row.identity, publicationId);
+  // A read fault is NOT "nothing to correct"; the caller must keep the debt.
   if (proofRead.kind === "unreadable") return "undetermined";
+  // No proof yet / a proof for another row: nothing can contradict the row.
   if (proofRead.kind !== "read") return "decided";
   if (outOfOrdinaryTime(budget, now())) return "undetermined";
   let unusable: CheckCredentialReason | null;
@@ -1144,6 +1255,8 @@ async function reopenTerminalCheck(
   } catch {
     return "undetermined";
   }
+  // Proof was read but no conclusion was decided: an App that cannot act right
+  // now is NOT "nothing to correct". Keep the obligation until the App can.
   if (unusable !== null) return "undetermined";
   if (outOfOrdinaryTime(budget, now())) return "undetermined";
   const [gateRead, reviewRead] = await Promise.all([
@@ -1161,8 +1274,14 @@ async function reopenTerminalCheck(
   });
   if (outOfOrdinaryTime(budget, now())) return "undetermined";
   const reopenedNow = await reopenTerminalCorrection(db, attemptId, publicationId, owed.desired, now());
+  // Either result may need another read to act on; past the window this pass
+  // leaves it undetermined (the lease expires, the terminal row stays).
   if (outOfOrdinaryTime(budget, now())) return "undetermined";
   if (!reopenedNow) {
+    // The CAS can refuse because the row no longer carries the unconfirmed
+    // failure this correction targets: if it already concludes what the proof
+    // decides, there is nothing to correct (decided); anything else is a
+    // state we could not judge.
     const current = await getCheckAttempt(db, attemptId).catch(() => null);
     if (current !== null && current.terminalMs !== null && current.desired === owed.desired) {
       return "decided";
@@ -1248,6 +1367,8 @@ async function reconcileCheckAttempt(
     if (waiting) {
       const waitingLease = await claimCheckRecovery(db, attemptId, HOLDER, now(), budget.settings.checkMaxAttempts);
       if (waitingLease === null) return;
+      // No send follows a proof wait; a claim won past the window is simply
+      // left to expire rather than doing one more local write.
       if (outOfOrdinaryTime(budget, now())) return;
       const nextAttemptMs = Math.min(now() + CHECK_BACKOFF_MS[0]!, row.executionDeadlineMs);
       const rearmed = await deferCheckWithOwed(db, {
@@ -1277,15 +1398,21 @@ async function reconcileCheckAttempt(
   if (outOfOrdinaryTime(budget, now())) return;
   const resolved = await credentialsForPair(db, env, scope, now, budget, transport, credentials, credentialCache, log, summary, updateBudgetMs);
   if (resolved.kind !== "ok") return;
+  // Do not claim a row whose work would land inside the debt's window.
   if (outOfOrdinaryTime(budget, now())) return;
 
   const claimed = await claimCheckRecovery(db, attemptId, HOLDER, now(), budget.settings.checkMaxAttempts);
   if (claimed === null) return;
+  // Nothing has been sent or concluded; a claim that landed past the ordinary
+  // window is left to its lease rather than starting a mutation.
   if (outOfOrdinaryTime(budget, now())) return;
   const lease: Lease = claimed;
 
   const owned = await getCheckOwnership(db, attemptId, lease, now());
   if (owned === null) return;
+  // Past the claim, every further read must yield to the debt window: returning
+  // stops all later reads/mutations, the lease simply expires (no extension,
+  // no deferral), and the row stays due for the next pass.
   if (outOfOrdinaryTime(budget, now())) return;
 
   const current = await getCheckAttempt(db, attemptId);
@@ -1353,21 +1480,42 @@ async function reconcileCheckAttempt(
   }
   const gate = gateRead.kind === "read" ? gateRead.value : null;
   const review = reviewRead.kind === "read" ? reviewRead.value : null;
+  // A row with no recorded executor has no id to name: `readCheckExecutor`
+  // answers `null` for it — the documented omission — so the sentence stays out
+  // instead of printing "unknown".
   const executor = await readCheckExecutor(db, scope, owned.executorBotId);
   if (outOfOrdinaryTime(budget, now())) return;
   const stopDerived = proof === null && owned.desired === "in_progress";
   let stopSnapshot: StopEvidenceSnapshot | null = null;
   let conclusion: CheckConclusion;
+  /**
+   * Whether THIS pass derived the conclusion from the attempt's typed, durable
+   * input-refusal fact. Only that derivation needs no publication proof; a frozen
+   * intent that merely NAMES the category (and every remote that is unavailable,
+   * absent or mismatched) stays unproven.
+   */
   let inputRefusalDerived = false;
   if (stopDerived) {
+    // A deterministic input refusal is decided before any paid step, so it has
+    // no publication and no budget stop. Its own durable fact, read through the
+    // Check's frozen pair, is the classification: without it, a host that died
+    // before settling would leave the refusal as a generic unconfirmed failure.
     const evidence = await readStopEvidence(db, attemptId, log, {
       desired: owned.desired,
       observed: null,
       failure_status: owned.terminalFailureStatus,
       conclusion_unproven: null,
     }, events);
+    // Stop evidence and, after it, the typed input refusal are the last reads
+    // this pass may START: past the debt window the intent stays unfrozen
+    // (nothing was derived yet) and the lease expires. The refusal read is
+    // guarded twice — a stop fact wins it, and a fault on the read itself leaves
+    // the intent unfrozen for a later pass rather than freezing a generic
+    // conclusion.
     if (outOfOrdinaryTime(budget, now())) return;
     if (evidence.kind === "unreadable") {
+      // Unvalidated evidence is not absence: leave the intent unfrozen and let
+      // the recovery lane retry rather than freeze a generic conclusion.
       await releaseCheckClaim(db, attemptId, lease, now());
       log.info(
         { event: "check_recovery_stop_unreadable", attempt_id: attemptId },
@@ -1379,6 +1527,10 @@ async function reconcileCheckAttempt(
     if (evidence.stop !== null) {
       conclusion = terminalConclusion(owned, proof, gate, review, executor, evidence.stop);
     } else {
+      // No paid stop exists, so the attempt may instead have refused the input
+      // before any paid step. Its own typed fact (read through the Check's
+      // frozen pair) then supplies the category; a fault on that read is
+      // unreadable evidence, never absence, and freezes nothing.
       let refusal: KnownInputRefusal | null;
       try {
         refusal = await readInputRefusalForCheck(db, attemptId);
@@ -1407,12 +1559,19 @@ async function reconcileCheckAttempt(
       summary: CHECK_SUMMARIES.superseded(row.identity.headSha.slice(0, 7)),
     };
   }
+  // The local classification only decides whether the pass WAITS for a
+  // publication proof before it may send: a refusal has no publication to wait
+  // for — whether this pass DERIVED it from the durable fact or the row already
+  // carries it as its frozen category. Whether the conclusion is PROVEN is a
+  // property of the actual remote evidence and is decided per exit below.
   const refusalClassified = inputRefusalDerived || owned.terminalFailureStatus === "input-refused";
   const waitForProof = proof === null && !refusalClassified;
   let authorizedReplacement = false;
   if (!correction && owedDesired !== null && conclusion.desired !== owedDesired) {
     if (current.correctionDispatchedMs !== null) {
       await dropCheckCorrection(db, attemptId, lease, now());
+      // The row is already recoverable (`pending`, due). A release would be a
+      // new write; past the window the lease is simply left to expire.
       if (outOfOrdinaryTime(budget, now())) return;
       await releaseCheckClaim(db, attemptId, lease, now());
       log.info(
@@ -1436,6 +1595,8 @@ async function reconcileCheckAttempt(
     }
     if (outOfOrdinaryTime(budget, now())) return;
     const replaced = await replaceCheckCorrection(db, attemptId, lease, conclusion, now());
+    // A failed CAS would normally be judged by another read; past the window the
+    // outcome stays undetermined and nothing else is written.
     if (outOfOrdinaryTime(budget, now())) return;
     if (!replaced) {
       await releaseCheckClaim(db, attemptId, lease, now());
@@ -1480,6 +1641,8 @@ async function reconcileCheckAttempt(
   const intentPublicationId = proof?.publicationId ?? null;
   let intentFrozen = false;
   if (stopDerived) {
+    // The intent is derived from stop evidence: freeze it only while that
+    // exact evidence is unchanged, so a rival launch or a late fact wins.
     if (outOfOrdinaryTime(budget, now())) return;
     intentFrozen = await setCheckDesiredIfStopEvidenceUnchanged(
       db,
@@ -1491,8 +1654,13 @@ async function reconcileCheckAttempt(
       stopSnapshot,
       { recovery: true },
     );
+    // A frozen intent is durable and recoverable: stop here rather than judging
+    // it or starting another read inside the debt's window.
     if (outOfOrdinaryTime(budget, now())) return;
     if (!intentFrozen) {
+      // The storage boundary refused: the evidence changed between the read and
+      // the freeze. Re-evaluate under the SAME recovery lease; an unreadable
+      // re-read leaves the intent unfrozen for a later pass.
       const late = await readStopEvidence(db, attemptId, log, {
         desired: owned.desired,
         observed: null,
@@ -1761,6 +1929,8 @@ async function reconcileCheckAttempt(
     lease,
     checkRunId,
     desired: frozen.desired,
+    // The Check lane concludes its own row; the settlement replayer's take
+    // fences LIVE collectors, never this reconciler.
     recovery: true,
   });
   if (budget.refused) {
@@ -1793,6 +1963,12 @@ async function recordTerminal(
   frozen: CheckConclusion,
   now: () => number,
   summary: CheckReconcileSummary,
+  /**
+   * The ROW's own marker, not the event's: `true` when no publication proof
+   * exists, which keeps the row recoverable for a later proof. The RECORDED FACT
+   * is always confirmed, because the caller only reaches this function with a
+   * remote that matched identity, conclusion AND summary.
+   */
   conclusionUnproven: boolean,
   events: CheckEventContext,
 ): Promise<"recorded" | "mismatch" | "lost"> {
@@ -1809,6 +1985,8 @@ async function recordTerminal(
     desired: frozen.desired,
     observed: remote.conclusion,
     failure_status: frozen.failureStatus ?? null,
+    // The transport AGREED on identity, conclusion and summary: this conclusion
+    // is confirmed even when no publication proof exists.
     conclusion_unproven: false,
   });
   return "recorded";
@@ -2030,6 +2208,13 @@ function waitIsTerminal(pending: PendingPublication, publicationId: string | nul
   return pending.kind === "none" && publicationId === null;
 }
 
+/**
+ * A Check abandoned without a handle (the creating invocation lost its budget)
+ * is a stale duplicate or an old-head leftover when another Check row for the
+ * same PR either already concluded on this head or was created for a newer
+ * head. Waiting for publication proof on such a row can only end as the
+ * generic deadline failure, so it concludes as a neutral supersession.
+ */
 async function isStaleAbandonedCheck(db: D1Like, row: CheckAttempt): Promise<boolean> {
   if (row.terminalizeOutcome !== "no-handle") return false;
   const { scope } = row.identity;
@@ -2085,6 +2270,12 @@ function deadlineCause(
   return "unproven";
 }
 
+/**
+ * The attempt's stop evidence, read through the frozen Check pair. A read
+ * failure is NOT validated absence: it is `unreadable`, so the caller leaves
+ * the intent unfrozen and retries on a later pass instead of freezing a
+ * generic conclusion over evidence it could not see.
+ */
 async function readStopEvidence(
   db: D1Like,
   attemptId: string,
@@ -2124,6 +2315,8 @@ function terminalConclusion(
       return decideConclusion({ proof: null, outcome: "input-refused", gate, review, executor });
     }
     if (stop !== null) {
+      // The stop fact outranks the deadline's unconfirmed default: the live and
+      // recovery lanes map their category from this one typed record.
       return decideConclusion({
         proof: null,
         outcome: "budget-exhausted",

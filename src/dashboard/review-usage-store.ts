@@ -1,5 +1,6 @@
 import type { DashboardD1 } from "./users";
 
+/** One workspace's review totals for one UTC month. */
 type WorkspaceReviewUsage = {
   workspaceId: string;
   workspaceName: string;
@@ -8,6 +9,12 @@ type WorkspaceReviewUsage = {
   ownReviews: number;
 };
 
+/**
+ * The month a usage face reports: the label it shows and the half-open bounds
+ * the statement binds. Both bounds are UTC, and `end` is the next month's
+ * first instant, so a review stamped exactly at `end` belongs to the next
+ * month — no local-time bucketing, no rolling window.
+ */
 type ReviewUsageMonth = { month: string; start: string; end: string };
 
 /** The UTC calendar month `now` falls in, as the label plus its half-open bounds. */
@@ -46,6 +53,7 @@ const REVIEW_USAGE_ALL_SQL = `${REVIEW_USAGE_SELECT}
 const REVIEW_USAGE_ONE_SQL = `${REVIEW_USAGE_SELECT}
    WHERE w.id = ?3 AND w.deleted_at IS NULL${REVIEW_USAGE_GROUP_ORDER}`;
 
+/** `instr` on the lowercased name and slug, never `LIKE` (D1 pattern 500). */
 const usageSearchSql = (ref: string) => `(${ref} = ''
         OR instr(lower(w.name), lower(${ref})) > 0
         OR instr(lower(w.slug), lower(${ref})) > 0)`;
@@ -54,6 +62,8 @@ const REVIEW_USAGE_PAGE_SQL = `${REVIEW_USAGE_SELECT}
    WHERE w.deleted_at IS NULL AND ${usageSearchSql("?3")}${REVIEW_USAGE_GROUP_ORDER}
    LIMIT ?4 OFFSET ?5`;
 
+// The total counts live workspaces matching the query, so it reads that table
+// alone: the page's review joins cannot change the number.
 const REVIEW_USAGE_COUNT_SQL = `
   SELECT COUNT(*) AS n
     FROM workspaces w

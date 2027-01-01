@@ -877,6 +877,35 @@ export function maintenanceResponse(c: DashboardContext, mode: MaintenanceMode):
   return res;
 }
 
+/**
+ * The maintenance gate (D20) — the ONE middleware both dashboard mounts use.
+ * Every workspace route table `access` class is unchanged: this gate sits
+ * ahead of dispatch, so it closes the surface wholesale rather than widening
+ * or narrowing any route's declared access.
+ *
+ * Mounted twice, for the same reason `dashboardTenantGate` is: the SPA shell
+ * pages are answered by `spaDispatch` in `src/worker/index.ts` BEFORE
+ * `app.route("/dashboard", dashboardApp)`, so a gate mounted only inside
+ * `dashboardApp` would let `GET /dashboard` and every browser page load through
+ * while closing the API. The worker mount covers every page and API request;
+ * the `dashboardApp` mount (after the workspace/member gate) keeps a direct
+ * mount correct. The first run wins, so the read happens once per request.
+ *
+ * Ungated: `/healthz` is an `app` route and `/_internal_admin/*` mounts on the
+ * operator sub-app, so none is under the `/dashboard/*` prefix
+ * this gate is mounted on. `/dashboard/login` and `/dashboard/oauth/callback`
+ * stay open (the member guard's own exempt pair): the console that reopens the
+ * platform needs a session, so an expired cookie must be renewable during the
+ * window. Both answer a page the window has nothing to add to.
+ * `/dashboard/locale` and `/dashboard/logout` join them
+ * ({@link WINDOW_OPEN_PATHS}): the login page this gate still serves carries the
+ * EN/中文 toggle, and a closed platform must never trap a cookie on the browser
+ * — neither route touches workspace data.
+ *
+ * The window is read ONCE per request and parked on the context; an unreadable
+ * window (`getMaintenanceMode`) counts as CLOSED — the fence around the
+ * destructive backfill must not vanish because a settings read broke.
+ */
 function isSpaShellNavigation(c: DashboardContext): boolean {
   const method = c.req.method;
   if (method !== "GET" && method !== "HEAD") return false;
@@ -932,6 +961,10 @@ async function readBatchedMaintenanceAndAuth(
         detail: error instanceof Error ? error.message : String(error),
       }),
     );
+    // A batch that cannot run is not an unreadable window: the same two reads
+    // are one statement each. Falling back keeps the gate honest (and fail
+    // closed) for bindings without working batch reads, instead of turning a
+    // broken batch into a closed platform.
     try {
       const mode = await getMaintenanceMode(db);
       if (tenantRef !== null) {
@@ -1017,8 +1050,11 @@ export const dashboardTenantGate: Handler<{
 
 dashboardApp.use("*", async (c, next) => {
   await next();
+  // Responses that already carry their own CSP (maintenance pages) keep it.
   if (c.res.headers.has("content-security-policy")) return;
   const contentType = c.res.headers.get("content-type") ?? "";
+  // SSR HTML carries only the static theme script, so a static hash keeps the
+  // body byte-identical across identical pages (no per-request nonce rewrite).
   if (!contentType.toLowerCase().includes("text/html")) {
     applySecurityHeaders(c.res.headers);
     return;
@@ -1222,6 +1258,11 @@ function isOperatorReadPath(path: string, method: string): boolean {
   );
 }
 
+/**
+ * The login leg's return path: the `return_to` query when present, else the
+ * same-origin `/dashboard/login` URL in the Referer — a browser form POST
+ * drops the query, and the setup route bounces here with the return preserved.
+ */
 function loginReturnTo(c: DashboardContext): string | null {
   const asked = c.req.query("return_to");
   if (asked !== undefined) return safeReturnPath(asked);
@@ -1347,6 +1388,7 @@ dashboardApp.get("/oauth/callback", async (c) => {
   return c.redirect(landing, 302);
 });
 
+/** The App USER authorization's landing; see `appUserOAuthCallback`. */
 dashboardApp.get("/oauth/app-callback", appUserOAuthCallback);
 
 dashboardApp.get("/logout", (c) => {
@@ -1506,6 +1548,9 @@ async function manifestStartRoute(c: DashboardContext, workspaceRef: string | un
   const locale = requestLocale(c);
   const db = dashboardD1(c.env);
   if (db === null) return c.text("dashboard storage is not configured", 500);
+  // The SAME plan + App-cap answer the commit uses, BEFORE minting a state or
+  // rendering the GitHub form: a workspace that would be refused at commit is
+  // never sent to GitHub to create an App.
   const gate = await appCreationGate({
     db,
     mode: deploymentModeOf(c.env.DEPLOYMENT_MODE),
@@ -1726,9 +1771,21 @@ type ManifestCommitOutcome =
   | { kind: "already_connected" }
   | { kind: "workspace_gate_unreadable"; reason?: DegradedReason }
   | { kind: "app_cap_reached"; limit: number }
+  /**
+   * Free owns no App at all (the cap is the product constant 0), so its refusal
+   * is a plan rule with no number in it — never `app_cap_reached` with a 0.
+   */
   | { kind: "plan_refuses_app" }
   | { kind: "db_rejected" };
 
+/**
+ * The ONE plan + App-cap answer an App-creation attempt needs, taken before
+ * any creation-specific work: Free is refused without counting a single App
+ * (its zero cap refuses every count), and a plan at its configured cap is
+ * refused with that cap. Both the manifest start and the commit call it, so a
+ * user is never sent to GitHub for an App that would be refused, and the
+ * commit keeps its own guarded insert as the write-time backstop.
+ */
 async function appCreationGate(args: {
   db: DashboardDb;
   mode: DeploymentMode;
@@ -1748,6 +1805,7 @@ async function appCreationGate(args: {
   });
   if (verdict.ok) return { kind: "ok", plan: verdict.plan };
   if (verdict.refusal.kind !== "app-count") {
+    // checkEntitlement answers THIS question only with app-count refusals.
     throw new Error(`app-count entitlement answered a ${verdict.refusal.kind} refusal`);
   }
   if (isFreeTierPlan(verdict.plan.id)) {
@@ -1771,6 +1829,9 @@ async function commitManifestApp(args: {
   }
   if (!db || workspaceId === null) return { kind: "db_unbound" };
   const apps = createReviewBotsStore(db);
+  // Plan + App cap BEFORE any creation-specific work: a Free workspace is
+  // refused without counting, sealing credentials or reading its floor, and a
+  // capped one before the GitHub round trip's secrets are touched.
   const gate = await appCreationGate({ db, mode, workspaceId, apps });
   if (gate.kind === "plan_refuses_app") {
     logManifestFailure("commit", "plan_refuses_app", { plan_id: gate.plan.id });
@@ -1821,6 +1882,8 @@ async function commitManifestApp(args: {
       clientSecretEnc,
       createdBy: login,
       workspaceId,
+      // `mode` is the authority: the insert re-resolves the plan and cap in its
+      // own transaction. This snapshot is only the fallback if it is lost.
       maxApps: gate.plan.appsPerWorkspace,
       mode,
     });
@@ -2192,6 +2255,9 @@ const workspaceDeleteRoute = async (c: DashboardContext) => {
     deploymentModeOf(c.env.DEPLOYMENT_MODE),
   );
   if (outcome === "official_workspace") {
+    // The platform App is this workspace's stored default: retiring it would
+    // leave every Free workspace without one. The operator designates another
+    // workspace first (or clears the designation).
     return c.json({ error: "official_workspace" }, 409);
   }
   return c.json({ deleted: true, next: "/dashboard" }, 200);
@@ -2552,6 +2618,9 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
   const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   const now = new Date();
   const window = reviewUsageMonth(now);
+  // Only the usage aggregates ride the caller's replica bookmark. The plan,
+  // the shared-bot designation, and the quota profile/ceiling are LIVE
+  // configuration: a replica may still answer the previous plan.
   const emptyBreakdown: ReviewUsageBreakdown = { sharedCreditsMicros: 0, ownCreditsMicros: 0 };
   const [rows, plan, sharedBots, usageBreakdown] = await Promise.all([
     readReviewUsage(readDb, window, scope.workspaceId),
@@ -2622,6 +2691,7 @@ const rerunBadgeWriteRoute = async (c: DashboardContext) => {
   return c.json(saved);
 };
 
+/** Whether the signed-in viewer may still rerun through the GitHub comment trigger. */
 function canUseCommentTrigger(
   viewerLogin: string,
   authorLogin: string | null,
@@ -2789,6 +2859,8 @@ function canManageApp(scope: WorkspaceScope): boolean {
 }
 
 function canWriteBotScope(
+  // `workspace_id` is NULL for an install-only App: this workspace neither
+  // owns nor maps it.
   app: Pick<GithubAppRow, "scope"> & { workspace_id?: string | null },
   scope: WorkspaceScope,
 ): boolean {
@@ -2955,9 +3027,15 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
       .find((app) => app.github_app_id === githubId && facts.has(app.id));
     if (!identity) return installationError(c, "appUnavailable", 404);
     const appFacts = facts.get(identity.id)!;
+    // The two credential-derived entries the flow offers when this App has no
+    // workspace attachment yet: the App-user `connect` start (credentials
+    // complete) and the retained secret-less org-admin bind.
     const credentialApp = scoped ?? (await store.getBindableAppByGithubId(githubId));
     const connectAvailable =
       credentialApp !== null && credentialApp.client_secret_enc !== null && credentialApp.client_id !== null;
+    // A secret-less App keeps the installation-wide bind: the owner through
+    // its owned row, a consumer through the SHARED binding. A private App this
+    // workspace merely relates to gets neither entry (the route would 404).
     const legacyBindAvailable =
       credentialApp !== null &&
       credentialApp.client_secret_enc === null &&
@@ -3049,6 +3127,7 @@ async function appListResponse(
     ];
     wave1 = await runD1Batch(gate.db, wave1Statements);
   } catch (error) {
+    // The mixed list read cannot name the failing statement; re-read the installation projection alone to choose its copy.
     try {
       await runD1Batch(gate.db, apps.installationSetupFactsStatements(workspaceId));
     } catch {
@@ -3317,6 +3396,12 @@ async function appListResponse(
   });
 }
 
+/**
+ * The `default_app` block both Apps routes answer, built from ONE resolver
+ * result: `app` is the resolved default (Free's fixed platform App included)
+ * and `platform_app` is NULL exactly when no platform App is resolvable.
+ * `installed` is the resolver's visibility fact, never re-derived here.
+ */
 function defaultAppPayload(resolved: ResolvedDefaultApp, officialWorkspace: boolean) {
   return {
     bot_id: resolved.app?.id ?? null,
@@ -3330,6 +3415,12 @@ function defaultAppPayload(resolved: ResolvedDefaultApp, officialWorkspace: bool
   };
 }
 
+/**
+ * The only default-App mutation. The store decides every refusal from one
+ * facts row inside the write's transaction, and answers the App plus the
+ * platform face it read in that same batch — the route never resolves again
+ * after the commit, so a write that landed cannot surface as a failure.
+ */
 const defaultAppWriteRoute = async (c: DashboardContext): Promise<Response> => {
   const gate = await requireMember(c);
   if (!gate.ok) return gate.response;
@@ -3355,6 +3446,8 @@ const defaultAppWriteRoute = async (c: DashboardContext): Promise<Response> => {
   if (outcome.outcome === "app_not_visible") {
     return keyed400(c, "apps.defaultApp.notVisible", undefined, 404);
   }
+  // An App the official workspace only installs can never be its default: the
+  // same refusal as an unshared one, so no copy is invented for the second face.
   if (outcome.outcome === "official_app_not_shared" || outcome.outcome === "official_app_not_owned") {
     return keyed400(c, "apps.defaultApp.officialNotShared", undefined, 409);
   }
@@ -3676,6 +3769,8 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         .prepare(`SELECT 1 AS present WHERE ${liveInstallerSql("?1", "?2")}`)
         .bind(appRow.id, workspaceId),
       workspaceQuotaProfileWithPlansStatement(member.db, workspaceId, month.month, now.toISOString()),
+      // The installation roster is the OWNER's physical list and the consumer's
+      // own attached accounts — never a cross-workspace claim view.
       owned
         ? store.installationsStatement(appRow.id)
         : store.workspaceInstallationsStatement(appRow.id, workspaceId),
@@ -3728,6 +3823,9 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         new Error("quota_profiles is empty; apply migration 0063_quota_profiles.sql"),
       );
     }
+    // Owner: the physical roster with the workspaces that attached each row.
+    // Consumer: this workspace's own attached accounts (a removed one stays
+    // out of the live roster; the bound installation block reports it).
     const installations = owned
       ? (batchResults[4]!.results as Array<{
           installation_id: number;
@@ -4894,6 +4992,7 @@ function scopeSwitchRoute(kind: ScopeSwitchKind) {
     if (outcome.outcome === "confirm_required") {
       return c.json({ error: "confirm required" }, 409);
     }
+    // App scope decides which installations the picker may walk.
     if (kind === "app") invalidateInstallationReposCache(c, entity.id);
     return c.json({ scope: outcome.scope, sharedAt: outcome.sharedAt });
   };
@@ -5242,6 +5341,7 @@ const appProviderModelsPreviewRoute = async (c: DashboardContext): Promise<Respo
   }
 };
 
+/** The two custom protocols Quick Setup accepts for a fresh declaration. */
 const QUICK_SETUP_CUSTOM_APIS: readonly CustomProviderApi[] = ["openai-completions", "anthropic-messages"];
 
 type QuickSetupCustomInput = { api?: string; baseUrl?: string };
@@ -5285,10 +5385,18 @@ function parseQuickSetupCustom(
 
 const NON_CHAT_MODEL_PATTERN = /image|embed|audio|tts|whisper|moderation|realtime|search/i;
 
+/** First chat-capable model, falling back to the first listed model. */
 function pickQuickSetupDefaultModel(models: readonly string[]): string {
   return models.find((id) => !NON_CHAT_MODEL_PATTERN.test(id)) ?? models[0]!;
 }
 
+/**
+ * The one materializable-provider gate both Quick Setup routes share:
+ * builtin `opencode`; a non-catalogOnly catalog template (with its own
+ * protocol/base URL/models, overridable through `custom`); or a custom
+ * declaration using one of the two supported protocols and a valid HTTPS
+ * base URL. Explicit catalogOnly rows stay refused with a keyed 400.
+ */
 function quickSetupGate(c: DashboardContext, body: Record<string, unknown>): QuickSetupGate {
   const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
   if (providerId === "") {
@@ -6197,6 +6305,8 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
     if (template === undefined || template.tier !== "template") {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.templateUnknown);
     }
+    // A catalog-only row is not materializable regardless of stored data: say
+    // so before the legacy-availability refusal names a key collision.
     if (template.catalogOnly === true) {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.templateApiUnsupported, {
         api: String(template.api ?? ""),
@@ -6659,6 +6769,19 @@ async function requireTargetManagerJson(
   };
 }
 
+/**
+ * The installations `workspaceId` may ACT ON — the authorization scope every
+ * reader that walks GitHub needs, so keep it a narrow read: the repository
+ * walker mints installation tokens from whatever it returns.
+ *
+ * The source is the workspace's own INSTALLATION FACT (`workspace_installations`,
+ * written by attach/connect) plus the compatibility fact older rows carry: its
+ * live legacy bindings. The legacy binding marks the installation `legacy`
+ * because it admits every repository of that installation installation-wide;
+ * an attachment does not. A legacy binding held by another live workspace
+ * excludes the installation elsewhere (the walk filters it), so it can never
+ * enter this scope.
+ */
 async function installationsVisibleTo(
   apps: ReturnType<typeof createReviewBotsStore>,
   app: Pick<GithubAppRow, "id" | "scope" | "workspace_id">,
@@ -6667,6 +6790,9 @@ async function installationsVisibleTo(
   const [attached, bound, owned] = await Promise.all([
     apps.listWorkspaceInstallationIds(app.id, workspaceId),
     apps.listInstallationsBoundTo(app.id, workspaceId),
+    // The App's OWNER keeps its history-wide walk: ownership admits every
+    // repository of the App, and the migration deliberately backfills no
+    // installation fact for the owner (its scope never depended on one).
     app.workspace_id === workspaceId
       ? apps.listInstallationsClaimedOrUnclaimed(app.id, workspaceId)
       : Promise.resolve([]),
@@ -6819,6 +6945,7 @@ const APP_USER_STATE_KIND = "app-user";
 /** The most repositories one signed repository authorization may carry. */
 export const APP_USER_STATE_MAX_REPOS = 25;
 
+/** A positive safe integer, the shape every id in the state must have. */
 function isPositiveSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
@@ -7474,6 +7601,12 @@ const setupCompleteRoute = async (c: DashboardContext): Promise<Response> => {
   return c.json({ completed: true, installation, created, duplicates, refused });
 };
 
+/**
+ * The installation's own state, read at the callback. The App-level admission
+ * is the caller's lookup: the POST route reads a shared App, the setup route
+ * and the callback read a claimable one (owner or shared), so what is left
+ *  here is whether THIS installation may still be bound.
+ */
 async function bindAdmission(
   apps: ReturnType<typeof createReviewBotsStore>,
   app: Pick<GithubAppTenantRow, "id">,
@@ -7492,6 +7625,11 @@ async function bindAdmission(
   return { kind: "pending" };
 }
 
+/**
+ * Mint the step-up state both claim starts hand GitHub: the POST bind route
+ * and the setup route. One shape, one landing, so the callback verifies a
+ * single payload. Sets the bind cookie and answers the authorize URL.
+ */
 async function mintBindState(
   c: DashboardContext,
   secrets: DashboardOAuthSecrets,
@@ -7529,8 +7667,13 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
+/** The intent cookie's lifetime: enough to read the page, short enough to expire. */
 const SETUP_INTENT_COOKIE = "__Host-mstar-setup-intent";
 const SETUP_INTENT_MAX_AGE_SEC = 600;
+/**
+ * Reuse floor for a GET. A form handed out with seconds left would expire while
+ * the reader is filling it in, so anything below this mints a fresh intent.
+ */
 const SETUP_INTENT_REUSE_MIN_REMAINING_SEC = 120;
 const SETUP_INTENT_KIND = "installation-setup-intent";
 
@@ -7542,6 +7685,12 @@ type SetupIntentPayload = {
   exp: number;
 };
 
+/**
+ * The already-bound notice for a live legacy binding (compass D9). A caller who
+ * does not manage the owning workspace is told the installation is bound,
+ * never by whom: no other workspace's name, id or continuation reaches the page.
+ * A caller who DOES manage it can continue installation in that workspace.
+ */
 function boundNotice(
   app: Pick<GithubAppTenantRow, "github_app_id">,
   boundWorkspaceId: string,
@@ -7578,6 +7727,7 @@ export function setupNoticePage(input: {
   tone?: TaskNotice["tone"];
   locale: Locale;
   link?: { href: string; label: string } | undefined;
+  /** A second sentence the notice face has to carry (e.g. what unblocks it). */
   hint?: string;
 }): string {
   const title = t(input.locale, input.titleKey);
@@ -7611,17 +7761,22 @@ export function setupNoticePage(input: {
  */
 export function setupConfirmPage(input: {
   user: { login: string; name?: string };
+  /** The installation's GitHub account, from the row or the App-JWT probe. */
   accountLogin: string | null;
   installationId: number;
   appPath: string;
   candidates: Array<{ id: string; name: string }>;
+  /** Pre-select/highlight only: the POST still re-checks eligibility. */
   preselected: string | null;
   intentToken: string;
+  /** The secret-less legacy face: the whole installation binds to one workspace. */
   legacyBind: boolean;
   locale: Locale;
 }): string {
   const title = t(input.locale, "settings.setupConfirmHeading");
   const display = input.user.name ? `${input.user.name} (${input.user.login})` : input.user.login;
+  // The choice rows carry the page's only actions: one zero-JS POST per
+  // candidate, the preselected (or first) holding the single primary button.
   const primaryId = input.preselected ?? input.candidates[0]?.id ?? "";
   const choices = `      <ul class="rows choices">
 ${input.candidates
@@ -7667,6 +7822,17 @@ ${input.candidates
   });
 }
 
+/**
+ * A browser can reach the setup URL before GitHub's `installation` webhook has
+ * written `github_app_installations`. The App's own JWT is proof enough that
+ * the installation belongs to this App — `GET /app/installations/{id}` — which
+ * is all this read needs: it rejects an installation that is not ours.
+ *
+ * It deliberately writes NOTHING. Neither a plain GET nor a refused
+ * confirmation is a claim: the row is recorded by `completeInstallationBind`,
+ * after the account-admin proof, so only a completed claim ever writes one.
+ * `null` means "not ours, or no usable answer".
+ */
 async function installationAccountOf(
   app: Pick<GithubAppTenantRow, "id" | "github_app_id" | "private_key_enc">,
   installationId: number,
@@ -7688,8 +7854,15 @@ async function installationAccountOf(
   }
 }
 
+/** Why a credentialed attach/connect installation could not be proven. */
 type InstallationVisibilityRefusal = "not_visible" | "unavailable";
 
+/**
+ * The credentialed attach/connect proof: the App JWT confirms the installation
+ * is live and belongs to this App, and the user token sees it in
+ * `GET /user/installations`. An empty installation is valid; a not-visible or
+ * unreadable installation fails closed.
+ */
 async function proveInstallationVisible(input: {
   app: Pick<GithubAppTenantRow, "id" | "github_app_id" | "private_key_enc">;
   installationId: number;
@@ -7724,6 +7897,11 @@ async function mintSetupIntent(
   return signValue(JSON.stringify(payload), secret);
 }
 
+/**
+ * Cookie === token, valid signature, unexpired, and naming the same login +
+ * install. `minRemainingSec` lets the GET path refuse to hand out a nearly-dead
+ * form; the POST path asks only for "not expired".
+ */
 async function readSetupIntent(
   cookieValue: string | undefined,
   token: string,
@@ -7734,6 +7912,8 @@ async function readSetupIntent(
   minRemainingSec = 0,
 ): Promise<boolean> {
   if (!cookieValue) return false;
+  // Same byte-compare `readBindState` uses: a length/prefix difference must not
+  // be observable from timing.
   const enc = new TextEncoder();
   if (!timingSafeEqual(enc.encode(cookieValue), enc.encode(token))) return false;
   const raw = await verifyValue(token, secret);
@@ -7784,15 +7964,22 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   const db = dashboardD1(c.env);
   if (!db) return c.text("dashboard storage is not configured", 500);
   const apps = createReviewBotsStore(db);
+  // The path segment is the App's row id (what the manifest mints, never the
+  // numeric GitHub id); a retired or unknown App answers the same 404.
   const appPath = c.req.param("appId") ?? "";
   const app = await apps.getAppById(appPath);
   if (app === null || app.deleted_at !== null) return c.html(notFoundPage(locale), 404);
 
+  // The login bounce must be the SAME decision input, so the whole setup query
+  // rides along — `installation_id` AND a chosen `workspace=`, not the path alone.
   const setupRequest = new URL(c.req.url);
   const setupPath = `${setupRequest.pathname}${setupRequest.search}`;
   const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
   if (!session) return c.redirect(`/dashboard/login?return_to=${encodeURIComponent(setupPath)}`, 302);
 
+  // Refusals come first and write nothing: a caller with no claimable
+  // workspace — or with a `workspace` it does not manage — is turned away
+  // before any GitHub call.
   const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
   if (candidates.length === 0) return c.html(forbiddenPage(session.login, locale), 403);
   const preselected = c.req.query("workspace");
@@ -7800,6 +7987,10 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
     return c.html(forbiddenPage(session.login, locale), 403);
   }
 
+  // A stored secret with a NULL client id is an INCOMPLETE credential: the
+  // App-user authorization can never start (the authorize URL needs the App's
+  // client id, and the callback exchanges with it), so this face is answered
+  // before any GitHub call and offers nothing to submit.
   if (app.client_secret_enc !== null && app.client_id === null) {
     c.header("Cache-Control", "private, no-store");
     return c.html(
@@ -7812,7 +8003,13 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
     );
   }
 
+  // The browser can beat GitHub's `installation` webhook here. A missing row is
+  // therefore not a refusal yet: the App JWT asks GitHub whether this App owns
+  // the installation. This READ writes nothing.
   const binding = await apps.getInstallationBinding(app.id, installationId);
+  // The page names the GitHub account this installation lives on: the row's
+  // stored login when one exists, else GitHub's own answer to the App-JWT probe
+  // (the install race). A refusal on either path writes nothing.
   let accountLogin: string | null;
   if (binding === null) {
     const account = await installationAccountOf(app, installationId, c.env.DASHBOARD_ENCRYPTION_KEY);
@@ -7823,12 +8020,20 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   } else if (binding.removed_at !== null) {
     return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale, true), 404);
   } else if (binding.bound_workspace_id !== null) {
+    // A live legacy binding owns the WHOLE installation (compass D9): the
+    // repositories are its own, so this page reports that and offers nothing.
+    // A caller who manages the owning workspace keeps the old landing; anyone
+    // else is told the installation is bound without learning by whom.
     c.header("Cache-Control", "private, no-store");
     return c.html(boundNotice(app, binding.bound_workspace_id, candidates, locale));
   } else {
     accountLogin = (await apps.getInstallation(app.id, installationId))?.account_login ?? null;
   }
 
+  // A second tab or a reload must not silently invalidate the first page's
+  // forms, so a live intent for THIS login and installation is reused — but only
+  // while at least SETUP_INTENT_REUSE_MIN_REMAINING_SEC remains, so the reader is
+  // never handed a form that expires while being filled in.
   const existingIntent = getCookie(c, SETUP_INTENT_COOKIE);
   const reusableIntent =
     existingIntent !== undefined &&
@@ -7845,6 +8050,7 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
       : null;
   const intentToken =
     reusableIntent ?? (await mintSetupIntent(secrets.sessionSecret, session.login, installationId));
+  // The page carries a signed token and the caller's workspace scope: never cache it.
   c.header("Cache-Control", "private, no-store");
   if (reusableIntent === null) {
     c.header("Set-Cookie", serializeCookie(SETUP_INTENT_COOKIE, intentToken, SETUP_INTENT_MAX_AGE_SEC));
@@ -7905,9 +8111,15 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   );
   if (!intentOk) return c.html(forbiddenPage(session.login, locale), 403);
 
+  // The workspace must be a CURRENT candidate: the page's list is a suggestion,
+  // and a role removed after it rendered must not authorize anything.
   const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
   const chosen = candidates.find((workspace) => workspace.id === workspaceId);
   if (chosen === undefined) {
+    // The page's list is a suggestion. With NO candidate left, this is the same
+    // refusal the GET guard answers; with others still available, the caller has
+    // a real next step, so it gets the unavailable notice. Either way: never
+    // the sign-in-failed face, no write, no OAuth.
     if (candidates.length === 0) return c.html(forbiddenPage(session.login, locale), 403);
     return c.html(
       noticePage("settings.setupCandidateGoneTitle", "settings.setupCandidateGone", locale),
@@ -7924,9 +8136,14 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   } else if (binding.removed_at !== null) {
     return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale, true), 404);
   } else if (binding.bound_workspace_id !== null) {
+    // A live legacy binding owns the installation in full (compass D9): this
+    // start has nothing to offer, whatever App secret state the App is in.
     return c.html(boundNotice(app, binding.bound_workspace_id, candidates, locale));
   }
 
+  // The intent is single-use: the step-up starts and the confirmation form must
+  // not stay replayable. Each mint WRITES its cookie with `c.header(...)`, so
+  // the expiry has to be APPENDED after it — appending first would be replaced.
   if (app.client_secret_enc === null) {
     const { authorizeUrl } = await mintBindState(c, secrets, {
       login: session.login,
@@ -7939,6 +8156,9 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
     return c.redirect(authorizeUrl, 302);
   }
 
+  // A stored secret without a client id is an incomplete credential, not a
+  // legacy App (those store neither): no authorization can start, so the POST
+  // refuses before minting anything — the GET already explains it.
   if (app.client_secret_enc !== null && app.client_id === null) {
     logOAuthFailure("app_user_claim", "credentials_incomplete");
     c.header("Cache-Control", "private, no-store");
@@ -7959,6 +8179,8 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
     intent: "attach",
     installationId,
   });
+  // The preflight above makes this unreachable; a null here is still a refusal,
+  // never a fallback to another client id.
   if (started === null) {
     logOAuthFailure("app_user_claim", "credentials_incomplete");
     c.header("Cache-Control", "private, no-store");
@@ -7976,6 +8198,13 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
 }
 
 
+/**
+ * `POST /api/apps/{appId}/connect-installations`: the App detail's connect
+ * entry. It starts the App-user authorization with Task 2's `connect` intent,
+ * whose callback attaches every installation GitHub says this user can reach.
+ * Manager-only; a secret-less App (or a stored secret without its client id)
+ * has no authorization to start, so it refuses instead of redirecting.
+ */
 const appConnectInstallationsRoute = async (c: DashboardContext): Promise<Response> => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
@@ -7983,6 +8212,9 @@ const appConnectInstallationsRoute = async (c: DashboardContext): Promise<Respon
   const apps = createReviewBotsStore(member.db);
   const githubAppId = parseGithubAppId(c.req.param("appId") ?? "");
   if (githubAppId === null) return c.json({ error: "unknown app" }, 404);
+  // A shared App this workspace has NOT installed yet is exactly the consumer
+  // that needs its first attachment: the scoped read cannot see it, so fall
+  // back to the claimable/shared visibility (`APP_BINDABLE_SQL`).
   const app =
     (await resolveScopedApp(apps, String(githubAppId), member.scope)) ??
     (await apps.getBindableAppByGithubId(githubAppId));
@@ -7999,9 +8231,18 @@ const appConnectInstallationsRoute = async (c: DashboardContext): Promise<Respon
   return c.json({ authorize_url: started.authorizeUrl });
 };
 
+/** The wire form of the client secret: 1–256 characters once trimmed, no control characters. */
 const CLIENT_SECRET_MAX_LENGTH = 256;
+/** C0 (U+0000–U+001F), DEL (U+007F) and C1 (U+0080–U+009F): anywhere in the submitted value. */
 const CLIENT_SECRET_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
 
+/**
+ * The App credential facts both detail payloads carry — never the secret and
+ * never the ciphertext. `settable` is the whole creator rule as the page reads
+ * it: the request workspace OWNS this App, the viewer manages that workspace,
+ * and the viewer created the App. A consumer workspace's manager — even the
+ * creator's own login — may not set the credential.
+ */
 function appClientSecretFacts(
   app: Pick<GithubAppRow, "id" | "created_by" | "client_secret_enc" | "workspace_id">,
   login: string,
@@ -8017,6 +8258,16 @@ function appClientSecretFacts(
   };
 }
 
+/**
+ * The creator-only client-secret write (v130). The route checks the creator,
+ * the workspace's ownership of the App and the manager role up front, and the
+ * guarded store UPDATE repeats all three in its WHERE, so a consumer workspace
+ * or a role change between the two cannot land the write. The
+ * Client ID is read once from `GET /app` while it is still NULL, is never
+ * overwritten afterwards, and a failed read writes neither value. The secret
+ * is encrypted under this App's AAD and is never echoed, logged or carried in
+ * an error.
+ */
 const appClientSecretRoute = async (c: DashboardContext): Promise<Response> => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
@@ -8024,12 +8275,19 @@ const appClientSecretRoute = async (c: DashboardContext): Promise<Response> => {
   const app = await resolveScopedApp(apps, c.req.param("appId") ?? "", member.scope);
   if (!app) return c.json({ error: "unknown app" }, 404);
   if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  // The credential belongs to the App's OWNING workspace: managing a consumer
+  // workspace that merely installs it never grants this write.
   if (app.workspace_id !== member.scope.workspaceId) return c.json({ error: "forbidden" }, 403);
   if (app.created_by.toLowerCase() !== member.session.login.toLowerCase()) {
     return c.json({ error: "not_app_creator" }, 403);
   }
   const body = (await c.req.json().catch(() => null)) as { client_secret?: unknown } | null;
   const raw = typeof body?.client_secret === "string" ? body.client_secret : "";
+  // Two independent rules, on the two different values they belong to:
+  //  - the CONTROL-CHARACTER rule reads the RAW submission, so a leading tab or
+  //    trailing newline is refused instead of being trimmed away;
+  //  - the 1–256 LENGTH rule reads the TRIMMED value, because ordinary
+  //    surrounding whitespace is documented and never part of the secret.
   if (CLIENT_SECRET_CONTROL_CHARS.test(raw)) return c.json({ error: "invalid client secret" }, 400);
   const clientSecret = raw.trim();
   if (clientSecret.length === 0 || clientSecret.length > CLIENT_SECRET_MAX_LENGTH) {
@@ -8046,6 +8304,7 @@ const appClientSecretRoute = async (c: DashboardContext): Promise<Response> => {
     try {
       pem = await box.decryptSecret(app.private_key_enc, `github_apps.private_key_enc:${app.id}`);
     } catch (err) {
+      // A decrypt failure is a storage/key fault, not an unreachable App.
       logSettingsFailure("app_client_secret_private_key", app.id, err);
       return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
     }
@@ -8067,6 +8326,8 @@ const appClientSecretRoute = async (c: DashboardContext): Promise<Response> => {
   );
   if (outcome === "unknown_app") return c.json({ error: "unknown app" }, 404);
   if (outcome === "not_creator") return c.json({ error: "not_app_creator" }, 403);
+  // A consumer workspace, or a role revoked while this request waited on
+  // decrypt/GET /app: neither may store the owning App's credential.
   if (outcome !== "set") return c.json({ error: "forbidden" }, 403);
   return c.json({ configured: true });
 };
@@ -8083,6 +8344,10 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
   }
   const githubAppId = parseGithubAppId(c.req.param("appId") ?? "");
   if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  // The App's OWNER keeps this installation-wide bind for its secret-less
+  // Apps: its GitHub setup URL may be unavailable for an installation that
+  // already exists. A CONSUMER reaches the same surface only for a SHARED App
+  // (`APP_BINDABLE_SQL`); a merely related private App stays invisible here.
   const scoped = githubAppId === null ? null : await apps.getScopedAppByGithubId(githubAppId, member.scope.workspaceId);
   const app =
     scoped !== null && scoped.workspace_id === member.scope.workspaceId
@@ -8091,7 +8356,16 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
         ? null
         : await apps.getBindableAppByGithubId(githubAppId);
   if (app === null) return c.json({ error: "unknown app" }, 404);
+  // An App with complete App-user credentials attaches through the setup URL
+  // (or the connect start), never through the installation-wide bind: that
+  // surface is the secret-less compatibility path only. The refusal names the
+  // supported recovery — the scoped setup URL, complete with the installation
+  // and the caller's workspace, because the setup GET refuses a path without an
+  // `installation_id` and pre-selects the workspace it names.
   if (app.client_secret_enc !== null) {
+    // A secret with a NULL client id cannot start the App-user authorization:
+    // the credential is incomplete, and the setup page itself refuses — so the
+    // direction is the App creator's settings, not the attach handoff.
     if (app.client_id === null) {
       return c.json({ error: "credentials_incomplete" }, 409);
     }
@@ -8151,6 +8425,8 @@ async function completeInstallationBind(
   }
   const rawDb = dashboardD1(c.env);
   if (!rawDb) return c.text("dashboard storage is not configured", 500);
+  // A GET that writes: no method-based middleware opens a primary session for
+  // it, so open one here. The first statement is the manager check below.
   const db = sessionForPrimary(rawDb);
   const manager = async () => {
     const access = await getWorkspaceAccessById(db, state.workspaceId, session.login);
@@ -8162,6 +8438,9 @@ async function completeInstallationBind(
   if (app === null) {
     return fail("common.oauth.bindUnavailable", 404, "unknown_app");
   }
+  // A row that exists is admitted by its own state; a MISSING row is the install
+  // race the setup route could only probe, so it proceeds to the account proof
+  // below and is recorded there. A REMOVED row still fails closed here.
   if ((await apps.getInstallationBinding(app.id, state.installationId)) !== null) {
     const admission = await bindAdmission(apps, app, state.installationId, state.workspaceId);
     if (admission.kind === "bound_elsewhere") return fail("common.oauth.bindConflict", 409, "bound_elsewhere");
@@ -8182,8 +8461,15 @@ async function completeInstallationBind(
     account = null;
   }
   if (account === null) return fail("common.oauth.bindUnavailable", 502, "installation_fetch");
+  // Strict proof first; for an ORGANIZATION, GitHub's own `/user/installations`
+  // answer is the fallback. The membership read can be unable to prove admin —
+  // a token minted before `read:org` was requested, or an org that restricts
+  // OAuth apps — while the caller plainly sees the installation. A User
+  // installation still proves by login match only.
   const userLoginMatch =
     account.type === "User" && account.login.toLowerCase() === user.login.toLowerCase();
+  // Tri-state: a PROVEN "member"/"pending" answer is a refusal, never something
+  // the association check may override. Only an UNREADABLE read falls back.
   const orgStatus =
     account.type === "Organization" ? await orgAdminStatus(token, account.login) : "unknown";
   const seenByUser =
@@ -8199,6 +8485,8 @@ async function completeInstallationBind(
       login: user.login,
       installation_id: state.installationId,
     });
+    // A permission refusal, not a sign-in failure: the account is named and the
+    // reader is told which account can manage it.
     return c.html(
       setupNoticePage({
         titleKey: "common.error.forbiddenTitle",
@@ -8210,6 +8498,7 @@ async function completeInstallationBind(
     );
   }
   if (seenByUser) {
+    // A SUCCESS is not an OAuth failure: its own event, and no token anywhere.
     console.info(
       JSON.stringify({
         event: "dashboard_oauth_bind_fallback",
@@ -8223,10 +8512,20 @@ async function completeInstallationBind(
       }),
     );
   }
+  // The window is a LIVE gate: read it on the raw primary binding. The write
+  // session above pins only its first statement, so a later read may still hit
+  // a replica that has not seen the operator's close.
   const maintenance = await getMaintenanceMode(rawDb);
   if (maintenanceClosed(maintenance)) return maintenanceResponse(c, maintenance);
   const actorUserId = await manager();
   if (actorUserId === null) return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
+  // The installation row may still be missing: the browser can reach the setup
+  // URL before GitHub's `installation` webhook lands, and the setup route only
+  // PROBES. One batch records it (INSERT-only, stamped with a single clock read)
+  // and binds it, then compensates the insert when the bind did not land — so a
+  // refusal can never leave the row behind, and a row the webhook wrote or
+  // another workspace claimed is never touched. The account above is GitHub's
+  // own answer, so no second call is needed.
   const stamp = await apps.currentTimestamp();
   const outcome = await apps.bindInstallation(app.id, state.installationId, state.workspaceId, actorUserId, {
     id: crypto.randomUUID(),
@@ -8242,6 +8541,7 @@ async function completeInstallationBind(
   return c.redirect(state.returnTo, 302);
 }
 
+/** One named repository of the add-repositories result page, with its verdict. */
 type AuthorizationResultRow = {
   owner: string;
   name: string;
@@ -8291,6 +8591,13 @@ export function repositoryAuthorizationResultPage(input: {
   });
 }
 
+/**
+ * Mint the signed setup-admit cookie for a single attached installation using
+ * the in-memory App user token. The token is dropped when this helper returns
+ * and never persisted or logged. A repository listing or occupancy lookup
+ * failure degrades to the compact `fallbackRequired: true` ticket instead of
+ * failing after the attachment already committed.
+ */
 async function mintSetupAdmitCookie(input: {
   apps: ReturnType<typeof createReviewBotsStore>;
   token: string;
@@ -8403,6 +8710,7 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
       413,
     );
 
+  // 1. The signed state, cookie and query param compared byte for byte.
   const read = await readAppUserState(
     getCookie(c, APP_USER_STATE_COOKIE),
     c.req.query("state"),
@@ -8411,27 +8719,36 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
   if (!read.ok) return fail("common.oauth.stateInvalid", 400, read.reason);
   const state = read.state;
 
+  // 2. The same login that started the flow, and nobody else's.
   const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
   if (!session || session.login.toLowerCase() !== state.login.toLowerCase()) {
     return fail("common.oauth.stateInvalid", 400, "session_mismatch");
   }
 
+  // 3. The authorization code's presence and shape, before any GitHub call.
   const code = c.req.query("code");
   if (!code) return fail("common.oauth.missingCode", 400, "missing_code");
   if (!GITHUB_CODE_SHAPE.test(code)) return fail("common.oauth.codeRejected", 400, "unsafe_code_shape");
 
   const rawDb = dashboardD1(c.env);
   if (!rawDb) return c.text("dashboard storage is not configured", 500);
+  // A GET that writes: open the primary session the method middleware cannot,
+  // before any statement, so every read below agrees with the write batch.
   const db = sessionForPrimary(rawDb);
   const apps = createReviewBotsStore(db);
 
+  // 4. The App is still claimable by the state's workspace.
   const app = await apps.getClaimableAppById(state.appId, state.githubAppId, state.workspaceId);
   if (app === null) return fail("common.oauth.bindUnavailable", 404, "unknown_app");
 
+  // 5. Both credential halves are stored: a secret without a client id is an
+  // incomplete credential, not a legacy App (those have neither).
   if (app.client_id === null || app.client_secret_enc === null) {
     return fail("common.oauth.bindUnavailable", 409, "credentials_missing");
   }
 
+  // 6. The secret decrypts under this App's AAD; a storage/key fault, not a
+  // refusal of anything the caller did.
   const encryptionKey = c.env.DASHBOARD_ENCRYPTION_KEY;
   if (!encryptionKey) return fail("common.oauth.bindUnavailable", 500, "credentials_unreadable");
   let clientSecret: string;
@@ -8445,16 +8762,20 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     return fail("common.oauth.bindUnavailable", 500, "credentials_unreadable");
   }
 
+  // 7. One exchange, the App's own credential — no second exchange function.
   const callbackUri = `${new URL(c.req.url).origin}/dashboard/oauth/app-callback`;
   const token = await exchangeCodeForToken(code, app.client_id, clientSecret, callbackUri);
   if (!token) return fail("common.oauth.codeRejected", 502, "token_exchange");
 
+  // 8. GitHub's own answer to "whose token is this" must be the same login.
   const user = await fetchGitHubUser(token);
   if (!user) return fail("common.oauth.profileFailed", 502, "user_fetch");
   if (user.login.toLowerCase() !== session.login.toLowerCase()) {
     return fail("common.oauth.bindDenied", 403, "user_mismatch");
   }
 
+  // 9. The caller still manages the state's workspace — the actor every write
+  // batch re-checks inside its own guard.
   const access = await getWorkspaceAccessById(db, state.workspaceId, session.login);
   if (access === null || access.user === null || !canManageRole(access.role)) {
     return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
@@ -8463,10 +8784,14 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
   await updateUserGithubCreatedAt(db, user.login, user.githubCreatedAt);
 
   if (state.intent === "attach") {
+    // A local removed tombstone is authoritative even when GitHub no longer
+    // lists the installation for this user.
     const binding = await apps.getInstallationBinding(app.id, state.installationId);
     if (binding !== null && binding.removed_at !== null) {
       return fail("common.oauth.bindUnavailable", 404, "installation_removed");
     }
+    // A live App installation the signed-in user can see is enough to attach;
+    // no organization-admin or repository listing is consulted.
     const proof = await proveInstallationVisible({
       app,
       installationId: state.installationId,
@@ -8516,6 +8841,9 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
   }
 
   if (state.intent === "connect") {
+    // The App's installations are discovered through GitHub's user listing,
+    // never by enumerating the App's installations (that would expose accounts
+    // this login cannot see).
     const visible = await fetchUserInstallations(token, state.githubAppId);
     if (!visible.ok) {
       if (visible.reason === "too_many") return tooLarge(state.githubAppId);
@@ -8525,6 +8853,9 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     const candidates = visible.installationIds.filter(
       (installationId) => !boundElsewhere.has(installationId),
     );
+    // Connect follows the same per-installation proof: live App installation
+    // and user visibility. A refused candidate is skipped for the rest; if
+    // none passes, the attempt fails closed with zero writes.
     const approved: number[] = [];
     let firstRefusal: { reason: InstallationVisibilityRefusal; installationId: number } | null = null;
     for (const installationId of candidates) {
@@ -8596,9 +8927,14 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     );
   }
 
+  // 10. add-repositories: every selected installation's repository listing is
+  // read with the USER token BEFORE any write. One unusable listing fails the
+  // whole attempt closed; a replay cannot invent repositories from the state.
   const installationIds = [...new Set(state.repos.map(([, installationId]) => installationId))];
   const listings = new Map<number, Map<number, { owner: string; name: string; admin: boolean }>>();
   for (const installationId of installationIds) {
+    // A removed row, or a live legacy binding of another workspace, refuses:
+    // this installation's repositories are not this workspace's to add.
     const binding = await apps.getInstallationBinding(app.id, installationId);
     if (binding !== null && binding.removed_at !== null) {
       return fail("common.oauth.bindUnavailable", 404, "installation_removed");
@@ -8627,9 +8963,15 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
   for (const [repoId, installationId] of state.repos) {
     const row = listings.get(installationId)?.get(repoId);
     if (row === undefined) {
+      // The selection is no longer granted by that installation. The name is
+      // not trusted from anywhere: only the id is known, so that is what the
+      // result page can say.
       refused.push({ repo_id: repoId, owner: "", name: `#${repoId}`, reason: "not_installed" } as never);
       continue;
     }
+    // An existing standing admission (legacy binding, ownership — never a bare
+    // attachment, and no target exists yet for this repository) needs no admin
+    // bit; otherwise GitHub's own per-repository answer is the authority.
     const admitted = await apps.hasStandingAdmission(app.id, state.workspaceId, installationId);
     if (!admitted && !row.admin) {
       refused.push({ repo_id: repoId, owner: row.owner, name: row.name, reason: "not_admin" } as never);
@@ -8646,6 +8988,9 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
   }
 
   if (admissions.length > 0) {
+    // The window is checked right before the write, as the bind does — on the
+    // raw primary binding, because the write session pins only its first
+    // statement and a later read may hit a replica that has not seen the close.
     const maintenance = await getMaintenanceMode(rawDb);
     if (maintenanceClosed(maintenance)) return maintenanceResponse(c, maintenance);
   }
@@ -8667,6 +9012,8 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
       (outcome.error === "not_manager" || outcome.error === "app_unavailable") &&
       outcome.created.length + outcome.duplicates.length > 0
     ) {
+      // The authority failure came mid-loop: report the rows already written
+      // and the refused remainder instead of discarding them.
       invalidateInstallationReposCache(c, app.id);
       appendD1BookmarkCookie(c, db);
       const workspaceName =
@@ -8721,6 +9068,8 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     );
   }
 
+  // 11. The result page names what landed and what did not. Writes happened (or
+  // were attempted), so the walk cache this isolate holds is stale either way.
   invalidateInstallationReposCache(c, app.id);
   appendD1BookmarkCookie(c, db);
   const workspaceName =
@@ -8857,6 +9206,9 @@ const pullRequestDetailRoute = async (c: DashboardContext, gateOf: LedgerGate) =
   c.header("Cache-Control", "private, no-store");
   const gate = await gateOf();
   if (!gate.ok) {
+    // A non-manager opening a rerun badge link lands on the PR detail route and gets
+    // the immediate refusal banner; carry the comment-route hint on that 403 without
+    // touching the manager read's D1 budget.
     if (gate.response.status !== 403) return gate.response;
     const member = await requireMember(c);
     if (!member.ok) return gate.response;
@@ -9210,27 +9562,45 @@ const targetListRoute = async (c: DashboardContext): Promise<Response> => {
 };
 
 const INSTALLATION_REPOS_CACHE_TTL_MS = 30_000;
+/** Per-isolate entry ceiling: the TTL bounds reuse, this bounds retained payloads. */
 const INSTALLATION_REPOS_CACHE_MAX_ENTRIES = 16;
 const INSTALLATION_REPOS_CONCURRENCY = 5;
 
 type WalkedInstallationRepos = {
+  /** Every listed repository of the walked installations, by id. */
   byRepoId: Map<number, InstallationRepository>;
   installations: Array<{ installationId: number; legacy: boolean }>;
+  /** Listed and directly admissible here (live target, legacy binding, or App ownership): creation needs no authorization. */
   usableRepoIds: Set<number>;
+  /** Listed but not admitted: selecting one starts the App-user authorization. */
   availableRepoIds: Set<number>;
+  /** Listed but held by another workspace: hidden from the dialog and refused as unclaimed. */
   takenRepoIds: Set<number>;
+  /** The installation that admitted each usable repository — the write-time admission gate's legacy branch is bound to it. */
   admittedBy: Map<number, number>;
+  /** The installation that LISTED each repository — the authorization request pairs it with the repository. */
   installationByRepo: Map<number, number>;
   failures: number;
 };
 
 type InstallationReposCacheBucket = {
+  /** Bumped by every invalidation, so an older in-flight walk cannot reinsert. */
   version: number;
+  /**
+   * Keys are `appId\0installationId`: ONLY GitHub's own listing is cached.
+   * Workspace facts (live targets, legacy bindings) are re-read on every
+   * response, so another isolate's target cannot leak through this cache.
+   */
   entries: Map<string, { expiresAt: number; value: InstallationRepository[] }>;
 };
 
 const installationReposCache = new WeakMap<object, InstallationReposCacheBucket>();
 
+/**
+ * The cache host is the STABLE base binding, never a request's session handle:
+ * a `first-primary` session keys its own WeakMap entry, and an entry written
+ * under one is invisible to the other.
+ */
 function cacheHostOf(base: object | null): object | null {
   if (base === null) return null;
   if ("raw" in base) {
@@ -9303,6 +9673,9 @@ async function walkInstallationRepositories(
   const apps = createReviewBotsStore(db);
   const owner = app.workspace_id === workspaceId;
   const targets = createTargetsStore(db);
+  // Repositories this workspace already holds: the live target is the
+  // ownership fact (numeric id, or a legacy name-only row matched by
+  // owner/name), so a listed one needs no new authorization.
   const ownRepos = owner
     ? null
     : { ids: new Set<number>(), names: new Set<string>() };
@@ -9316,10 +9689,15 @@ async function walkInstallationRepositories(
   }
   const [visibleInstallations, takenRepoIds, takenRepoNames, boundElsewhere] = await Promise.all([
     installationsVisibleTo(apps, app, workspaceId),
+    // Repository-level ownership filtering applies to the App owner too: an
+    // installation's account does not make another workspace's target this
+    // workspace's option.
     apps.listTakenRepoIds(app.id, workspaceId),
     apps.listTakenRepoNames(app.id, workspaceId),
     apps.listInstallationsBoundElsewhere(app.id, workspaceId),
   ]);
+  // Another live workspace's legacy binding owns that installation outright
+  // (D9), whatever compatibility fact put it in this scope.
   const installations = visibleInstallations.filter(
     (installation) => !boundElsewhere.has(installation.installation_id),
   );
@@ -9342,6 +9720,8 @@ async function walkInstallationRepositories(
     for (const [key, entry] of entries) {
       if (entry.expiresAt <= nowMs) entries.delete(key);
     }
+    // All entries share one TTL and are re-inserted at the tail, so insertion
+    // order is expiry order: the head is the entry closest to its deadline.
     while (entries.size >= INSTALLATION_REPOS_CACHE_MAX_ENTRIES) {
       const oldest = entries.keys().next();
       if (oldest.done === true) break;
@@ -9403,6 +9783,10 @@ async function walkInstallationRepositories(
       continue;
     }
     for (const repository of repositories) {
+      // Another workspace's live target is not this workspace's option —
+      // for the App owner as well: keep the id (so a submit answers 404) and
+      // nothing else. A legacy name-only target matches the walked canonical
+      // identity case-insensitively.
       if (
         takenRepoIds.has(repository.repo_id) ||
         takenRepoNames.has(`${repository.owner}/${repository.name}`.toLowerCase())
@@ -9452,6 +9836,9 @@ const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Re
     member.scope,
   );
   if (!app) return c.json({ error: "unknown app" }, 404);
+  // Repository names/ids are member-readable; adding and reviewing keep their own gates.
+  // Forcing a walk mints installation tokens, so `refresh` is a manager switch.
+  // Members ignore it and reuse a warm cache; a cold or expired cache still fetches.
   const refresh = canManageApp(member.scope) && c.req.query("refresh") === "1";
   const walked = await walkInstallationRepositories(
     member.db,
@@ -9463,6 +9850,7 @@ const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Re
   if (walked === null || (walked.installations.length > 0 && walked.failures === walked.installations.length)) {
     return c.json({ error: "installation_repositories_unavailable" }, 502);
   }
+  // Workspace-scoped read: another workspace's live rows are never loaded.
   const liveTargets = await createTargetsStore(member.db).listLiveByWorkspaceBot(
     app.id,
     member.scope.workspaceId,
@@ -9476,10 +9864,14 @@ const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Re
     }
   }
   return c.json({
+    // Accessible repositories, directly admissible or not: an unadmissible one
+    // is offered and its submit starts the authorization. Repositories another
+    // workspace holds never reach this list.
     repositories: [...walked.byRepoId.values()]
       .filter((repository) => !walked.takenRepoIds.has(repository.repo_id))
       .map((repository) => ({
         ...repository,
+        // The dialog's "already added" predicate: THIS workspace's live target.
         claimed:
           ownRepoIds.has(repository.repo_id) ||
           ownNames.has(`${repository.owner}/${repository.name}`.toLowerCase()),
@@ -9498,6 +9890,7 @@ function parseRepositoryBodyRow(value: unknown): { repo_id: number; owner: strin
   return { repo_id: row.repo_id, owner: row.owner.trim(), name: row.name.trim() };
 }
 
+/** Why one selected repository was not added. */
 type AddRepositoryRefusal =
   | "not_admin"
   | "repo_unclaimed"
@@ -9508,12 +9901,15 @@ type AddRepositoryRefusal =
   | "not_manager"
   | "app_unavailable";
 
+/** One repository the caller selected, with the facts the loop needs. */
 type RepositoryAdmissionRef = {
   repo_id: number;
   owner: string;
   name: string;
   installation_id: number;
+  /** GitHub's user-token listing proved this login administers it. */
   admin: boolean;
+  /** A live target, legacy binding or App ownership already admits it. */
   admitted: boolean;
 };
 
@@ -9537,6 +9933,7 @@ type AddRepositoriesOutcome =
         | "not_manager"
         | "app_unavailable";
       plan?: string;
+      /** Rows written before the authority failure, reported not swallowed. */
       created: AddedRepository[];
       duplicates: Array<{ repo_id: number; owner: string; name: string }>;
       refused: RefusedRepository[];
@@ -9548,6 +9945,17 @@ type AddRepositoriesOutcome =
       refused: RefusedRepository[];
     };
 
+/**
+ * The ONE target-creation loop, shared by `POST /api/targets` and the App-user
+ * callback. The plan/platform and shared-bot gates are written once here, so a
+ * repository added after authorization cannot skip a rule the route enforces.
+ *
+ * Per repository: an already-admitted repository is created directly (live
+ * target, legacy binding or App ownership); otherwise GitHub's admin bit is
+ * the authority to create in one guarded batch. A refusal is per repository —
+ * earlier successes stay written, later repositories are still attempted, and
+ * the caller reports the exact list.
+ */
 async function addRepositories(input: {
   db: DashboardDb;
   mode: DeploymentMode;
@@ -9555,6 +9963,12 @@ async function addRepositories(input: {
   actorUserId: string;
   actorLogin: string;
   app: Pick<GithubAppRow, "id">;
+  /**
+   * `true` for the App-user callback. The route holds the actor guard alone:
+   * its compatibility admissions (a live target or legacy binding on a
+   * since-unshared App) are the admission gate's, not the App-catalog's, to
+   * decide.
+   */
   recheckAppClaimability: boolean;
   repositories: readonly RepositoryAdmissionRef[];
 }): Promise<AddRepositoriesOutcome> {
@@ -9592,6 +10006,10 @@ async function addRepositories(input: {
       refused.push({ ...repo, reason: "not_admin" });
       continue;
     }
+    // EVERY path re-checks the acting manager and the App's claimability
+    // inside the write — the route's direct create included. An already
+    // admitted repository keeps the owner/legacy admission gate; one GitHub's
+    // repository-admin answer just proved is admitted by that proof alone.
     const outcome = await apps.createAdmittedTarget({
       appId: input.app.id,
       installationId: repository.installation_id,
@@ -9603,6 +10021,9 @@ async function addRepositories(input: {
       recheckAppClaimability: input.recheckAppClaimability,
       repositoryProven: !repository.admitted,
     });
+    // A demotion or an unshared App refuses the WRITE, not just the pre-check:
+    // the actor is shared by the whole attempt, so the loop stops here — but
+    // the rows already written are REPORTED, never swallowed.
     if (outcome.outcome === "not_manager" || outcome.outcome === "app_unavailable") {
       return {
         ok: false,
@@ -9658,13 +10079,21 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
   if (botId === "" || repositories.length === 0) {
     return c.json({ error: "no repositories selected" }, 400);
   }
+  // A signed authorization names each repository once; a duplicate id would
+  // mint a state the callback must reject, so refuse it here instead.
   if (new Set(repositories.map((repository) => repository.repo_id)).size !== repositories.length) {
     return c.json({ error: "invalid repository" }, 400);
   }
+  // One signed authorization carries at most this many repositories; refuse
+  // before any GitHub call so an oversized request costs nothing.
   if (repositories.length > APP_USER_STATE_MAX_REPOS) {
     return c.json({ error: "too_many_repositories" }, 400);
   }
   const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  // The Free block runs before any App lookup: it answers from the workspace's
+  // own plan/default state and the requested id alone, so naming an App the
+  // workspace cannot see still gets the platform verdict, and a crafted
+  // request never reaches GitHub. Pro/Unlimited pass straight through.
   const platformVerdict = await resolveAddRepositoryApp(
     member.db,
     member.scope.workspaceId,
@@ -9687,6 +10116,9 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
   if (walked === null || walked.failures > 0) {
     return c.json({ error: "installation_repositories_unavailable" }, 502);
   }
+  // A repository another workspace holds is not this workspace's to add: the
+  // dialog never listed it, and a crafted submit answers the unclaimed 404 with
+  // zero writes (responses start only for repositories this walk admitted).
   const takenRepoIds = repositories
     .filter((repository) => walked.takenRepoIds.has(repository.repo_id))
     .map((repository) => repository.repo_id);
@@ -9699,11 +10131,17 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
   if (missingRepoIds.length > 0) {
     return c.json({ error: "repository_not_installed", repo_ids: [...new Set(missingRepoIds)] }, 400);
   }
+  // Owner and name come from GitHub's walked row, never from the request: a
+  // crafted pair must not land in a target or evade the legacy name-only
+  // duplicate guard.
   const canonical = repositories.map((repository) => {
     const row = walked.byRepoId.get(repository.repo_id);
     if (row === undefined) throw new Error("dashboards: walked repository lost its identity");
     return row;
   });
+  // Any unclaimed selection sends the WHOLE batch through one authorization:
+  // the batch is all-or-nothing before the callback, which then reports each
+  // repository's outcome. Zero writes happen here.
   if (canonical.some((repository) => walked.availableRepoIds.has(repository.repo_id))) {
     const secrets = dashboardSecrets(c.env);
     if (!secrets) return c.text("dashboard OAuth is not configured", 500);
@@ -9737,6 +10175,8 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     app,
     recheckAppClaimability: false,
     repositories: canonical.map((repository) => {
+      // The admission's own installation (legacy binding or live target) wins
+      // over the listing's: the write gate's legacy branch is bound to it.
       const installationId =
         walked.admittedBy.get(repository.repo_id) ?? walked.installationByRepo.get(repository.repo_id);
       if (installationId === undefined) {
@@ -9745,11 +10185,15 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
       return {
         ...repository,
         installation_id: installationId,
+        // The walk admitted every remaining selection (live target,
+        // legacy-bound or owned), so the loop's create path runs here.
         admin: true,
         admitted: true,
       };
     }),
   });
+  // The write loop may have changed the target facts the walk caches;
+  // invalidate even for partial refusals so the next dialog read is fresh.
   invalidateInstallationReposCache(c, app.id);
   if (!outcome.ok) {
     if (outcome.error === "shared_bot_not_in_plan") {
@@ -9772,6 +10216,9 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
       409,
     );
   }
+  // The write re-checked the plan/platform and admission rules inside its own
+  // batch: a downgrade during the walk refuses there, not as a duplicate.
+  // Rows already created stay written and every refusal is named.
   const unclaimed = outcome.refused.filter((repository) => repository.reason === "repo_unclaimed");
   if (unclaimed.length > 0) {
     return c.json(
@@ -10057,11 +10504,16 @@ function parseReviewSettingsBody(raw: unknown): ReviewSettingsParse {
     if (enabled === undefined) return { ok: false, error: "invalid review_enabled" };
     patch.reviewEnabled = enabled;
   }
+  // A setting cannot be both written and given back in one body: the store's
+  // mask would net to zero while the value column is still written, which is
+  // exactly the shape a value-column trigger reads as an override.
   if (patch.restore !== undefined) {
     const written = new Set<ReviewConfigOverrideKey>();
     if (patch.triggerMode !== undefined) written.add("trigger_mode");
     if (patch.level !== undefined) written.add("review_level");
     if (patch.checkMinScore !== undefined || patch.checkPassVerdicts !== undefined) {
+      // The gate is one setting: either half written and either half restored
+      // is the same contradiction.
       written.add("check_min_score").add("check_pass_verdicts");
     }
     if (patch.reviewDrafts !== undefined) written.add("review_drafts");
@@ -10093,8 +10545,14 @@ const targetSettingsWriteRoute = async (c: DashboardContext): Promise<Response> 
   }
   const { patch } = parsed;
   const defaults = await getWorkspaceReviewDefaults(member.db, member.scope.workspaceId);
+  // `follow` is the legacy global switch: 1 inherits everything and writes no
+  // column; 0 pins the values the target runs with right now. Every other body
+  // changes exactly the fields it names.
   const effective = effectiveTargetSettings(target, defaults);
   const snapshot = patch.follow === 0 ? effective : null;
+  // The gate is one setting: a body naming one half pins the other at the value
+  // it answers with right now, so a half patch can never reach the row's
+  // dormant copy of the other column.
   const gatePin =
     patch.checkMinScore !== undefined || patch.checkPassVerdicts !== undefined ? effective : snapshot;
   const config: TargetReviewConfig =
@@ -10110,6 +10568,8 @@ const targetSettingsWriteRoute = async (c: DashboardContext): Promise<Response> 
           reviewDrafts: patch.reviewDrafts ?? snapshot?.reviewDrafts,
           reviewEnabled: patch.reviewEnabled ?? snapshot?.reviewEnabled,
         };
+  // Fail closed: a request that would rewrite which gate answers must not run
+  // while the gate it is replacing is unreadable.
   if (reviewConfigTouchesGate(config)) {
     if (!effective.checkPassVerdictsReadable) {
       return c.json({ error: "review_gate_unreadable" }, 400);

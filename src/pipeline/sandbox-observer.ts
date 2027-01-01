@@ -1,3 +1,15 @@
+/**
+ * The one sink every container command of an attempt passes through. The
+ * handle `reviewAttemptSandbox` returns is wrapped once, here, as a
+ * TRANSPARENT proxy: arguments and results are forwarded untouched, the same
+ * error object is rethrown, and every other member passes straight through.
+ *
+ * A proxied call never waits for its diagnostics. Event construction, parsing
+ * and redaction run inside a fail-soft boundary (a diagnostic must never
+ * replace a command result), and persistence goes through a per-attempt queue
+ * that drains in the background. `flushSandboxDiagnostics` is the only wait,
+ * bounded and called at a safe point after the paid result is durable.
+ */
 import {
   COMMAND_HEAD_BYTES,
   COMMAND_TAIL_BYTES,
@@ -21,11 +33,27 @@ const decoder = new TextDecoder();
 
 export type SandboxObserve = {
   attemptId: string;
+  /**
+   * Held by reference: `secretValues` is REPLACED as the session's secrets
+   * become known, so the observer must read it at each call, never capture it.
+   */
   progress: ReviewAttemptProgress;
 };
 
+/**
+ * The attempt's drained-but-unpersisted diagnostic batches. One inner array is
+ * one proxied call (the writer's own batch); keyed by attempt so every proxy
+ * over it — prepare and review — appends to the same list.
+ */
 const pending = new Map<string, AttemptEventInput[][]>();
 
+/**
+ * The shared event clock of one attempt: the last issued millisecond and the
+ * number of owners still using it. Every writer of an attempt's facts draws
+ * from it (the observer's batches and the Workflow's trace queue), so facts
+ * submitted in causal order carry strictly increasing timestamps even while
+ * the wall clock is frozen or two writers land in the same millisecond.
+ */
 type AttemptEventClock = { last: number; owners: number };
 const eventClocks = new Map<string, AttemptEventClock>();
 
@@ -100,6 +128,9 @@ export async function readAttemptEventClock(
  */
 export function enqueueSandboxDiagnostics(attemptId: string, events: AttemptEventInput[]): void {
   if (events.length === 0) return;
+  // The attempt-log step persists these later; stamping HERE keeps a sandbox
+  // fact in its enqueue-time place beside the Workflow steps around it. One
+  // stamp per batch, issued by the shared attempt clock.
   const tsMs = nextAttemptEventMs(attemptId);
   const stamped = events.map((event) => (event.ts_ms === undefined ? { ...event, ts_ms: tsMs } : event));
   const list = pending.get(attemptId);
@@ -139,12 +170,20 @@ function headByBytes(text: string, maxBytes: number): string {
   return decoder.decode(bytes.subarray(0, maxBytes)).replace(/\uFFFD+$/, "");
 }
 
+/**
+ * One buffered output line redacted at the boundary it crosses. A JSON line is
+ * decoded and redacted key by key and value by value (so an escaped credential
+ * in an object key cannot survive decoding); plain text takes the secret shapes
+ * and the session's exact values. A line that starts as structured data but
+ * cannot be proven clean is dropped.
+ */
 function redactBufferedLine(line: string, secrets: readonly string[]): string {
   const start = line.trimStart()[0];
   if (start === "{" || start === "[") return redactCompleteJsonLine(line, secrets) ?? "";
   return redactExactSecrets(redactSecrets(line), secrets);
 }
 
+/** The bounded tail of one buffered output, redacted line by line first. */
 function bufferedTail(text: string, secrets: readonly string[]): string | null {
   if (text === "") return null;
   const redacted = text
@@ -166,6 +205,7 @@ function byteLength(text: string): number {
   return encoder.encode(text).byteLength;
 }
 
+/** The closed `data.result` vocabulary for one marked run. */
 function markedResult(run: MarkedRun): string {
   if (run.kind === "ran") return run.exitCode === 124 ? "timeout_kill" : "ran";
   return run.kind.replace("-", "_");
@@ -178,10 +218,12 @@ function outcomeOf(result: string): "ok" | "failed" | "unknown" {
 }
 
 export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): ReviewSandbox {
+  /** Build and buffer one batch; every diagnostic failure stays here. */
   const record = (build: () => AttemptEventInput[]): void => {
     try {
       enqueueSandboxDiagnostics(observe.attemptId, build());
     } catch {
+      // A diagnostic must never surface as a command result or error.
     }
   };
 
@@ -231,6 +273,14 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
     };
   };
 
+  /**
+   * One observation probe as durable evidence: the closed state plus the
+   * bounded, redacted fields the probe actually answered. The launch nonce is
+   * deliberately absent — it is an ownership proof for recovery, not content.
+   * The probe already bounded each tail (4 KiB); only redaction happens here, so
+   * any further cut is made and reported by the event builder's own
+   * `EVENT_DATA_MAX_BYTES` mechanism rather than silently in this proxy.
+   */
   const observationEvent = (
     observation: SandboxObservation | null,
     startedAt: number,
@@ -292,6 +342,8 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
         workflow_instance: observe.attemptId,
         stage: observe.progress.failureStage,
         secrets,
+        // The envelope time is the Worker's enqueue instant (stamped by the
+        // queue); the container's clock is evidence, never causal order.
         data: { runner_event: milestone.runner_event, line: milestone.line, runner_ts_ms: milestone.ts_ms },
       });
     }
@@ -414,6 +466,8 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
     runMarked: async (marker, command, opts, execObserve) => {
       const startedAt = Date.now();
       const paid = execObserve !== undefined;
+      // The nonce-bearing result read must never become event content: its
+      // diagnostic representation stands in for the real command here.
       const recordedCommand = opts?.diagnosticCommand ?? command;
       let run: MarkedRun;
       try {
@@ -493,6 +547,8 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
         record(() => [observationEvent(observation, startedAt)]);
         return observation;
       } catch (err) {
+        // A probe that could not answer observed nothing: the closed
+        // `unavailable` state is the honest record of that attempt.
         record(() => [observationEvent(null, startedAt)]);
         throw err;
       }

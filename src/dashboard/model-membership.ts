@@ -62,6 +62,12 @@ export type ModelOptionGroup = {
   selectors: string[];
 };
 
+/**
+ * A custom declaration as both faces below consume it: the model ids it names
+ * and whether its key pool still holds a credential. The producer is
+ * listCustomProviders (`has_keys` derived from the pool); a declaration whose
+ * pool is drained still exists and stays editable, but offers nothing.
+ */
 type CustomDeclarationView = {
   provider_id: string;
   model_ids: string[];
@@ -131,6 +137,8 @@ export function findFailingSelector(
       if (!customDecl.has_keys || !holds(customDecl.model_ids)) return selector;
       continue;
     }
+    // A stored chain keeps its retired product id; the cache may hold the
+    // upstream runtime id (or vice versa). Membership is canonical.
     const cache = cacheByProvider.get(parsed.provider) ?? cacheByProvider.get(runtimeProvider);
     if (cache && cache.models.length > 0 && !holds(cache.models)) {
       return selector;

@@ -75,6 +75,8 @@ const SSR_TOKENS = [
   "typo-button-14-line",
   "typo-button-12-size",
   "typo-button-12-weight",
+  // Task pages (the standalone operation shell: setup/claim and the shared
+  // refusal faces). Same generated table, no second set of values.
   "surface-inset",
   "border-subtle",
   "border-strong",
@@ -462,6 +464,7 @@ function wrapPhraseAsLink(text: string, phrase: string, href: string): string {
 const AUTH_MARK =
   '<svg viewBox="0 0 512 512" width="24" height="24" aria-hidden="true"><rect width="512" height="512" rx="112" fill="var(--brand-mark-navy)"></rect><rect x="6" y="6" width="500" height="500" rx="106" fill="none" stroke="var(--border-default)" stroke-width="6" stroke-opacity="0.68"></rect><polygon class="facet-hi" points="54,256 174,136 192,136 116,256"></polygon><polygon class="facet-lo" points="54,256 116,256 192,376 174,376"></polygon><polygon class="facet-hi" points="458,256 338,136 320,136 396,256"></polygon><polygon class="facet-lo" points="458,256 396,256 320,376 338,376"></polygon><path fill="var(--brand-mark-gold)" d="M256 104L286 224L374 256L286 288L256 408L226 288L138 256L226 224Z"></path></svg>';
 
+/** One fact in the task shell's definition list: label left, value right. */
 type TaskFact = { label: string; value: string; mono?: boolean };
 
 /** The one notice the shell may carry. Tone carries the meaning, copy is text. */
@@ -472,11 +475,17 @@ type TaskPageInput = {
   heading: string;
   lede?: string;
   facts?: readonly TaskFact[];
+  /** Pre-rendered HTML for the content slot: rows, choice forms. */
   content?: string;
+  /** Pre-rendered HTML in the notice slot; callers escape every interpolated value. */
   notice?: TaskNotice;
+  /** Pre-rendered HTML for the action slot, primary first. */
   actions?: string;
+  /** Pre-rendered HTML for the footer note (the irreversible fact). */
   meta?: string;
+  /** Refusal composition: brand above a narrow centered card, danger notice. */
   refusal?: boolean;
+  /** The signed-in identity, right side of the masthead. Refusal cards omit it. */
   who?: string;
   locale: Locale;
 };
@@ -519,6 +528,8 @@ ${input.facts
       ? ""
       : `      <div class="task-actions">${input.actions}</div>`;
   const meta = input.meta === undefined ? "" : `      <div class="task-meta">${input.meta}</div>`;
+  // A refusal whose whole story is one sentence (errorPage's plain face)
+  // carries no h1 at all — heading "" omits the element.
   const body = [
     input.refusal ? brand : "",
     input.heading === "" ? "" : `<h1>${escapeHtml(input.heading)}</h1>`,

@@ -41,7 +41,9 @@ export type GithubAppRow = {
   name: string;
   private_key_enc: string;
   webhook_secret_enc: string;
+  /** Migration 0130: the public OAuth client id; NULL until configured. */
   client_id: string | null;
+  /** Migration 0130: the OAuth client secret, sealed under this App's AAD. */
   client_secret_enc: string | null;
   created_by: string;
   status: GithubAppStatus;
@@ -137,11 +139,25 @@ export type CreateAppInput = {
   name: string;
   privateKeyEnc: string;
   webhookSecretEnc: string;
+  /**
+   * The manifest conversion's OAuth pair (migration 0130). Omitted by every
+   * other creator (`AppCreated` fixtures and the org-admin path) — an App
+   * without them reads NULL and is filled in later by its creator.
+   */
   clientId?: string | null;
   clientSecretEnc?: string | null;
   createdBy: string;
   workspaceId: string;
+  /**
+   * The cap the caller resolved before this call; null means no cap. Ignored
+   * when `mode` is set: the guarded insert then resolves the live plan and cap
+   * itself, inside its transaction.
+   */
   maxApps: number | null;
+  /**
+   * The deployment mode for a write-time plan + App-cap resolution. Set by the
+   * manifest commit, whose start-time verdict may be stale by commit time.
+   */
   mode?: DeploymentMode;
 };
 
@@ -445,8 +461,13 @@ function ledgerScopeBinds(scope: LedgerScope): string[] {
   return scope.kind === "workspace" ? [scope.workspaceId] : [scope.targetId, scope.workspaceId];
 }
 
+/**
+ * The pending-unknown window: one dashboard page. A pending settlement is not a
+ * record section, so it is never paged away by the failures pager.
+ */
 const PENDING_UNKNOWN_SETTLEMENT_LIMIT = 25;
 
+/** One row of the pending-unknown projection (see `pendingUnknownSettlementsSql`). */
 type PendingUnknownSettlementRow = {
   attempt_id: string;
   observation_code: string | null;
@@ -458,6 +479,14 @@ type PendingUnknownSettlementRow = {
   inflight_expires_at: string | null;
 };
 
+/**
+ * Handoffs carry no `target_id`, so the payload's `targetId` — the target that
+ * owned the review at admission — binds the row and the scope predicate is
+ * applied to THAT target. Never the current App/repository identity: a
+ * soft-deleted target re-added under another workspace would inherit the old
+ * pending observation and capacity hold. A payload without `targetId` (legacy)
+ * joins nothing and is excluded under every scope.
+ */
 function pendingUnknownSettlementsSql(scope: LedgerScope): string {
   const targetScope =
     scope.kind === "workspace"
@@ -602,7 +631,9 @@ export type UpsertPullRequestInput = {
   title?: string | null;
   state: string;
   headSha?: string | null;
+  /** The PR author login; NULL when unknown. Later omitting payloads keep the stored value. */
   authorLogin?: string | null;
+  /** 1 private, 0 public, NULL unknown; later omitting payloads keep the stored value. */
   repoPrivate?: number | null;
   updatedAt?: string | null;
 };
@@ -680,6 +711,13 @@ function countOf(result: AppsStoreBatchResult): number {
   return row?.n ?? 0;
 }
 
+/**
+ * The legacy installation-wide bind: the secret-less compatibility path, which
+ * admits every repository of the installation to its bound workspace. The first
+ * binder of a live installation wins (the `bound_workspace_id` guard below); a
+ * later attachment of the same installation by another workspace does not undo
+ * that binding — the walk filters an installation bound elsewhere.
+ */
 function bindUpdate(
   db: AppsStoreD1,
   appId: string,
@@ -703,6 +741,12 @@ function bindUpdate(
     .bind(appId, installationId, workspaceId, actorUserId);
 }
 
+/**
+ * The claim's INSERT for an installation the `installation` webhook has not
+ * written yet. The caller mints the row id, so the compensating DELETE can name
+ * exactly this row by PRIMARY KEY — never by a timestamp a webhook row could
+ * share. Stamped with the caller's single clock read and deliberately unbound.
+ */
 function installRecordIfMissing(
   db: AppsStoreD1,
   id: string,
@@ -720,6 +764,12 @@ function installRecordIfMissing(
     .bind(id, appId, installationId, accountLogin, stamp);
 }
 
+/**
+ * Undo the row `installRecordIfMissing` inserted when the bind did not land.
+ * The PRIMARY KEY names this call's insert alone, so a webhook row written in
+ * the same millisecond, a row claimed elsewhere, and a row removed in the
+ * meantime can never match; a conflicted (no-op) insert leaves nothing to match.
+ */
 function installRecordCompensate(db: AppsStoreD1, id: string): AppsStoreStatement {
   return db
     .prepare(
@@ -749,6 +799,12 @@ function installStateInsert(
     .bind(appId, workspaceId);
 }
 
+/**
+ * The install-state guard both claim paths share: `changes()` is the affected
+ * count of the statement immediately before the insert, so the state and the
+ * chain are created only when that write actually landed — a bind or a claim
+ * batch that was refused or fully skipped writes none.
+ */
 const WROTE_GUARD = " AND changes() > 0";
 
 async function isWorkspaceManager(
@@ -791,6 +847,16 @@ function installChainCopy(
     .bind(appId, workspaceId);
 }
 
+/**
+ * The canonical App claimability rule (AC-4): an App this workspace owns, or a
+ * shared App it may reach, and only ever for a LIVE requesting workspace. `?3`
+ * is the claiming workspace: a retired or unknown id admits nothing, so an App
+ * it cannot reach answers 404 instead of sending the caller through a login
+ * redirect. The shared branch keeps every requirement of `APP_BINDABLE_SQL`
+ * (including a LIVE owner association), and `g.deleted_at IS NULL` applies to
+ * both branches. The claim batch, the callback's step 4 and the legacy bind's
+ * write all ride this ONE text.
+ */
 const APP_BINDABLE_SQL = `g.deleted_at IS NULL AND g.scope = 'shared'
           AND EXISTS (SELECT 1 FROM app_workspaces aw
                         JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
@@ -842,6 +908,20 @@ export type AttachInstallationsOutcome = {
   refused: Array<{ installationId: number; reason: AttachRefusalReason }>;
 };
 
+/**
+ * The attach batch's INSERT: every candidate in one statement over a JSON
+ * array, so the whole request is one write whose guards see one snapshot. The
+ * guards restate what the callback proved — the App is still claimable by a
+ * live workspace, the actor is still its manager — plus the two per-candidate
+ * facts that make an installation attachable at all: it is not a removal
+ * tombstone, and no OTHER live workspace holds it through a legacy
+ * `bound_workspace_id` (compass D9: one installation, one live claim surface).
+ * An ABSENT installation row admits, like the claim path: the browser can
+ * attach before the `installation` webhook lands.
+ *
+ * Conflict on the composite key is a replay: same workspace, same installation,
+ * same instant, so `DO NOTHING` leaves the fact (and its stamp) alone.
+ */
 function attachInsert(
   db: AppsStoreD1,
   input: { appId: string; workspaceId: string; actorUserId: string; stamp: string; installationIdsJson: string },
@@ -866,6 +946,13 @@ function attachInsert(
     .bind(input.appId, input.workspaceId, input.stamp, input.installationIdsJson, input.actorUserId);
 }
 
+/**
+ * The request-wide attach guards, in their own placeholder numbering (`?1`
+ * App, `?2` workspace, `?3` actor): the App is still claimable by this live
+ * workspace, and the actor is still its owner/admin. They refuse every
+ * candidate alike, so the success read-back and the state/chain creation read
+ * them before anything per candidate.
+ */
 function attachRequestGuardSql(app: string, workspace: string, actor: string): string {
   return `(EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ${app} AND ${appClaimableSql(workspace)})
           AND EXISTS (SELECT 1 FROM workspace_members wm
@@ -873,6 +960,13 @@ function attachRequestGuardSql(app: string, workspace: string, actor: string): s
                          AND wm.role IN ('owner','admin')))`;
 }
 
+/**
+ * The per-candidate guards a HELD fact must still pass, for one
+ * `workspace_installations` row (`wi`, correlated): the installation is not a
+ * removal tombstone, and no OTHER live workspace holds it through a legacy
+ * `bound_workspace_id` (compass D9). An absent installation row passes, like
+ * the write.
+ */
 function attachedFactUsableSql(wi: string, workspace: string): string {
   return `NOT EXISTS (SELECT 1 FROM github_app_installations i
                        WHERE i.app_id = ${wi}.app_id AND i.installation_id = ${wi}.installation_id
@@ -883,6 +977,12 @@ function attachedFactUsableSql(wi: string, workspace: string): string {
                         AND i.bound_workspace_id <> ${workspace})`;
 }
 
+/**
+ * The attach batch's install state, guarded by an ELIGIBLE requested fact
+ * rather than by this batch's row count: a replay — or an attach after a
+ * reconcile swept the state — repairs it, while a request every guard refuses
+ * writes nothing even though an older fact for another candidate remains.
+ */
 function attachStateInsert(
   db: AppsStoreD1,
   input: { appId: string; workspaceId: string; actorUserId: string; stamp: string; installationIdsJson: string },
@@ -905,6 +1005,12 @@ function attachStateInsert(
     .bind(input.appId, input.workspaceId, input.actorUserId, input.installationIdsJson, input.stamp);
 }
 
+/**
+ * The batch's success read: the requested candidates this workspace holds AND
+ * whose facts still pass every current guard. A stale fact — demoted actor,
+ * unreachable App, tombstoned installation, competing binding — is NOT success,
+ * and a candidate a sibling guard refused is absent.
+ */
 function attachReadBack(
   db: AppsStoreD1,
   input: { appId: string; workspaceId: string; actorUserId: string; installationIdsJson: string },
@@ -921,6 +1027,12 @@ function attachReadBack(
     .bind(input.appId, input.workspaceId, input.actorUserId, input.installationIdsJson);
 }
 
+/**
+ * The per-candidate verdict, taken from the same guards the write applied: the
+ * request-wide pair refuses every candidate alike, then the tombstone, then the
+ * competing binding. `eligible` here and absent from the read-back is a bug —
+ * the caller throws rather than reporting either half.
+ */
 function attachVerdicts(
   db: AppsStoreD1,
   input: { appId: string; workspaceId: string; actorUserId: string; installationIdsJson: string },
@@ -957,6 +1069,12 @@ export type WorkspaceInstallationRow = {
   installed_at: string;
 };
 
+/**
+ * This workspace's installations of one App: the attached facts plus the live
+ * legacy binding, which is the secret-less App's install path and never writes
+ * a `workspace_installations` row. A bound installation already attached is
+ * listed once.
+ */
 const WORKSPACE_INSTALLATIONS_SQL = `SELECT wi.installation_id, i.account_login, i.seen_at,
               i.removed_at, wi.installed_at
          FROM workspace_installations wi
@@ -993,11 +1111,24 @@ async function readClock(db: AppsStoreD1): Promise<string> {
   return row.now;
 }
 
+/**
+ * The workspace's effective plan id, stated as SQL so the App insert can read
+ * it in its own transaction. THE resolution lives in `resolveWorkspacePlans`;
+ * this is that rule's one SQL spelling (`self-hosted` is applied beside it).
+ */
 const effectivePlanIdSql = (workspaceRef: string): string => `COALESCE(
              (SELECT s.plan_id FROM workspace_subscriptions s
                WHERE s.workspace_id = ${workspaceRef} AND s.status = 'active'),
              '${FREE_PLAN_ID}')`;
 
+/**
+ * The live App cap as SQL: NULL is uncapped, `free` is `0`, `pro` is the
+ * caller's trusted integer (`getProAppLimit` — never a CAST of the stored
+ * string), every other plan keeps its catalogue column — an existing NULL
+ * column stays uncapped while a plan id with NO catalogue row is `0`, never
+ * uncapped. The twin of `withAppCap` in `entitlement.ts`; the two spellings are
+ * one rule and must change together.
+ */
 const effectiveAppCapSql = (
   workspaceRef: string,
   selfHostedRef: string,
@@ -1015,6 +1146,10 @@ const effectiveAppCapSql = (
              END
            END`;
 
+/**
+ * Classifies a zero-change App insert from the batch's OWN final statement, so
+ * the reason is the plan/cap snapshot the insert tested — never a later read.
+ */
 const APP_WRITE_FACTS_SQL = `
   SELECT ${effectiveAppCapSql("?1", "?2", "?3")} AS app_cap,
          ${effectivePlanIdSql("?1")} AS plan_id`;
@@ -1116,6 +1251,10 @@ function installStateSweep(db: AppsStoreD1, appId: string): AppsStoreStatement[]
 }
 
 
+/**
+ * One verified delivery row. The outcome is checked here, in the builder, so a
+ * refusal leaves the whole bookkeeping batch unwritten.
+ */
 function deliveryInsertStatement(db: AppsStoreD1, input: RecordDeliveryInput): AppsStoreStatement {
   if (!DELIVERY_OUTCOMES.includes(input.outcome)) {
     throw new Error(
@@ -1199,6 +1338,7 @@ function touchLastWebhookStatement(db: AppsStoreD1, appId: string): AppsStoreSta
     .bind(appId);
 }
 
+/** The installation write plus, when authoritative, the install-state pair. */
 async function installationUpsertStatements(
   db: AppsStoreD1,
   input: UpsertInstallationInput,
@@ -1260,6 +1400,14 @@ const SCOPED_APP_SQL = `SELECT g.*, w.workspace_id FROM github_apps g INNER JOIN
 const SCOPED_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = r.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL)) LIMIT 1`;
 const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR r.scope = 'shared') LIMIT 1`;
 
+/**
+ * The Apps list's visible set for one workspace: an App mapped to it (owned)
+ * or installed in it (consumed). One row per App — the install-only arm is
+ * excluded whenever the App is ALSO mapped here — and the set starts from the
+ * tenant's own `app_workspaces` / `app_installations` rows, never from a
+ * whole-table `github_apps` scan. An install-only App answers `workspace_id`
+ * NULL: this workspace neither owns nor maps it.
+ */
 const WORKSPACE_APPS_SQL = `SELECT g.*, w.workspace_id,
               EXISTS (SELECT 1 FROM app_installations ai
                        WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1) AS installed
@@ -1275,6 +1423,20 @@ const WORKSPACE_APPS_SQL = `SELECT g.*, w.workspace_id,
                            WHERE m.app_id = ai.github_app_id AND m.workspace_id = ?1)
         ORDER BY created_at DESC, id`;
 
+/**
+ * The `installation` webhook's writes. `authoritative` is a created/confirmed
+ * event. It deliberately does NOT clear `removed_at`: GitHub mints a new
+ * installation id on reinstall, so a created event for an id the removal webhook
+ * already tombstoned is OUT-OF-ORDER delivery — reviving it would let a claim
+ * bind an installation GitHub no longer has. `seen_at` still advances, the
+ * account login still fills in, and a live row stays live.
+ *
+ * The invariant is about DELAYED EVENTS only. `reconcileInstallations` may still
+ * clear `removed_at`, because a fresh GitHub installation listing is current
+ * evidence rather than a message that may have overtaken the removal.
+ * `inferred` records a claim-time sighting without claiming authority over
+ * either timestamp.
+ */
 const UPSERT_INSTALLATION_SQL = {
   authoritative: `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at)
     VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f','now'))
@@ -1372,6 +1534,14 @@ const SHARED_APP_LIST_SQL = `
    WHERE b.scope = 'shared' AND b.deleted_at IS NULL
    ORDER BY name, b.id`;
 
+/** Create the github_apps / github_app_installations store over one D1 handle. */
+/**
+ * The acting-user and App-claimability predicates the callback's target writes
+ * carry: a demotion or an App that stopped being reachable between the
+ * callback's manager check and the write refuses the row inside the same batch.
+ * Placeholders are the caller's (the INSERT and the revival number them
+ * differently).
+ */
 function targetActorGateSql(app: string, workspace: string, actor: string): string {
   return managerGateSql(workspace, actor) + ` AND ${appGateSql(app, workspace)}`;
 }
@@ -1387,6 +1557,7 @@ function appGateSql(app: string, workspace: string): string {
   return `(EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ${app} AND ${appClaimableSql(workspace)}))`;
 }
 
+/** The batch's read of those same two guards, so a zero-change write names its refuser. */
 function targetActorProbe(
   db: AppsStoreD1,
   appId: string,
@@ -1409,6 +1580,7 @@ export type GuardedCreateOutcome =
   | { outcome: "not_manager" }
   | { outcome: "app_unavailable" };
 
+/** The live target a created/revived write landed, read back in the same request. */
 async function readCreatedTarget(
   db: AppsStoreD1,
   workspaceId: string,
@@ -1595,6 +1767,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         throw new Error("apps-store: createApp target workspace is not live");
       }
       const selfHosted = input.mode === "self-hosted" ? 1 : 0;
+      // With `mode`, the guard reads the LIVE plan inside the batch, while the
+      // Pro cap comes from its ONE trusted parser (a bound integer, never a
+      // CAST of the stored string). The caller's start-time verdict cannot hold
+      // across the GitHub round trip; without `mode`, `maxApps` is the guard.
+      // Read→insert window: a cap change landing here applies to the next request; the count check stays atomic.
       const proCap =
         input.mode === undefined || selfHosted === 1 ? null : (await getProAppLimit(db)).value;
       const capGuard =
@@ -1687,6 +1864,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         if (!stillLive) {
           throw new Error("apps-store: createApp target workspace is not live");
         }
+        // The batch's own trailing facts row: the insert's refusal reason.
         const facts = results[5]?.results[0] as
           | { app_cap: number | null; plan_id: string }
           | undefined;
@@ -1864,6 +2042,16 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return db.prepare(APP_READ_SQL.getAppById).bind(id).first<GithubAppTenantRow>();
     },
 
+    /**
+     * The creator-only credential write. All three authorization rules live in
+     * the statement's WHERE — the App's `created_by`, the request workspace
+     * being the App's OWNING workspace (`app_workspaces`), and the actor's
+     * CURRENT live membership there as owner/admin — so neither a consumer
+     * workspace nor a role change nor a demotion that lands between the route's
+     * check and this write can store a credential.
+     * `COALESCE` keeps a stored Client ID immutable. A zero-change write is
+     * classified by a follow-up read, never guessed.
+     */
     async setAppClientCredentials(
       appId: string,
       workspaceId: string,
@@ -1902,6 +2090,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return "not_manager";
     },
 
+    /**
+     * The App a bot is MOUNTED from in one workspace — `app_install_bots` is
+     * the only record of that, so a same-id guess never stands in for it. A
+     * retired App is no answer: its credential is not a surface anyone may act
+     * on. `null` = no mount, several mounts naming different live Apps, or a
+     * mount whose App is gone: either way the caller cannot know whose
+     * credentials it would be reading.
+     */
     mountedAppForBotStatement(botId: string, workspaceId: string): AppsStoreStatement {
       return db
         .prepare(
@@ -1977,6 +2173,8 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async setAppStatus(id: string, status: GithubAppStatus): Promise<AppStatusOutcome> {
+      // Disabling the platform App's source is refused inside the mutation, like
+      // the delete/unshare guards; the trailing facts classify a zero change.
       const guard =
         status === "disabled" ? ` AND NOT ${officialDefaultAppConditionSql("?1")}` : "";
       const [write, facts] = await db.batch([
@@ -2040,6 +2238,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async softDeleteApp(id: string): Promise<AppDeleteOutcome> {
+      // ONE atomic batch: D1 runs it in one transaction, so there is no
+      // interrupted-delete window and this code cannot leave orphans. The
+      // cascade statements run FIRST, each carrying the whole delete decision
+      // as a condition, so they write only when this call really deletes the
+      // App — a refusal (last App, official default) and a repeat delete of an
+      // App an earlier request already stamped both leave every bot, target
+      // and stored default untouched. The App's own stamp then states the same
+      // decision again; nothing can change between them in one transaction.
       const deletable = appDeletableConditionSql("?1");
       const results = await db.batch([
         db
@@ -2069,11 +2275,16 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       ]);
       if ((results[3]?.meta.changes ?? 0) > 0) return { outcome: "deleted" };
 
+      // Zero changes: the trailing statement names the reason in refusal
+      // precedence order. Its facts came from inside the refusing batch, so a
+      // later write cannot turn a live App into `not_found`.
       const facts = results[4]?.results[0] as
         | { live: number; official_default: number }
         | undefined;
       if (facts === undefined || facts.live !== 1) return { outcome: "not_found" };
       if (facts.official_default === 1) return { outcome: "official_default_app" };
+      // Live, unguarded by the official default, and still not stamped: the
+      // last-App veto is the only guard the stamp could have hit.
       return { outcome: "last_app" };
     },
 
@@ -2144,6 +2355,13 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
+    /**
+     * The App's live installations that `workspaceId` may act on when the App is
+     * NOT shared: its own claim plus the rows nobody live has claimed. A row
+     * claimed by another LIVE workspace is excluded — after an unshare the owner
+     * must not mint an installation token for a consumer's claim. A claim by a
+     * retired workspace reads as unclaimed, the same rule every other read uses.
+     */
     async listInstallationsClaimedOrUnclaimed(
       appId: string,
       workspaceId: string,
@@ -2186,6 +2404,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .first<{ bound_workspace_id: string | null; removed_at: string | null }>();
     },
 
+    /**
+     * Bind ONE installation to `workspaceId`. `recordIfMissing` makes the claim
+     * atomic: a row with the caller's `id` is inserted in the SAME batch,
+     * immediately before the bind, and a compensating DELETE removes that id when
+     * the bind did not land. Without it, nothing is inserted and no row is deleted.
+     */
     async bindInstallation(
       appId: string,
       installationId: number,
@@ -2213,6 +2437,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         installChainCopy(db, appId, workspaceId),
         ...(record === undefined ? [] : [installRecordCompensate(db, record.id)]),
       ]);
+      // The bind's own statement result: the record (when supplied) precedes it.
       const bindResult = results[record === undefined ? 0 : 1]!;
       if (bindResult.meta.changes > 0) return "bound";
       if (!(await isWorkspaceManager(db, workspaceId, actorUserId))) return "not_manager";
@@ -2231,6 +2456,19 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return "app_unavailable";
     },
 
+    /**
+     * Attach installations to a workspace in ONE batch: the guarded fact write
+     * (`workspace_installations`), the install state and the owner's chain copy
+     * — and nothing else. No repository claim and no target: installation is a
+     * fact, admission is a separate authorization.
+     *
+     * Both the outcome and the state are decided by the guards as they are NOW,
+     * never by "this workspace has a fact": a replay whose actor was demoted,
+     * whose App became unreachable, whose installation was tombstoned or bound
+     * to another live workspace attaches nothing, repairs no state, and reports
+     * the candidate as refused. The state/chain are written when at least one
+     * requested installation is ELIGIBLE and held — written now or already.
+     */
     async attachInstallations(input: {
       appId: string;
       installationIds: readonly number[];
@@ -2283,6 +2521,13 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .first<GithubAppTenantRow>();
     },
 
+    /**
+     * The workspaces this login could claim `appId`'s installations for: live
+     * workspaces where the login is owner/admin AND the App is `shared` or owned
+     * by that workspace. The setup URL names no workspace (one GitHub App has
+     * one setup URL), so this read is what decides which one the caller may
+     * claim into — and it is the only source of truth for an offered choice.
+     */
     async listClaimableWorkspacesForUser(
       appId: string,
       login: string,
@@ -2307,6 +2552,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
+    /**
+     * The App's physical installation roster — every live installation GitHub
+     * reports, with the live workspaces that attached it. Only the App's owner
+     * reads this: an installation is the owner's own fact, and the joining
+     * workspaces are what the owner needs to see.
+     */
     installationsStatement(appId: string): AppsStoreStatement {
       return db
         .prepare(
@@ -2356,6 +2607,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .first<{ installation_id: number; account_login: string | null; removed_at: string | null }>();
     },
 
+    /**
+     * ONE repository after its authorization: the shared target write pair, its
+     * classifier and the actor probe. The route established the repository with
+     * GitHub's repository-admin answer, so `repositoryProven` drops the
+     * owner/legacy admission gate; duplicate, plan, ambiguity and tenant gates
+     * still hold inside the batch, so a demotion or an unshared App between the
+     * route's checks and this write refuses the row itself.
+     */
     async createAdmittedTarget(input: {
       appId: string;
       installationId: number;
@@ -2364,7 +2623,9 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       actorLogin: string;
       repo: RepositoryRef;
       mode: DeploymentMode;
+      /** Re-check the App's claimability too (callback); the route holds the actor guard alone. */
       recheckAppClaimability?: boolean;
+      /** GitHub proved this repository's admin for the caller: no owner/legacy admission is owed. */
       repositoryProven?: boolean;
     }): Promise<GuardedCreateOutcome> {
       const createInput: CreateTargetInput = {
@@ -2411,6 +2672,13 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return classifyCreateTargetFacts(facts);
     },
 
+    /**
+     * Legacy name-only targets another live workspace holds on this App, keyed
+     * lower-case `owner/name`. They name no repository id, so the walk must
+     * match them against the walked row's canonical identity (case-insensitively)
+     * — otherwise a foreign legacy target would reappear as available and a
+     * submit would race another workspace's row.
+     */
     async listTakenRepoNames(appId: string, workspaceId: string): Promise<Set<string>> {
       const res = await db
         .prepare(
@@ -2424,6 +2692,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return new Set(res.results.map((row) => `${row.owner}/${row.name}`));
     },
 
+    /**
+     * The installations of this App a DIFFERENT live workspace holds through a
+     * legacy `bound_workspace_id`. The walk subtracts them: the binding admits
+     * every repository installation-wide, and it names no repository, so only
+     * the installation id can exclude it.
+     */
     async listInstallationsBoundElsewhere(appId: string, workspaceId: string): Promise<Set<number>> {
       const res = await db
         .prepare(
@@ -2436,6 +2710,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return new Set(res.results.map((row) => row.installation_id));
     },
 
+    /**
+     * The installations this workspace attached to this App, with the account
+     * each is installed on and whether GitHub has since removed it. A removed
+     * row is answered, not hidden: the workspace installed it and the surface
+     * says reviews stopped there.
+     */
     async listWorkspaceInstallations(
       appId: string,
       workspaceId: string,
@@ -2447,10 +2727,17 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
+    /** The same read as a batch statement (the App detail payload batches it). */
     workspaceInstallationsStatement(appId: string, workspaceId: string): AppsStoreStatement {
       return db.prepare(WORKSPACE_INSTALLATIONS_SQL).bind(appId, workspaceId);
     },
 
+    /**
+     * The installation ids this workspace has attached and GitHub still has —
+     * the add-repository walk's list. A known-removed installation drops out
+     * (its repository list is gone), while an attachment with no webhook row
+     * yet keeps admitting, the same race tolerance the claim read applies.
+     */
     async listWorkspaceInstallationIds(appId: string, workspaceId: string): Promise<number[]> {
       const res = await db
         .prepare(
@@ -2465,6 +2752,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results.map((row) => row.installation_id);
     },
 
+    /**
+     * The repositories some OTHER workspace holds on this App: the live
+     * `review_targets` row is the ownership fact. It does not move between
+     * workspaces, so a retired holder still counts — the write gates refuse
+     * those writes anyway, and offering the repository would only produce a
+     * refusal. An installation legacy-bound to another live workspace is
+     * excluded by installation id, since the binding names no repository.
+     */
     async listTakenRepoIds(appId: string, workspaceId: string): Promise<Set<number>> {
       const res = await db
         .prepare(
@@ -2477,6 +2772,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return new Set(res.results.map((row) => row.repo_id));
     },
 
+    /**
+     * Live repository occupancy on this App, split by holder: THIS workspace
+     * (`ownIds`/`ownNames`) and other LIVE workspaces (`otherIds`/`otherNames`).
+     * A retired workspace's target holds nothing; a name-only legacy target
+     * matches by lower-case owner/name.
+     */
     async listRepoOccupancy(
       appId: string,
       workspaceId: string,
@@ -2519,6 +2820,24 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return occupancy;
     },
 
+    /**
+     * THE delivery predicate: may `workspaceId` review this delivery's
+     * repository through `installationId`. One SELECT: a LIVE target row of
+     * that workspace matching the repository identity, AND the delivery
+     * admission — this workspace's attachment of that installation, a live
+     * legacy full-claim binding of it, or App ownership. A retired workspace's
+     * own facts admit nothing, and a KNOWN-REMOVED current installation refuses
+     * every branch. The target check keeps a delivery for another repository of
+     * the same workspace from riding on a live target it does not own.
+     *
+     * Identity rows differ: a target that already carries the numeric id, or a
+     * name-only row this workspace added, is matched by that identity — an
+     * attachment is enough there. The bot's single all-NULL placeholder is NOT
+     * a repository anyone added, so it admits a first delivery only through
+     * standing admission (App ownership or a live legacy binding): a bare
+     * attachment must never let a delivery claim a repository the workspace
+     * never explicitly added.
+     */
     async canUseRepo(
       appId: string,
       workspaceId: string,
@@ -2548,6 +2867,13 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return row?.admitted === 1;
     },
 
+    /**
+     * Standing admission WITHOUT a target row: App ownership or a live legacy
+     * binding of this installation. Used where a repository is about to be
+     * CREATED (an existing target cannot exist yet) to decide whether the
+     * caller's GitHub repository-admin proof is still owed — so an installation
+     * ATTACHMENT deliberately does not answer here.
+     */
     async hasStandingAdmission(
       appId: string,
       workspaceId: string,
@@ -3159,6 +3485,15 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return readClock(db);
     },
 
+    /**
+     * Stamp one installation removed. An UPSERT: a removal webhook that arrives
+     * before any `installation.created` row exists must still leave a MARKER, or
+     * a later claim's probe would find "no row" and bind an installation GitHub
+     * no longer has. The tombstone carries `account_login` NULL and the removal
+     * stamp in both `seen_at` and `removed_at`; `bindUpdate` requires
+     * `removed_at IS NULL`, so a later claim conflicts on the insert (DO NOTHING)
+     * and the bind fails closed as `unknown`.
+     */
     async markInstallationRemoved(appId: string, installationId: number): Promise<void> {
       await db.batch([
         db
@@ -3215,6 +3550,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       await deliveryInsertStatement(db, input).run();
     },
 
+    /** The webhook's four bookkeeping writes as one grouped operation. */
     async recordWebhookBookkeeping(input: WebhookBookkeepingInput): Promise<void> {
       await runWebhookBookkeeping(db, input);
     },
@@ -3834,12 +4170,30 @@ export function isAllDigitsId(id: string): boolean {
 /** A bot's scope: `owned` serves its workspace only, `shared` is offered platform-wide. */
 export type BotScope = "owned" | "shared";
 
+/**
+ * The App named by the OFFICIAL workspace's stored default — the platform
+ * App's source. Spelled once and reused by every guard that must keep that
+ * reference alive (delete, unshare, unshare audit) and by the zero-change
+ * classification. `w` is local to the subquery, so it nests anywhere.
+ */
 const officialDefaultAppConditionSql = (appRef: string) => `EXISTS (
            SELECT 1 FROM workspaces w
              JOIN review_runtime_settings s
                ON s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = w.id
             WHERE w.default_app_id = ${appRef} AND w.deleted_at IS NULL)`;
 
+/**
+ * The delete refusal: a live workspace that holds the App (owns or installs
+ * it) and holds nothing else would be left with zero visible Apps. Stated over
+ * the App being deleted so the guard rides INSIDE the same statement as the
+ * mutation — a pre-read could not close the race it would guard.
+ *
+ * The holders come from the App's own keys — its `app_workspaces` owner row and
+ * its `app_installations` rows — and each holder is then asked (by narrow-key
+ * lookups on its own relations) whether it has a second, live visible App. The
+ * driving set is the App's holders, never every workspace crossed with every
+ * App.
+ */
 const lastVisibleAppConditionSql = (appRef: string) => `EXISTS (
            SELECT 1
              FROM (SELECT aw.workspace_id AS id
@@ -3860,12 +4214,27 @@ const lastVisibleAppConditionSql = (appRef: string) => `EXISTS (
                                 JOIN github_apps g ON g.id = ai.github_app_id AND g.deleted_at IS NULL
                                WHERE ai.workspace_id = w.id AND ai.github_app_id <> ${appRef}))`;
 
+/**
+ * "This delete may proceed": the App is live and neither refusal holds. The
+ * cascade statements carry it, because they run BEFORE the App row is stamped
+ * — that ordering is what makes a refused or repeated delete write nothing
+ * (an App an earlier request already deleted is not live, so the cascade skips
+ * it and the delete below changes no row).
+ */
 const appDeletableConditionSql = (appRef: string) => `EXISTS (
            SELECT 1 FROM github_apps g
             WHERE g.id = ${appRef} AND g.deleted_at IS NULL
               AND NOT ${officialDefaultAppConditionSql(appRef)}
               AND NOT ${lastVisibleAppConditionSql(appRef)})`;
 
+/**
+ * The zero-change classification shared by the delete and disable guards, read
+ * as the batch's LAST statement: the liveness and official-default facts a
+ * refusal is made of, taken inside the transaction that refused, so no later
+ * write can rewrite the reason. Only the facts the classifier reads are
+ * selected — the last-App veto is answered by the stamp changing no row while
+ * these two are clear.
+ */
 const DELETE_APP_FACTS_SQL = `
   SELECT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL) AS live,
          ${officialDefaultAppConditionSql("?1")} AS official_default`;
@@ -4007,6 +4376,7 @@ const BOT_SCOPE_LIST_UNION = `
    WHERE rb.deleted_at IS NULL
      AND NOT EXISTS (SELECT 1 FROM github_apps g WHERE g.id = rb.id)`;
 
+/** `instr` on the lowercased bot name, never `LIKE` (D1 pattern-complexity 500). */
 const botSearchSql = (ref: string) => `(${ref} = '' OR instr(lower(b.name), lower(${ref})) > 0)`;
 
 const BOT_SCOPE_LIST_SQL = `SELECT * FROM (${BOT_SCOPE_LIST_UNION}) b
@@ -4050,6 +4420,11 @@ const APP_SCOPE_SHARE_SQL = `
    WHERE id = ?1 AND deleted_at IS NULL AND scope <> 'shared'
      AND ${officialWorkspaceGuardSql("github_apps.id")}`;
 
+/**
+ * When the official workspace shares an active App and has no live, shared,
+ * active `default_app_id`, seed it atomically in the same batch so the
+ * platform App resolves immediately without overwriting an existing valid one.
+ */
 const APP_SCOPE_SHARE_SEED_DEFAULT_SQL = `
   UPDATE workspaces SET default_app_id = ?1
    WHERE id = (SELECT value FROM review_runtime_settings WHERE key = '${OFFICIAL_WORKSPACE_KEY}')
@@ -4440,6 +4815,7 @@ export type PlatformApp = { id: string; githubAppId: number; slug: string | null
  */
 export type ResolvedDefaultApp = {
   plan: PlanLimits;
+  /** The visible-App row the resolution picked; an install-only App carries `workspace_id` NULL. */
   app: (Omit<GithubAppRow, "workspace_id"> & { workspace_id?: string | null }) | null;
   platform: { app: PlatformApp; visible: boolean } | null;
 };
@@ -4469,8 +4845,20 @@ export type DefaultAppOutcome =
   | { outcome: "app_row_missing_after_write" }
   | { outcome: "workspace_not_found" };
 
+/**
+ * The Apps a workspace can use — the ones it owns plus the ones its install
+ * state names — live only, in ASCENDING order, because the first row is the
+ * fallback every resolution ends at. The ownership join is restricted to the
+ * caller, so `workspace_id` is NULL for an App the workspace only installs.
+ * Deliberately not `listApps`' DESC page order.
+ */
 const VISIBLE_APPS_SQL = `SELECT g.*, w.workspace_id FROM github_apps g LEFT JOIN app_workspaces w ON w.app_id = g.id AND w.workspace_id = ?1 WHERE g.deleted_at IS NULL AND (w.workspace_id = ?1 OR EXISTS (SELECT 1 FROM app_installations ai WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1)) ORDER BY g.created_at, g.id`;
 
+/**
+ * The visible set as a condition over `github_apps` alias `g` — the same set
+ * `VISIBLE_APPS_SQL` returns, stated here so the writer can carry it INSIDE the
+ * batch it mutates (a pre-read cannot close the race it guards).
+ */
 const visibleAppConditionSql = (appRef: string) => `EXISTS (
            SELECT 1 FROM github_apps g
             WHERE g.id = ${appRef} AND g.deleted_at IS NULL
@@ -4479,6 +4867,7 @@ const visibleAppConditionSql = (appRef: string) => `EXISTS (
                 OR EXISTS (SELECT 1 FROM app_installations ai
                             WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1)))`;
 
+/** The workspace named by `platform.official_workspace_id` and still live. */
 const officialWorkspaceConditionSql = (workspaceRef: string) => `EXISTS (
            SELECT 1 FROM review_runtime_settings s
              JOIN workspaces o ON o.id = s.value AND o.deleted_at IS NULL
@@ -4487,6 +4876,12 @@ const officialWorkspaceConditionSql = (workspaceRef: string) => `EXISTS (
 const STORED_DEFAULT_APP_SQL = `
   SELECT default_app_id FROM workspaces WHERE id = ?1 AND deleted_at IS NULL`;
 
+/**
+ * The platform App: the official workspace's STORED default App while it is
+ * live, `shared` and `active`. The oldest-visible fallback never stands in for
+ * it — an unshared, disabled or deleted one is "no platform App", which is a
+ * state the surfaces report. One statement, so no step can be half-true.
+ */
 const PLATFORM_APP_SQL = `
   SELECT a.*
     FROM review_runtime_settings s
@@ -4496,10 +4891,23 @@ const PLATFORM_APP_SQL = `
    WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}'
    LIMIT 1`;
 
+/**
+ * Free-ness stated as SQL, for the guard that must run inside the mutation:
+ * `saas` needs an ACTIVE subscription whose plan is not `free` (an absent row
+ * resolves to Free), and `self-hosted` is unlimited by definition — `?3 = 1`.
+ */
 const paidPlanConditionSql = `(?3 = 1 OR EXISTS (
            SELECT 1 FROM workspace_subscriptions s
             WHERE s.workspace_id = ?1 AND s.status = 'active' AND s.plan_id <> 'free'))`;
 
+/**
+ * Everything the write decides on, in one statement: workspace liveness (no
+ * row = gone), the plan gate, visible-set membership, and the official
+ * workspace's requirements — the App is `shared`, owned by that workspace (an
+ * installed-only App can never become the platform App) and `active`, each a
+ * separate fact so the refusal names the one the operator must fix. The same
+ * statement classifies a zero-change result inside the batch.
+ */
 const DEFAULT_APP_WRITE_FACTS_SQL = `
   SELECT ${officialWorkspaceConditionSql("w.id")} AS official,
          EXISTS (SELECT 1 FROM github_apps a
@@ -4525,12 +4933,25 @@ const SET_DEFAULT_APP_SQL = `
               AND EXISTS (SELECT 1 FROM app_workspaces ao
                            WHERE ao.app_id = ?2 AND ao.workspace_id = ?1)))`;
 
+/**
+ * The row the success answer carries, selected INSIDE the batch that wrote it:
+ * the App by id while it is live, with the caller's ownership marker attached
+ * the way the visible-set read attaches it. Nothing can delete the row between
+ * the UPDATE and this statement (one transaction), so a landed write always has
+ * its payload — and a post-commit delete elsewhere cannot take it away.
+ */
 const DEFAULT_APP_PAYLOAD_SQL = `
   SELECT g.*, w.workspace_id
     FROM github_apps g
     LEFT JOIN app_workspaces w ON w.app_id = g.id AND w.workspace_id = ?1
    WHERE g.id = ?2 AND g.deleted_at IS NULL`;
 
+/**
+ * The platform App face of the same answer, read INSIDE the write's batch so a
+ * committed write never depends on a post-commit resolution: the official
+ * workspace's live, shared and active stored default, plus whether this
+ * workspace can use it. `?1` is the writing workspace.
+ */
 const DEFAULT_APP_PLATFORM_SQL = `
   SELECT a.id, a.github_app_id, a.name, a.github_slug AS slug, ${visibleAppConditionSql("a.id")} AS installed
     FROM review_runtime_settings s
@@ -4562,6 +4983,11 @@ export async function readStoredDefaultApp(
   return row?.default_app_id ?? null;
 }
 
+/**
+ * The platform App row — the official workspace's STORED default App while it
+ * is live, `shared` and active. THE platform resolution: one statement, so the
+ * answer cannot be half-true, and every reader goes through this function.
+ */
 async function platformAppRow(db: AppsStoreD1): Promise<GithubAppRow | null> {
   return db.prepare(PLATFORM_APP_SQL).first<GithubAppRow>();
 }
@@ -4610,6 +5036,12 @@ export type AddRepositoryAppVerdict =
       reason: "platform_app_unavailable" | "platform_app_not_installed" | "platform_app_required";
     };
 
+/**
+ * The Free add-repository gate's ONE fact beyond the plan: the platform App id
+ * and whether this workspace can use it. No visible-set read and no sort — a
+ * paid workspace never pays for an unrelated Apps read, and a Free one asks
+ * exactly this question.
+ */
 const PLATFORM_APP_INSTALL_SQL = `
   SELECT a.id,
          (EXISTS (SELECT 1 FROM app_workspaces aw
@@ -4724,6 +5156,9 @@ export async function setDefaultApp(
   if (refusal.official === 1 && refusal.app_active !== 1) {
     return { outcome: "official_app_disabled" };
   }
+  // Every guard the UPDATE states held in the same transaction, so the write
+  // must have landed. Reaching here means the statement and this classifier
+  // disagree — a bug, never a refusal a caller could act on.
   throw new Error("apps-store: the default-App write changed no row although every guard held");
 }
 
@@ -4854,6 +5289,8 @@ export function parseLatestReview(raw: string | null): PullRequestRow["latest_re
     return null;
   }
   if (parsed === null || typeof parsed !== "object") return null;
+  // Some SQLite builds embed a nested json_object() result as JSON text rather
+  // than a typed object; normalize both shapes to one object or null.
   const rawCounts = parsed.severity_counts;
   let severity_counts: NonNullable<PullRequestRow["latest_review"]>["severity_counts"];
   if (typeof rawCounts === "string") {

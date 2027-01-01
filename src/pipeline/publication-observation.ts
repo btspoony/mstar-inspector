@@ -33,7 +33,9 @@ export type ObservedIssueComment = {
 
 export type PublicationCommentPage = {
   comments: ObservedIssueComment[];
+  /** Next 1-based page, or null when this page is the provider's last. */
   nextPage: number | null;
+  /** Provider-declared final page from the Link header, when one is declared. */
   lastPage?: number | null;
 };
 
@@ -55,6 +57,7 @@ export type PublicationTargetReader = (input: {
 export type PublicationObservationIdentity = {
   publicationId: string;
   githubAppId: number;
+  /** Canonical `<slug>[bot]` login of the authenticated App. */
   appLogin: string;
   owner: string;
   repo: string;
@@ -63,7 +66,9 @@ export type PublicationObservationIdentity = {
   kind: PublicationKind;
   round: number;
   targetCommentId: number | null;
+  /** Exact stored body (marker included); never regenerated here. */
   body: string;
+  /** SHA-256 of `body`, as staged. */
   bodySha256: string;
   /**
    * A certificate authorized a CREATE for this publication (its target was
@@ -75,6 +80,7 @@ export type PublicationObservationIdentity = {
 
 type PublicationObservationOptions = {
   fetchPage: PublicationPageFetcher;
+  /** Re-read the PR head for the stability check; null = unverifiable. */
   readHeadSha: () => Promise<string | null>;
   /**
    * Direct GET of the staged target. Required to distinguish a deleted target
@@ -82,7 +88,9 @@ type PublicationObservationOptions = {
    */
   readTargetComment?: PublicationTargetReader;
   nowMs?: () => number;
+  /** Absolute budget deadline; no request starts at or after it. */
   deadlineMs?: number;
+  /** Bounds total page requests (initial walk + stability re-pass). */
   maxPages?: number;
   perPage?: number;
 };
@@ -110,6 +118,7 @@ export type PublicationObservationEvidence = {
   app: { githubAppId: number; appLogin: string };
   coverage: "complete" | "incomplete" | "unavailable";
   pagesRead: number;
+  /** Declared last page when the provider announced one; null = unknown. */
   declaredPages?: number | null;
   commentsRead: number;
   finalPageStable: boolean;
@@ -190,6 +199,7 @@ function provenanceOf(comment: ObservedIssueComment, identity: PublicationObserv
   return typeof login === "string" && sameAppBotLogin(login, identity.appLogin) ? "bot-login" : "none";
 }
 
+/** Round claim in the identity's own marker family; other families are null. */
 function roundOf(body: string | null, kind: PublicationKind): number | null {
   if (body === null) return null;
   return kind === "review" ? parseReviewRound(body) : parseDegradedRound(body);

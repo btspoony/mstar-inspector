@@ -58,6 +58,7 @@ const SUBSTRING_MIN_LENGTH = 8;
 
 const MIN_ENCODED_SUBSTRING_LENGTH = 6;
 
+/** A retained document whose host-written identity paths are protected. */
 type RetainedDocument = "run" | "recheck" | "report" | "text";
 
 const IDENTITY_PATHS: Record<RetainedDocument, readonly (readonly string[])[]> = {
@@ -78,6 +79,11 @@ const IDENTITY_PATHS: Record<RetainedDocument, readonly (readonly string[])[]> =
   text: [],
 };
 
+/**
+ * The BOUNDED transform set of one secret: the forms a session can echo when it
+ * encodes a credential it holds. JSON escaping is NOT here — the envelope is
+ * parsed before matching, so `\u002f`, `\/` and `\n` are already decoded.
+ */
 type SecretTransforms = {
   raw: string;
   urlEncoded: string;
@@ -120,6 +126,7 @@ export function carriesSecretForm(text: string, secrets: readonly string[]): boo
   return false;
 }
 
+/** What one document redaction changed. */
 type RedactionOutcome<T> = {
   value: T;
   replaced: number;
@@ -407,6 +414,19 @@ export function redactReviewOutputExact(output: ReviewOutput, values: readonly s
   };
 }
 
+/**
+ * Redact one COMPLETE structured line. JSON is decoded FIRST: an exact
+ * credential containing a quote or backslash is escaped by the writer's
+ * `JSON.stringify`, so matching the serialized text alone would miss it. Keys,
+ * string values, and scalar text are redacted (exact, then shape) and the
+ * value re-serialized. Traversal is depth/work bounded and any failure returns
+ * `null` (the caller drops that line and states the drop), so a diagnostic can
+ * never turn a completed exec into a lost reply. A key that collides after
+ * redaction gets a deterministic `#n` suffix.
+ *
+ * Lives here, not in `sandbox.ts`, because the Worker observer needs it without
+ * pulling the Durable Object (`cloudflare:workers`) into its module graph.
+ */
 const JSON_MAX_DEPTH = 32;
 const JSON_MAX_NODES = 4_096;
 
@@ -423,12 +443,15 @@ export function redactCompleteJsonLine(line: string, redact: readonly string[]):
     budget.nodes -= 1;
     if (typeof value === "string") return redactSecrets(redactExactSecrets(value, redact));
     if (typeof value === "number" || typeof value === "boolean" || value === null) {
+      // A digit-only credential can be represented as a JSON number; redact the
+      // emitted scalar text, not the (already type-changed) value.
       const text = value === null ? "null" : String(value);
       const safe = redactSecrets(redactExactSecrets(text, redact));
       return safe === text ? value : safe;
     }
     if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1));
     if (typeof value === "object") {
+      // Own-key-only dictionary, so an own `__proto__` field survives as data.
       const out = Object.create(null) as Record<string, unknown>;
       let index = 0;
       for (const [key, item] of Object.entries(value as Record<string, unknown>)) {

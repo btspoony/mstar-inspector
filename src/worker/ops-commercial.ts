@@ -1,3 +1,11 @@
+/**
+ * The SaaS-only signed Ops commercial control plane.
+ *
+ * This is a separate trust boundary from the billing Gateway: every active
+ * D1-stored key signs the method, pathname, actor and exact body bytes of
+ * each state, preview and publish request. Self-hosted deployments refuse
+ * before reading the database or any key.
+ */
 import { Hono, type Context } from "hono";
 import type { D1Database } from "@cloudflare/workers-types";
 import {
@@ -21,6 +29,7 @@ const TIMESTAMP_WINDOW_SEC = 300;
 const TIMESTAMP_PATTERN = /^\d{1,12}$/;
 const SIGNATURE_PATTERN = /^[0-9a-f]{64}$/;
 const ACTOR_PATTERN = /^[A-Za-z0-9._:@/-]{1,96}$/;
+/** Cross-service audit wire value; the boundary guard allowlists this exact contract. */
 const OPS_ACTOR_PREFIX = "ops-console";
 const enc = new TextEncoder();
 
@@ -85,6 +94,7 @@ async function signatureMatches(input: {
   return timingSafeEqual(bytesOfHex(input.signature), expected);
 }
 
+/** Read the body without buffering past the cap; null means "too large". */
 async function readBodyWithinLimit(request: Request): Promise<Uint8Array<ArrayBuffer> | null> {
   const stream = request.body;
   if (stream === null) return new Uint8Array(0);
@@ -183,6 +193,7 @@ export const opsCommercialApp = new Hono<{ Bindings: Env }>();
 
 opsCommercialApp.use(OPS_PATH, async (c, next) => {
   c.header("cache-control", "no-store");
+  // Self-hosted has no commercial face; refuse before configuration or store work.
   if (c.env.DEPLOYMENT_MODE !== "saas") return c.body(null, 404, NO_STORE);
   await next();
 });

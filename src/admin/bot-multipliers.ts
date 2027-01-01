@@ -5,6 +5,10 @@ import type { BotMultipliersReport } from "../contracts/bot-multipliers";
 import type { DashboardD1 } from "../dashboard/users";
 import { operatorLogin, type AdminContext } from "./gate";
 
+/**
+ * Read the distribution. Grouping happens in SQL — the count and the Bot list of
+ * each value come out of the same group, so they can never disagree.
+ */
 async function readBotMultiplierDistribution(db: DashboardD1): Promise<BotMultipliersReport> {
   const groups = await createReviewBotsStore(db).readMultiplierDistribution();
   return { groups: groups.map((group) => ({ ...group, count: group.bots.length })) };

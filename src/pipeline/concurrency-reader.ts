@@ -16,6 +16,7 @@ export type ReviewConcurrencyLogFields = {
   degraded_reason?: DegradedReason;
 };
 
+/** Warn-only view of the consumer's log channel; the fields are this module's payload (see the header). */
 type ReviewConcurrencyLog = {
   warn: (fields: ReviewConcurrencyLogFields, msg?: string) => void;
 };

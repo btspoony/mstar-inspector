@@ -64,6 +64,9 @@ export function classifyBotSetupReadiness(
     for (const selector of selectors) {
       const parsed = selectorBase(selector);
       if (parsed === null || parsed.literal.trim() === "") return notReady("configuration_invalid");
+      // A materialized template/custom declaration owns its provider id even
+      // when that id was also a retired builtin (openai, anthropic) — the same
+      // declaration-first precedence the selector membership check uses.
       const declaration = custom.get(parsed.provider);
       if (declaration !== undefined) {
         if (!declaration.has_keys) return notReady("provider_configuration_missing");
@@ -81,6 +84,9 @@ export function classifyBotSetupReadiness(
         }
         continue;
       }
+      // The builtin tier is `opencode` alone, but ids it retired keep working
+      // for stored keys and chains; both are compared by runtime id so a
+      // `gemini` selector is satisfied by a stored `google` key.
       if (PROVIDER_IDS.includes(parsed.provider) || isLegacyRuntimeClaimedId(parsed.provider)) {
         const runtime = runtimeProviderId(parsed.provider);
         if (!config.providers.some((provider) => runtimeProviderId(provider) === runtime)) {

@@ -312,7 +312,18 @@ export type SweepDeps = {
   fetchImpl?: typeof fetch;
   log?: SweepLog;
   queue?: Queue<ReviewJobPayload>;
+  /**
+   * The deployment shape the Credit lanes belong to. Billing tables exist in
+   * both shapes, but only a SaaS deployment meters Credits; self-hosted keeps
+   * the non-billing housekeeping and reads and writes no billing row at all.
+   * Defaults to `"saas"` so a unit caller that does not care keeps today's
+   * behaviour; the scheduled handler always passes the resolved mode.
+   */
   mode?: DeploymentMode;
+  /**
+   * The optional review-result signal queue producer. Absent means the lane is
+   * off: no sender, no enqueue, and the outbox rows accumulate harmlessly.
+   */
   signal?: ReviewSignalDeps;
 };
 
@@ -490,6 +501,10 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
       "review_inflight purge failed — continuing",
     );
   }
+  // Credit housekeeping is SaaS-only: a self-hosted deployment runs no billing
+  // metering, so it must not read or write a billing row on its schedule. One
+  // instant serves both lanes so expiry and hold release agree on "now"; each is
+  // warn-only and capped, leaving the rest for the next tick.
   if ((deps.mode ?? "saas") === "saas") {
     const creditNow = new Date();
     try {
@@ -627,8 +642,17 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
       }
     }
   }
+  // The review-result signal lane, right after the comment-claim outbox and only
+  // when the queue producer binding is present. It is warn-only and owns nothing
+  // but its own rows, so a queue failure never touches a review or this sweep's
+  // result. Its three tunables come from the operator group (defaults on a
+  // degraded read), so a broken settings read can neither widen a retry bound
+  // nor stop a send.
   if (deps.signal !== undefined) {
     const signal = await getReviewSignalSettings(db);
+    // Backfill runs before the send so rows it writes are due in this pass. A
+    // degraded read has no window (the parser turns it off), and the operator
+    // turns it off by clearing both bounds.
     if (!signal.degraded && signal.backfillFrom !== null && signal.backfillTo !== null) {
       await backfillReviewSignals(
         db,
