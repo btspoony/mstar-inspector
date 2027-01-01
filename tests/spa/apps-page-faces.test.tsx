@@ -11,7 +11,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { type Element as DomElement } from "happy-dom";
-import { t } from "../../src/i18n";
+import { isDictionaryKey, t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { AppsPage, AppsView } from "../../src/spa/pages/AppsPage";
 import type { AppsPayload, AvailableAppCard } from "../../src/spa/pages/data";
@@ -102,6 +102,9 @@ describe("two stacked sections, no tabs", () => {
     expect(created).toBeGreaterThan(available);
     expect(html).not.toContain('role="tab"');
     expect(html).not.toContain('data-slot="tabs"');
+    expect(html).not.toContain('data-slot="bots-filter"');
+    expect(isDictionaryKey("apps.tabInstalled")).toBe(false);
+    expect(isDictionaryKey("apps.tabCreated")).toBe(false);
   });
 
   test("the page faces render the p1 subtitle without redundant extra descriptions", async () => {

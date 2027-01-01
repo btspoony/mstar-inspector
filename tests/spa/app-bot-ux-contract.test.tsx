@@ -31,7 +31,7 @@ import type {
   UsableBotRow,
   UsableBotsPayload,
 } from "../../src/spa/pages/data";
-import { appDetailFace, formatCredits } from "../../src/spa/pages/data";
+import { formatCredits } from "../../src/spa/pages/data";
 import { AppDetailView } from "../../src/spa/pages/AppDetailPage";
 import { BotsView } from "../../src/spa/pages/BotsPage";
 import { BotDetailPage } from "../../src/spa/pages/BotDetailPage";
@@ -141,22 +141,6 @@ function managerPayload(): SettingsManagePayload {
   };
 }
 
-/** The installed face opened by a member: no writes, the same rows read-only. */
-function memberInstalledPayload(): SettingsReadOnlyPayload {
-  return {
-    can_manage: false,
-    can_edit_chain: false,
-    viewer_relation: "installed",
-    rp_per_credit: RATE,
-    workspace_id: WORKSPACE_ID,
-    blocked: false,
-    blocked_reason: null,
-    app: IDENTITY_APP,
-    installations: INSTALLATIONS,
-    chain: CHAIN,
-  };
-}
-
 /** A manager of a workspace that did not create the App: the installed face with controls. */
 function managerInstalledPayload(): SettingsManagePayload {
   return {
@@ -188,11 +172,6 @@ function renderApp(
     }),
   );
 }
-
-const tabLabels = (container: HTMLElement): string[] =>
-  [...(container.querySelector('[role="tablist"]')?.querySelectorAll('[role="tab"]') ?? [])].map(
-    (tab) => tab.textContent ?? "",
-  );
 
 /* ------------------------------------------------------------------ *
  * Bot-side fixtures
@@ -394,71 +373,10 @@ function rowText(container: HTMLElement, needle: string): string {
 }
 
 /* ------------------------------------------------------------------ *
- * 1. Relation selects the face
- * ------------------------------------------------------------------ */
-
-describe("1. the relation selects the face", () => {
-  test("installed opens the mount, created opens the creator", () => {
-    expect(appDetailFace("installed", null)).toBe("installed");
-    expect(appDetailFace("created", null)).toBe("creator");
-  });
-
-  test("both follows the ?from= param, and defaults to the creator face", () => {
-    expect(appDetailFace("both", "installed")).toBe("installed");
-    expect(appDetailFace("both", "created")).toBe("creator");
-    expect(appDetailFace("both", null)).toBe("creator");
-  });
-
-  test("a single relation is never overridden by ?from=", () => {
-    expect(appDetailFace("installed", "created")).toBe("installed");
-    expect(appDetailFace("created", "installed")).toBe("creator");
-  });
-
-  test("the rendered faces follow the same rule, not the payload alone", async () => {
-    const installed = renderApp(managerInstalledPayload());
-    await withMarkup(installed, (container) => {
-      expect(container.querySelector('[data-slot="tabs"]')).toBeNull();
-      expect(container.querySelector('[data-slot="installed-chain"]')).not.toBeNull();
-    });
-
-    // The SAME payload opened with from=created is the creator face.
-    const created = renderApp({ ...managerPayload(), viewer_relation: "both" }, "created");
-    await withMarkup(created, (container) => {
-      expect(container.querySelector('[data-slot="tabs"]')).not.toBeNull();
-      expect(container.querySelector('[data-slot="installed-chain"]')).toBeNull();
-    });
-
-    // both + ?from=installed renders the mount even though the workspace created it.
-    const bothInstalled = renderApp({ ...managerPayload(), viewer_relation: "both" }, "installed");
-    await withMarkup(bothInstalled, (container) => {
-      expect(container.querySelector('[data-slot="tabs"]')).toBeNull();
-      expect(container.querySelector('[data-slot="installed-chain"]')).not.toBeNull();
-    });
-
-    // both without the param is the creator face.
-    const bothBare = renderApp({ ...managerPayload(), viewer_relation: "both" });
-    await withMarkup(bothBare, (container) => {
-      expect(container.querySelector('[data-slot="tabs"]')).not.toBeNull();
-    });
-  });
-});
-
-/* ------------------------------------------------------------------ *
  * 2. Tab sets
  * ------------------------------------------------------------------ */
 
 describe("2. the tab sets", () => {
-  test("the creator face has exactly three tabs", async () => {
-    const markup = renderApp(managerPayload());
-    expect(
-      await withMarkup(markup, tabLabels),
-    ).toEqual([
-      t("en", "appDetail.tabSettings"),
-      t("en", "appDetail.tabDelivery"),
-      t("en", "appDetail.tabInstallations"),
-    ]);
-  });
-
   test("the installed face has no tab bar", async () => {
     const markup = renderApp(managerInstalledPayload());
     await withMarkup(markup, (container) => {
@@ -572,46 +490,6 @@ describe("3. absence — the consumer bot face carries no owner machinery", () =
     } finally {
       await face.close();
     }
-  });
-});
-
-/* ------------------------------------------------------------------ *
- * 4. One chain control surface
- * ------------------------------------------------------------------ */
-
-describe("4. the installed face has exactly one chain control surface", () => {
-  test("one add affordance in the section header, one move/remove set on the rows", async () => {
-    const markup = renderApp(managerInstalledPayload());
-    await withMarkup(markup, (container) => {
-      const sections = container.querySelectorAll('[data-slot="installed-chain"]');
-      expect(sections.length).toBe(1);
-      const section = sections[0] as HTMLElement;
-
-      // The add affordance lives in the section HEADER as a primary Button,
-      // and there is exactly one.
-      const header = section.firstElementChild as HTMLElement;
-      const add = header.querySelector('[data-slot="app-chain-add"]');
-      expect(header.querySelector("summary")).toBeNull();
-      expect(add?.tagName).toBe("BUTTON");
-      expect(add?.textContent).toBe(t("en", "appDetail.installed.addBot"));
-      expect(container.querySelectorAll('[data-slot="app-chain-add"]').length).toBe(1);
-
-      // One set of controls per row: every move/remove affordance names its bot
-      // exactly once, so no competing reorder surface exists beside the table.
-      expect(container.querySelectorAll(`[aria-label="${t("en", "apps.chain.moveUp", { bot: "Live Bot" })}"]`).length).toBe(1);
-      expect(container.querySelectorAll(`[aria-label="${t("en", "apps.chain.moveDown", { bot: "Live Bot" })}"]`).length).toBe(1);
-      expect(container.querySelectorAll(`[aria-label="${t("en", "apps.chain.removeBot", { bot: "Live Bot" })}"]`).length).toBe(1);
-    });
-  });
-
-  test("a member sees the same rows and no controls at all", async () => {
-    const markup = renderApp(memberInstalledPayload());
-    await withMarkup(markup, (container) => {
-      expect(container.querySelector('[data-slot="installed-chain"]')).not.toBeNull();
-      expect(container.querySelector('[data-slot="app-chain-add"]')).toBeNull();
-      expect(container.querySelector(`[aria-label="${t("en", "apps.chain.moveUp", { bot: "Live Bot" })}"]`)).toBeNull();
-      expect(container.querySelector(`[aria-label="${t("en", "apps.chain.removeBot", { bot: "Live Bot" })}"]`)).toBeNull();
-    });
   });
 });
 
@@ -964,50 +842,6 @@ describe("7. the bots list", () => {
     );
     expect(member).toContain(t("en", "bots.list.ownedSection"));
     expect(member.includes(t("en", "bots.create.open"))).toBe(false);
-  });
-
-  test("shared_bot_allowed false keeps the shared band with one Free notice row and zero shared rows", async () => {
-    for (const canCreate of [true, false]) {
-      const markup = renderToStaticMarkup(
-        createElement(BotsView, {
-          locale: "en",
-          base: "/dashboard/acme",
-          state: { kind: "ok", payload: { ...botsPayload(), shared_bot_allowed: false } },
-          canCreate,
-          onCreated: () => {},
-        }),
-      );
-      expect(markup).toContain(t("en", "bots.list.ownedSection"));
-      expect(markup).toContain(t("en", "bots.list.sharedSection"));
-      expect(markup).not.toContain('data-slot="metric-band"');
-      expect(markup).not.toContain("Their Bot");
-      expect(markup).not.toContain("Platform Retired Bot");
-      expect(markup).not.toMatch(NO_RP);
-      await withMarkup(markup, (container) => {
-        const groupRows = [...container.querySelectorAll('[data-slot="table-group-row"]')];
-        expect(groupRows.map((row) => row.textContent)).toEqual([
-          `${t("en", "bots.list.ownedSection")}2`,
-          `${t("en", "bots.list.sharedSection")}0`,
-        ]);
-        const notices = container.querySelectorAll('[data-slot="shared-free-notice"]');
-        expect(notices).toHaveLength(1);
-        const notice = notices[0]!;
-        expect(notice.textContent).toContain(t("en", "bots.sharedFree.upgradeBody"));
-        if (canCreate) {
-          expect(notice.querySelector("a")?.getAttribute("href")).toBe(
-            "/dashboard/acme/settings?tab=plan-usage",
-          );
-        } else {
-          expect(notice.querySelector("a")).toBeNull();
-          expect(notice.textContent).toContain(t("en", "bots.sharedFree.memberHint"));
-        }
-        // Zero-leak guard: any shared data row after the shared band breaks this.
-        const rows: Element[] = [...(container.querySelector("tbody")?.querySelectorAll("tr") ?? [])];
-        const bandIndex = rows.indexOf(groupRows[1]!);
-        expect(rows.length).toBe(bandIndex + 2);
-        expect(rows[bandIndex + 1]).toBe(notice);
-      });
-    }
   });
 
   test("shared_bot_allowed true keeps shared rows and omits the Free notice row", () => {

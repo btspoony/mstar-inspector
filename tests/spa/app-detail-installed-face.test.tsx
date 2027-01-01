@@ -236,6 +236,8 @@ describe("face selection — the served relation is the authority", () => {
     expect(appDetailFace("both", "created")).toBe("creator");
     expect(appDetailFace("installed", null)).toBe("installed");
     expect(appDetailFace("created", null)).toBe("creator");
+    expect(appDetailFace("installed", "created")).toBe("installed");
+    expect(appDetailFace("created", "installed")).toBe("creator");
   });
 
   /**
@@ -384,6 +386,7 @@ describe("installed face — manager", () => {
       const add = header.querySelector('[data-slot="app-chain-add"]');
       expect(add?.tagName).toBe("BUTTON");
       expect(add?.textContent).toBe(t("en", "appDetail.installed.addBot"));
+      expect(container.querySelectorAll('[data-slot="app-chain-add"]')).toHaveLength(1);
       // The accessible controls, counted: exactly one move/remove affordance
       // per bot per action — any duplicated reorder surface would double them.
       const controls = (verb: string) =>
@@ -708,6 +711,13 @@ describe("installed face — the from param only chooses between two faces", () 
     await withMarkup(markup, (container) => {
       expect(container.querySelector('[data-slot="tabs-list"]')).not.toBeNull();
       expect(container.querySelector('[data-slot="installed-chain"]')).toBeNull();
+    });
+  });
+
+  test("a both-relation App opened with no from renders the creator face (tab bar)", async () => {
+    const markup = renderFace({ ...managerPayload(), viewer_relation: "both" });
+    await withMarkup(markup, (container) => {
+      expect(container.querySelector('[data-slot="tabs-list"]')).not.toBeNull();
     });
   });
 });

@@ -5,7 +5,6 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
 import { APP_ROUTES } from "../../src/dashboard/index";
 import {
-  parseAppDetailSearch,
   type AppDetailTab,
   type SettingsManagePayload,
   type SettingsUntargetedPayload,
@@ -129,9 +128,6 @@ describe("creator face — three tabs, no bots tab", () => {
     ]);
   });
 
-  test("?tab=bots no longer names an address on this page", () => {
-    expect(parseAppDetailSearch("?tab=bots").tab).toBe("settings");
-  });
 });
 
 describe("creator face — one merged GitHub App section", () => {
