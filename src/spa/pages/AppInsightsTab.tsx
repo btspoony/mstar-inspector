@@ -222,7 +222,7 @@ export function AppInsightsTab({
             className={
               isTargetScope
                 ? "flex max-w-full flex-wrap items-center gap-0.5 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
-                : cn(tabsListVariants({ variant: "line" }), "group/tabs max-w-full flex-wrap overflow-x-auto border-b-0")
+                : cn(tabsListVariants({ variant: "line" }), "group/tabs max-w-full flex-nowrap overflow-x-auto border-b-0")
             }
           >
           {INSIGHTS_SECTIONS.map((section, index) => {
@@ -261,7 +261,7 @@ export function AppInsightsTab({
                           ? "bg-(--surface-raised) font-semibold text-(--text-primary)"
                           : "text-(--text-muted) hover:text-(--text-primary)",
                       )
-                    : cn(tabsTriggerClasses)
+                    : cn(tabsTriggerClasses, "shrink-0 whitespace-nowrap")
                 }
               >
                 {t(locale, `insights.section.${section}`)}
@@ -1297,6 +1297,7 @@ export function QualityMetricsSection({
   const showRepo = scope?.kind === "workspace" && repo === "";
   const reasons = topUnverifiableReasons(metrics.unverifiable_by_reason, 20);
   const allReasons = topUnverifiableReasons(metrics.unverifiable_by_reason, Number.MAX_SAFE_INTEGER);
+  const reasonTotal = allReasons.reduce((sum, row) => sum + row.count, 0);
   const recheckTotal =
     metrics.verified_fix_count + metrics.non_fix_dismissal_count + metrics.unverifiable_count;
   const recheckRate = recheckTotal === 0 ? null : metrics.verified_fix_count / recheckTotal;
@@ -1507,17 +1508,27 @@ export function QualityMetricsSection({
             <p className="text-xs text-(--text-muted)">{t(locale, "insights.quality.noUnverifiable")}</p>
           ) : (
             <>
-              <div>
-                {allReasons.map((row) => (
-                  <div
-                    key={row.reason}
-                    data-slot="unverifiable-reason-row"
-                    className="flex items-center justify-between gap-2 border-b border-(--border-subtle) py-2 text-xs last:border-b-0"
-                  >
-                    <span className="text-(--text-muted)">{formatUnverifiableReason(locale, row.reason)}</span>
-                    <span className="font-mono tabular-nums text-(--text-secondary)">{row.count}</span>
-                  </div>
-                ))}
+              <div className="flex flex-col gap-2.5">
+                {allReasons.map((row) => {
+                  const pct = reasonTotal === 0 ? 0 : Math.round((row.count / reasonTotal) * 100);
+                  return (
+                    <div key={row.reason} data-slot="unverifiable-reason-row">
+                      <div className="flex items-baseline justify-between gap-2 text-xs">
+                        <span className="text-(--text-secondary)">
+                          {formatUnverifiableReason(locale, row.reason)}
+                        </span>
+                        <span className="font-mono tabular-nums text-(--text-muted)">{pct}%</span>
+                      </div>
+                      <span className="mt-1 block h-2 overflow-hidden rounded-(--radius-pill) bg-(--surface-recessed)">
+                        <span
+                          data-slot="unverifiable-reason-bar"
+                          className="block h-full rounded-(--radius-pill) bg-(--tone-warn-fg) opacity-80"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
               <p className="mt-2 text-xs text-(--text-muted)">
                 {t(locale, "insights.quality.topReasons", { reasons: topReasonsLine })}
