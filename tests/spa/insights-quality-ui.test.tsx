@@ -171,6 +171,10 @@ describe("QualityMetricsSection static render", () => {
           const delta = card.querySelector('[data-slot="kpi-delta"]');
           expect(delta?.textContent).toBe("+0");
           expect(delta?.getAttribute("class") ?? "").toContain("text-(--text-muted)");
+          const deltaBaseline = card.querySelector('[data-slot="kpi-delta-baseline"]');
+          expect(deltaBaseline?.textContent).toBe(locale === "zh_CN" ? "较上一期" : "vs previous");
+          expect(deltaBaseline?.getAttribute("class") ?? "").toContain("text-(--text-muted)");
+          expect(deltaBaseline?.previousElementSibling).toBe(delta ?? undefined);
         }
         expect(kpis[0]?.textContent).toContain(t(locale, "insights.quality.addressedRate"));
         expect(kpis[0]?.textContent).toContain("60.0%");

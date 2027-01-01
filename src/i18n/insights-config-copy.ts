@@ -71,7 +71,7 @@ const zhCopy: CopyShape<typeof enCopy> = {
     },
     kpi: {
       zeroDelta: "+0",
-      vsPrev: "较上一周期",
+      vsPrev: "较上一期",
     },
     quality: {
       action: "操作",

@@ -500,13 +500,21 @@ function KpiCard({
       >
         {value}
       </span>
-      <span
-        data-slot="kpi-delta"
-        title={tc(locale, "insights.kpi.vsPrev")}
-        className={cn(KPI_META_CLASS, "mt-0.5 tabular-nums")}
-      >
-        {tc(locale, "insights.kpi.zeroDelta")}
-      </span>
+      <div className="mt-0.5 flex flex-wrap items-center justify-center gap-1">
+        <span
+          data-slot="kpi-delta"
+          title={tc(locale, "insights.kpi.vsPrev")}
+          className={cn(KPI_META_CLASS, "tabular-nums")}
+        >
+          {tc(locale, "insights.kpi.zeroDelta")}
+        </span>
+        <span
+          data-slot="kpi-delta-baseline"
+          className={cn(KPI_META_CLASS, "text-(--text-muted)")}
+        >
+          {tc(locale, "insights.kpi.vsPrev")}
+        </span>
+      </div>
     </div>
   );
 }

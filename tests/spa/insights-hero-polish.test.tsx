@@ -201,6 +201,10 @@ describe("AC-6 Quality Insights hero polish", () => {
         expect(delta?.textContent).toBe("+0");
         expect(delta?.getAttribute("class") ?? "").toContain("text-(--text-muted)");
         expect(delta?.getAttribute("class") ?? "").not.toMatch(/tone-(?:success|danger)-fg/);
+        const deltaBaseline = cell.querySelector('[data-slot="kpi-delta-baseline"]');
+        expect(deltaBaseline?.textContent).toBe("vs previous");
+        expect(deltaBaseline?.getAttribute("class") ?? "").toContain("text-(--text-muted)");
+        expect(deltaBaseline?.previousElementSibling).toBe(delta ?? undefined);
       }
       const text = container.textContent ?? "";
       expect(text).not.toContain("Window total:");
