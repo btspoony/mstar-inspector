@@ -50,7 +50,8 @@ describe("dashboard shell accessibility", () => {
       expect(groupLabels).toEqual(["Review", "Configure"]);
 
       const header = win.document.querySelector("header");
-      expect(header?.className).toContain("h-12");
+      expect(header?.className).toContain("h-13");
+      expect(header?.className).toContain("md:h-14");
       expect(header?.className).toContain("bg-(--surface-shell)");
       expect(header?.className).toContain("border-(--border-subtle)");
       const switcherTrigger = header?.querySelector('[data-slot="dropdown-menu-trigger"]');

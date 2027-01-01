@@ -188,10 +188,11 @@ const breadcrumbOf = (shell: MountedShell): Element | null =>
   shell.container.querySelector('[data-slot="topbar-breadcrumb"]');
 
 describe("Atelier topbar and grouped sidebar", () => {
-  test("44px header, WorkspaceSwitcher accessible name without aria-label override, groups, and queue breadcrumb", async () => {
+  test("compact 52px mobile / 56px desktop header, WorkspaceSwitcher accessible name without aria-label override, groups, and queue breadcrumb", async () => {
     const shell = await mountShell({ url: "http://localhost/dashboard/acme/prs" });
     const header = shell.container.querySelector("header");
-    expect(header?.className).toContain("h-12");
+    expect(header?.className).toContain("h-13");
+    expect(header?.className).toContain("md:h-14");
     const trigger = header?.querySelector('[data-slot="dropdown-menu-trigger"]');
     expect(trigger).not.toBeNull();
     expect(trigger?.getAttribute("aria-label")).toBeNull();

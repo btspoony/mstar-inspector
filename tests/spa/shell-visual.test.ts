@@ -138,10 +138,15 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(sidebar).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
-  test("active nav carries a 2px Dawn Brass left bar on brand tokens without touching hover /40 or motion rules", () => {
-    expect(sidebar).toContain("data-[active=true]:before:w-0.5");
-    expect(sidebar).toContain("data-[active=true]:before:bg-(--brand-mark-gold)");
-    expect(sidebar).not.toContain("data-[active=true]:before:bg-(--tone-accent-fg)");
+  test("active nav rides the orbit-notch fused tab hooks instead of the retired vertical gold bar", () => {
+    expect(sidebar).toContain("orbit-sidebar");
+    expect(sidebar).toContain("orbit-sidebar-collapsed");
+    expect(sidebar).toContain("orbit-nav-item");
+    expect(sidebar).not.toContain("before:w-0.5");
+    const goldBeforeLines = sidebar
+      .split("\n")
+      .filter((line) => line.includes("before:") && line.includes("brand-mark-gold"));
+    expect(goldBeforeLines).toEqual([]);
   });
 
   test("desktop sidebar collapse state switches width and label visibility on the motion-token clock", () => {
@@ -193,10 +198,11 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(withCount).toContain("justify-center");
     expect(renderCollapsed(0)).not.toContain("data-slot=\"nav-reviewing-count\"");
   });
-  test("navbar is a 48px quiet shell bar on hairline and shell surface tokens, zero raw hex", () => {
+  test("navbar is a compact 52px mobile / 56px desktop shell bar on hairline and shell surface tokens, zero raw hex", () => {
     const headerTag = layout.match(/<header[^>]*>/)?.[0] ?? "";
-    expect(headerTag).toContain("h-12");
-    expect(headerTag).not.toContain("h-14");
+    expect(headerTag).toContain("h-13");
+    expect(headerTag).toContain("md:h-14");
+    expect(headerTag).not.toContain("h-12");
     expect(headerTag).toContain("bg-(--surface-shell)");
     expect(headerTag).toContain("border-b border-(--border-subtle)");
     expect(layout).toMatch(/<header[^>]*bg-\(--[a-z0-9-]+\)/);
