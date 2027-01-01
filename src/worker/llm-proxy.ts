@@ -1,15 +1,3 @@
-/**
- * why: Worker/DO side of the zero-key LLM proxy. The review container holds
- * only a capability token; this handler verifies the frozen declaration
- * (digest, expiry, call budget, provider/model/endpoint allowlist, DO and D1
- * revocation), swaps in the App's real upstream key and forwards the request
- * with redirects disabled. Pre-first-byte failures rotate through the App's
- * key pool with per-key cooldown, deadline reserve and retry budgets; 2xx
- * bodies stream through unbuffered (SSE frames are scrubbed per complete
- * frame); non-2xx error bodies are bounded and scrubbed before they leave the
- * Worker.
- */
-
 import type {
   D1Database,
   DurableObjectNamespace,
@@ -197,7 +185,6 @@ async function readBoundedBody(
     try {
       await reader.cancel();
     } catch {
-      // The original read error (if any) is the one that must surface.
     }
   }
   const out = new Uint8Array(total);
@@ -209,7 +196,6 @@ async function readBoundedBody(
   return out;
 }
 
-/** The raw key plus the form a JSON string literal would carry. */
 function exactSecretForms(realKey: string): string[] {
   const forms = [realKey];
   const escaped = JSON.stringify(realKey).slice(1, -1);
@@ -270,7 +256,6 @@ function isSseErrorFrame(text: string): boolean {
   }
 }
 
-/** Exact key scrubbing for every frame; error frames also scrub secret shapes. */
 function scrubSseFrame(text: string, forms: readonly string[]): string {
   const exact = redactExactSecrets(text, forms);
   return isSseErrorFrame(text) ? redactSecretShapes(exact) : exact;
@@ -301,10 +286,6 @@ function findFormAt(buf: Uint8Array, index: number, forms: readonly Uint8Array[]
   return 0;
 }
 
-/**
- * Streaming-safe exact-secret scrub: keeps at most (longest form - 1) bytes of
- * carry-over so a secret split across chunks is still replaced.
- */
 function scrubChunkBytes(
   state: ChunkScrubState,
   chunk: Uint8Array,
@@ -394,7 +375,6 @@ async function cancelReader(reader: ByteReader): Promise<void> {
   try {
     await reader.cancel();
   } catch {
-    // The upstream is already gone or errored; cancellation is best effort.
   }
 }
 
@@ -402,12 +382,9 @@ type FirstByteOptions = {
   forms: readonly string[];
   isSse: boolean;
   maxFrameBytes: number;
-  /** Scrub non-SSE chunks with bounded carry-over (alias mode); legacy forwards raw. */
   scrubChunks?: boolean;
   onPostFirstByteError: (reason: "post_first_byte") => Promise<void>;
-  /** Best-effort usage capture: each complete SSE frame, or the first non-SSE chunk. */
   onResponseText?: (text: string) => void;
-  /** Called once when the forwarded stream closes or is cancelled. */
   onStreamClosed?: () => Promise<void> | void;
 };
 
@@ -415,13 +392,6 @@ type FirstByteResult =
   | { ok: true; body: ReadableStream<Uint8Array> }
   | { ok: false; reason: "connect_reset" | "scrub_failed"; timeout: boolean };
 
-/**
- * Wait for the first forwardable byte (a complete SSE frame, or the first
- * non-SSE chunk) before committing the 2xx response. A pre-first-byte drop is
- * reported so the caller can rotate to the next key; any later read error,
- * scrub failure or oversized SSE frame errors the downstream stream without
- * releasing unscrubbed bytes.
- */
 async function createFirstByteStream(
   body: ReadableStream<Uint8Array> | null,
   opts: FirstByteOptions,
@@ -721,11 +691,6 @@ type ProxyCallLedgerRow = {
 
 const USAGE_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
-/**
- * Keep only validated numeric token-usage fields (finite, non-negative) and
- * nested usage-like maps; every string/array/other value is dropped so an
- * upstream can never smuggle arbitrary text into the ledger.
- */
 function sanitizeTokenUsage(value: unknown, depth: number): Record<string, unknown> | undefined {
   if (value === null || typeof value !== "object" || Array.isArray(value) || depth > 4) {
     return undefined;
@@ -751,7 +716,6 @@ function sanitizeTokenUsage(value: unknown, depth: number): Record<string, unkno
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** Best-effort, unbuffered usage extraction from a complete SSE frame or JSON chunk. */
 function extractUsageJson(text: string, forms: readonly string[]): string | null {
   const parse = (raw: string): string | null => {
     const trimmed = raw.trim();
@@ -826,7 +790,6 @@ async function insertProxyCallLedger(
         "llm proxy call ledger write failed",
       );
     } catch {
-      // Diagnostic only: a ledger failure never changes the proxy response.
     }
   }
 }
@@ -879,7 +842,6 @@ async function ensureSegmentCharged(
         "llm proxy segment billing failed",
       );
     } catch {
-      // Diagnostic only: a log failure never changes the proxy response.
     }
   };
   try {
@@ -977,7 +939,6 @@ function logProxyFailure(
   try {
     deps.log?.({ event, code: event, ...fields }, `llm proxy ${event}`);
   } catch {
-    // Diagnostic only: never change the response path.
   }
 }
 
@@ -1021,7 +982,6 @@ async function emitProxyKeyAttempt(
       await appendAttemptEvents(deps.db as unknown as D1Like, [event]);
     }
   } catch {
-    // Best-effort telemetry: a write failure never changes the proxy response.
   }
 }
 
@@ -1226,8 +1186,6 @@ export async function handleLlmProxyRequest(
       return charged.ok ? null : refuse(charged.status, charged.code);
     };
   } else {
-    // Multi-lane providers share one id across catalog protocols; select the
-    // lane whose frozen endpoint matches the request pathname.
     const lanes = record.providers.filter((entry) => entry.id === providerId);
     const provider = lanes.find((entry) => endpointMatches(entry, suffixPath));
     const check = validateCapabilityRequest(record, requestStartedMs, 0, {
@@ -1489,10 +1447,7 @@ export async function handleLlmProxyRequest(
     ) {
       headers.set("x-opencode-session", `mstar-${record.attemptId}`);
     }
-    // Alias mode scrubs non-SSE 2xx bodies, so ask for an unencoded response.
     if (aliasRecord !== undefined) headers.set("accept-encoding", "identity");
-    // The timer bounds only fetch -> first forwardable byte; it is cleared on
-    // every exit so a committed 2xx stream can run until the capability expires.
     const controller = new AbortController();
     const timer = setTimeout(
       () => controller.abort(),
@@ -1566,7 +1521,6 @@ export async function handleLlmProxyRequest(
           try {
             await upstream.body?.cancel();
           } catch {
-            // The upstream body is abandoned; cancellation is best effort.
           }
           await emitAttempt({
             key_id: entry.keyId,
@@ -1776,7 +1730,6 @@ export async function handleLlmProxyRequest(
       continue;
     }
 
-    // Non-retryable status (400, other 4xx, 3xx): never rotate keys.
     try {
       const bytes = await readBoundedBody(upstream.body, MAX_ERROR_BODY_BYTES);
       clearTimeout(timer);
