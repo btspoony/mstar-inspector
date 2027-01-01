@@ -484,7 +484,6 @@ describe("Atelier topbar and grouped sidebar", () => {
       children: (boot) => createElement(WorkspaceSettingsPage, { boot }),
     });
 
-    const breadcrumbText = () => breadcrumbOf(shell)?.textContent ?? "";
     expect(breadcrumbOf(shell)).toBeNull();
 
     const tabs = () => [...shell.container.querySelectorAll('[role="tab"]')];

@@ -1031,7 +1031,7 @@ describe("AC-4 PR Queue hero polish", () => {
   });
 
   test("hideRepoFilter omits the repository combobox and hides closed magnifier icon", async () => {
-    const { container, win, unmount } = await mountView(
+    const { container, unmount } = await mountView(
       createElement(PrQueueStream, renderStreamProps({ hideRepoFilter: true })),
     );
     try {
