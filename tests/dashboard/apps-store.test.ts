@@ -1282,7 +1282,6 @@ describe("installation claim", () => {
       authoritative: true,
     });
 
-    // The account fills in, the removal stamp stands, and nothing is bound.
     expect(
       db.raw
         .query("SELECT account_login, removed_at, bound_workspace_id FROM github_app_installations WHERE installation_id = 706")
@@ -2472,7 +2471,6 @@ describe("the platform App is read once per resolution (contract § 7.2)", () =>
       db.raw.query("SELECT scope, shared_at, deleted_at FROM github_apps WHERE id = 'app-platform'").get(),
     ).toEqual({ scope: "owned", shared_at: null, deleted_at: null });
 
-    // One platform statement, and both faces describe the captured SHARED row.
     expect(reads()).toBe(1);
     expect(resolved.platform?.app.id).toBe("app-platform");
     expect(resolved.platform?.app.slug).toBe("mstar-inspector");
@@ -2682,7 +2680,6 @@ describe("delete guard: a workspace keeps one App, the official default stays", 
 
     const before = totalChanges(db);
     expect(await createReviewBotsStore(db).softDeleteApp("app-earlier")).toEqual({ outcome: "not_found" });
-    // Not one row moves: a repeat delete is no cleanup pass.
     expect(totalChanges(db)).toBe(before);
     expect(
       db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-earlier'").get(),
@@ -2691,7 +2688,6 @@ describe("delete guard: a workspace keeps one App, the official default stays", 
       db.raw.query("SELECT deleted_at FROM review_targets WHERE app_id = 'app-earlier'").get(),
     ).toEqual({ deleted_at: null });
     expect(storedDefaultApp(db, WS)).toBe("app-earlier");
-    // The keeper and its own rows are untouched.
     expect(db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-keeper'").get()).toEqual({
       deleted_at: null,
     });
@@ -3088,7 +3084,6 @@ describe("the retired claim table is runtime-unused", () => {
     expect(
       db.raw.query("SELECT bound_workspace_id FROM github_app_installations").all(),
     ).toEqual([{ bound_workspace_id: OWNER }]);
-    // The bind read no claim and wrote none.
     expect(claims(db)).toBe(1);
   });
 
@@ -3110,9 +3105,7 @@ describe("the retired claim table is runtime-unused", () => {
       )
       .run(OTHER, otherActor);
 
-    // The workspace's attached installation admits its live target's repo.
     expect(await store.canUseRepo("app-repo", OTHER, { id: 11, owner: "acme", name: "repo-11" }, INSTALL)).toBe(true);
-    // Another repository of the same workspace has no live target: refused.
     expect(await store.canUseRepo("app-repo", OTHER, { id: 12, owner: "acme", name: "other" }, INSTALL)).toBe(false);
     // Another workspace's target is not this workspace's admission.
     expect(await store.canUseRepo("app-repo", OWNER, { id: 11, owner: "acme", name: "repo-11" }, INSTALL)).toBe(false);
@@ -3141,10 +3134,8 @@ describe("the retired claim table is runtime-unused", () => {
       )
       .run(OTHER, otherActor);
 
-    // A named repo-id delivery and a null-id delivery both match the name-only row.
     expect(await store.canUseRepo("app-repo", OTHER, { id: 500, owner: "acme", name: "widgets" }, INSTALL)).toBe(true);
     expect(await store.canUseRepo("app-repo", OTHER, { id: null, owner: "Acme", name: "WIDGETS" }, INSTALL)).toBe(true);
-    // Names that match no row are refused.
     expect(await store.canUseRepo("app-repo", OTHER, { id: 502, owner: "acme", name: "gadgets" }, INSTALL)).toBe(false);
 
     // The all-null placeholder is nobody's added repository: a bare attachment
@@ -3380,7 +3371,6 @@ describe("installation facts (attach, read, sweep)", () => {
     expect(chain(db, CONSUMER)).toEqual([{ position: 1, bot_id: "app-facts" }]);
     expect(counts(db)).toEqual({ claims: 0, targets: 0 });
 
-    // A replay is a fixed point: one fact, one state, one chain.
     expect(
       await store.attachInstallations({
         appId: "app-facts",

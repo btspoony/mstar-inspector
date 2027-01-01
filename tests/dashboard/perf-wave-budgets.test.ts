@@ -187,7 +187,6 @@ describe("Task 4 D1 wave and statement budgets", () => {
       expect(predicate).toMatch(/\b(workspace_id|app_id|scope)\b/i);
     }
 
-    // Must not execute duplicate quota_profiles lookups in the same request.
     const quotaProfileLookups = allSqls.filter((sql) => /FROM\s+quota_profiles/i.test(sql));
     expect(quotaProfileLookups.length).toBeLessThanOrEqual(1);
   });
@@ -634,7 +633,6 @@ describe("Task 4 D1 wave and statement budgets", () => {
     expect(maxConcurrent).toBeLessThanOrEqual(6);
     expect(totalGitHubListingCalls).toBe(6);
 
-    // Zero getInstallationBinding D1 queries during the walk
     const allSqls = events.flatMap((e) => e.sqls);
     expect(allSqls.some((sql) => /FROM\s+github_app_installations\s+i.*WHERE\s+i\.app_id\s*=\s*\?\s*AND\s+i\.installation_id\s*=\s*\?/i.test(sql))).toBe(false);
 

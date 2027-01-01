@@ -482,7 +482,6 @@ describe("GET /setup/{appId}", () => {
     expect(html).toContain(t("en", "settings.setupAttachAction"));
     // A secret-less App binds installation-wide: the page says so.
     expect(html).toContain("binds as a whole to the account");
-    // No repository preview, claim table, claim CTA or result copy.
     expect(html).not.toContain('class="repo"');
     expect(html).not.toContain("data-slot=\"claim");
     expect(html).not.toContain("Claim");

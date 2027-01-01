@@ -752,7 +752,6 @@ describe("delivery resolution (select, then bind)", () => {
     expect(await store.bindRepoIdentity("bot-bind-guard", candidate!, repo, 91)).toBeNull();
     expect((targetRow(db, "t-bind-legacy") as { repo_id: number | null }).repo_id).toBeNull();
 
-    // With the installation live again, the same binding goes through.
     db.raw.prepare("UPDATE github_app_installations SET removed_at = NULL WHERE installation_id = 91").run();
     const bound = await store.bindRepoIdentity("bot-bind-guard", candidate!, repo, 91);
     expect(bound?.repo_id).toBe(9801);
@@ -1618,7 +1617,6 @@ describe("create revives a removed target", () => {
       )
       .run(targetId);
     const store = createTargetsStore(db);
-    // Removed: the target is gone from every list, so its history reads as none.
     expect(await store.listLiveWithApp(WS)).toEqual([]);
 
     const result = await store.create(input("bot-history", 9850));

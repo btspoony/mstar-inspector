@@ -9,7 +9,6 @@ import { readWorkflowInput } from "../../src/store/review-input-store";
  */
 export type FakeReviewInputBucket = {
   bucket: R2Bucket;
-  /** Every object this bucket holds, by key. */
   objects: Map<string, { bytes: Uint8Array; uploaded: Date }>;
   /** Write/replace an object directly, as a previous writer (or a corrupt one) left it. */
   seed(key: string, text: string, uploaded?: Date): void;
