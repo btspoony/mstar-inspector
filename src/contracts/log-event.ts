@@ -29,16 +29,6 @@ export const ATTEMPT_EVENT_SOURCES = Object.freeze([
 ] as const);
 export type AttemptEventSource = (typeof ATTEMPT_EVENT_SOURCES)[number];
 
-/**
- * The catalog's 55 unique names. `side_store_fault`, `consumer_settings_degraded`
- * and `check_update_finished` have more than one `source`; the emit point picks
- * it, the name is stored once.
- *
- * `workflow_pre_return_checkpoint` and `workflow_platform_boundary_failed` are
- * the paid step's own boundary record: the callback states what it last did and
- * whether a durable result exists BEFORE returning, so a platform failure of a
- * completed step is never silent.
- */
 const ATTEMPT_EVENT_NAMES = Object.freeze([
   "webhook_enqueued",
   "webhook_delivery_refused",
@@ -179,10 +169,8 @@ const WORKFLOW_STEPS = Object.freeze([
   "cleanup",
 ] as const);
 
-/** What the paid callback proved about its durable result at the boundary. */
 const WORKFLOW_PERSISTED_STATES = Object.freeze(["persisted", "unknown"] as const);
 
-/** Whether the pre-return checkpoint itself reached the store. */
 const WORKFLOW_CHECKPOINT_STATES = Object.freeze(["recorded", "refused"] as const);
 
 /** Closed reason set for `proxy_key_attempt.reason`; an off-vocabulary value refuses the event. */
@@ -204,13 +192,6 @@ export const PROXY_KEY_ATTEMPT_REASONS = Object.freeze([
 ] as const);
 export type ProxyKeyAttemptReason = (typeof PROXY_KEY_ATTEMPT_REASONS)[number];
 
-/**
- * The closed `data` enums of the catalog. A present value outside its set
- * refuses the whole event; an absent or `null` value is the caller's "not
- * applicable". Conditional cross-field rules (a `workflow_settlement_path`
- * reason only on `stop_unrecorded`, a `reconcile_publication_finished` outcome
- * pair per lane) stay the emit point's contract: the set below is the union.
- */
 const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, readonly string[]>>> = {
   consumer_delivery_finished: {
     kind: ["ok", "routed", "guard-held", "paused", "degraded", "superseded", "budget-exhausted", "unknown"],
@@ -248,9 +229,6 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
   workflow_settlement_unobserved: {
     step: WORKFLOW_STEPS,
     class: ["failure", "unknown", "moved-head", "container-lost", "config-unresolved", "budget"],
-    // The launch fence as the settlement saw it: `absent` (no row at all) is a
-    // state the incomplete lane selects, `abandoned` is cleanup's, and
-    // `unreadable` names a fence nothing could decode.
     launch: ["persisted", "unpayable", "payable", "unreadable", "absent", "abandoned"],
     disposition: ["owed"],
     owner: [
@@ -262,9 +240,6 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
       "adoption-lane",
       "unobserved",
     ],
-    // Why a delivered publication is not a concluded settlement: proof or the
-    // lifecycle apply is owed to the publication lane, or the Check obligation
-    // is the reconciler's.
     discharge: ["not-dispatchable", "recovery-held", "proof-owed", "apply-owed", "check-owed"],
   },
   workflow_review_classified: {
@@ -289,7 +264,6 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
   },
   workflow_settlement_finished: { kind: ["ok", "unknown", "budget-exhausted"] },
   workflow_successor_recorded: { outcome: ["enqueued", "owed", "none"] },
-  // Optional `key_ids: string[]` (ordered 16-hex) rides only on `accepted` events.
   workflow_credential_pool: { state: ["accepted", "dropped", "empty"] },
   proxy_key_attempt: { reason: PROXY_KEY_ATTEMPT_REASONS },
   workflow_input_capture: {
@@ -503,7 +477,6 @@ const INPUT_KEYS: ReadonlySet<string> = new Set([
 
 const MAX_DATA_DEPTH = 4;
 
-/** Optional non-negative safe-integer `data` fields per event; absent or null means not applicable. */
 const ATTEMPT_EVENT_DATA_INTEGERS: Partial<Record<AttemptEventName, readonly string[]>> = {
   webhook_enqueued: ["coordinator_generation"],
   proxy_key_attempt: [
@@ -516,22 +489,14 @@ const ATTEMPT_EVENT_DATA_INTEGERS: Partial<Record<AttemptEventName, readonly str
   ],
 };
 
-/** Present non-null scalar `data` fields whose whole value must match a pattern (16-hex key ids). */
 const ATTEMPT_EVENT_DATA_PATTERNS: Partial<Record<AttemptEventName, Record<string, RegExp>>> = {
   proxy_key_attempt: { key_id: /^[0-9a-f]{16}$/ },
 };
 
-/** Present non-null array `data` fields whose every item must match a pattern (16-hex key ids). */
 const ATTEMPT_EVENT_DATA_ARRAY_PATTERNS: Partial<Record<AttemptEventName, Record<string, RegExp>>> = {
   workflow_credential_pool: { key_ids: /^[0-9a-f]{16}$/ },
 };
 
-/**
- * `data` keys whose value is a validated SHA identity. Only a bare 40- or
- * 64-hex value under one of these keys skips the bare-hex secret shape; every
- * other shape, and every exact secret, still redacts (a malformed value keeps
- * the normal hex redaction).
- */
 const SHA_IDENTITY_KEYS: Readonly<Record<string, true>> = {
   head_sha: true,
   held_head_sha: true,
@@ -542,15 +507,9 @@ const SHA_IDENTITY_KEYS: Readonly<Record<string, true>> = {
   base_sha: true,
   merge_sha: true,
 };
-/**
- * `runner_result` is the one event whose documented `data.sha256` is the
- * worker's digest of the whole stdout result. Only that event's top-level
- * `sha256` key, and only a bare 64-hex value, skips the bare-hex shape.
- */
 const DIGEST_IDENTITY_KEYS: Readonly<Record<string, true>> = { sha256: true };
 const NO_DIGEST_IDENTITY_KEYS: Readonly<Record<string, true>> = Object.freeze({});
 
-/** Exact whole-value check: no regex tail match, no trailing newline/CR surfacing. */
 function isBareShaIdentity(value: string): boolean {
   if (value.length !== 40 && value.length !== 64) return false;
   for (let index = 0; index < value.length; index += 1) {
@@ -563,11 +522,6 @@ function isBareShaIdentity(value: string): boolean {
   return true;
 }
 
-/**
- * The key a generic data cut names its cut keys under. `sandbox_output` keeps
- * its catalog boolean `data.truncated` for the stream itself, so its cut-key
- * list rides beside it under this key instead of replacing the boolean.
- */
 const STREAM_TRUNCATED_KEYS = "truncated_keys";
 const DATA_TRUNCATED_KEYS = "truncated";
 
@@ -627,7 +581,6 @@ function jsonBytes(value: unknown): number {
   return encoder.encode(JSON.stringify(value) ?? "").length;
 }
 
-/** Cut at a UTF-8 byte bound without splitting a code point. */
 function cutToBytes(text: string, maxBytes: number): string {
   const bytes = encoder.encode(text);
   if (bytes.length <= maxBytes) return text;
@@ -654,8 +607,6 @@ function sanitizeValue(
   digestKeys: Readonly<Record<string, true>>,
 ): unknown {
   if (typeof value === "string") {
-    // Only a TOP-LEVEL scalar under an identity key skips the bare-hex shape:
-    // a nested string never inherits its parent's key.
     if (depth === 1 && digestKeys[key] === true && value.length === 64 && isBareShaIdentity(value)) {
       return redact(value, secrets, true);
     }
@@ -699,11 +650,6 @@ function sanitizeData(
   return { data, cut: [...cut] };
 }
 
-/**
- * The longest prefix of `value` whose SERIALIZED form keeps the whole `data`
- * object under `EVENT_DATA_MAX_BYTES`. Measuring the serialized object is what
- * keeps quotes, backslashes and newlines from defeating the byte budget.
- */
 function cutStringToFit(
   data: Record<string, unknown>,
   key: string,
@@ -724,7 +670,6 @@ function cutStringToFit(
   return cutToBytes(value, low);
 }
 
-/** Cut the heaviest top-level value once; the cut-key list is writer-owned and never cut. */
 function cutHeaviestValue(
   data: Record<string, unknown>,
   cut: ReadonlySet<string>,
@@ -751,12 +696,6 @@ function cutHeaviestValue(
   };
 }
 
-/**
- * Every `data` value over `EVENT_DATA_MAX_BYTES` is cut against its serialized
- * size and its key listed under `listKey`, so a cut is never silent. A key
- * dropped for depth or a value reduced to `null` is listed the same way.
- * `null` only when no cut can bring the object under the bound at all.
- */
 function boundData(
   input: Record<string, unknown>,
   initialCut: readonly string[],
@@ -822,8 +761,6 @@ export function buildAttemptEvent(
   }
   const secrets = input.secrets ?? [];
 
-  // The stream's own metadata is writer-owned: a cut content states `truncated`
-  // and the bytes actually kept, never a shorter chunk with stale metadata.
   let content: string | undefined;
   let streamPatch: Record<string, unknown> = {};
   if (input.event === "sandbox_output" && typeof input.content === "string") {
