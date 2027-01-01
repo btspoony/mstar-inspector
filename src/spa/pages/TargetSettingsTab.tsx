@@ -38,11 +38,6 @@ export type TargetPolicySettings = {
   review_drafts: boolean;
   review_enabled: boolean;
 };
-/**
- * `GET /:ref/api/targets/:targetId`. Named apart from `data.ts`'s
- * `TargetSettingsPayload`, which is the App-settings payload's manage/blocked
- * union — a different wire face with a colliding name.
- */
 const REVIEW_CONFIG_WIRE_KEYS = [
   "trigger_mode",
   "review_level",
@@ -62,6 +57,11 @@ const SETTING_RESTORE_KEYS: Record<RepositorySettingKey, readonly ReviewConfigWi
   drafts: ["review_drafts"],
   paused: ["review_enabled"],
 };
+/**
+ * `GET /:ref/api/targets/:targetId`. Named apart from `data.ts`'s
+ * `TargetSettingsPayload`, which is the App-settings payload's manage/blocked
+ * union — a different wire face with a colliding name.
+ */
 export type TargetPolicyPayload = {
   target: {
     target_id: string;

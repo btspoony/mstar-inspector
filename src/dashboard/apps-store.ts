@@ -140,9 +140,9 @@ export type CreateAppInput = {
   privateKeyEnc: string;
   webhookSecretEnc: string;
   /**
-   * The manifest conversion's OAuth pair (migration 0130). Omitted by every
-   * other creator (`AppCreated` fixtures and the org-admin path) — an App
-   * without them reads NULL and is filled in later by its creator.
+   * The manifest conversion's OAuth pair (migration 0130). Omitted by test
+   * fixtures — an App without them reads NULL and is filled in later by its
+   * creator. See docs/specs/feature/bot-scope-and-claiming.md.
    */
   clientId?: string | null;
   clientSecretEnc?: string | null;
@@ -2672,11 +2672,13 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     /**
-     * Legacy name-only targets another live workspace holds on this App, keyed
-     * lower-case `owner/name`. They name no repository id, so the walk must
+     * Legacy name-only targets another workspace holds on this App (its
+     * non-deleted rows, including a retired workspace's), keyed lower-case
+     * `owner/name`. They name no repository id, so the walk must
      * match them against the walked row's canonical identity (case-insensitively)
      * — otherwise a foreign legacy target would reappear as available and a
-     * submit would race another workspace's row.
+     * submit would race another workspace's row. See
+     * docs/specs/feature/bot-scope-and-claiming.md.
      */
     async listTakenRepoNames(appId: string, workspaceId: string): Promise<Set<string>> {
       const res = await db
@@ -4984,8 +4986,9 @@ export async function readStoredDefaultApp(
 
 /**
  * The platform App row — the official workspace's STORED default App while it
- * is live, `shared` and active. THE platform resolution: one statement, so the
- * answer cannot be half-true, and every reader goes through this function.
+ * is live, `shared` and active. THE platform resolution: one statement over
+ * `PLATFORM_APP_SQL`, shared by this reader and `platformAppStatement`, so the
+ * answer cannot be half-true. See docs/specs/feature/bot-scope-and-claiming.md.
  */
 async function platformAppRow(db: AppsStoreD1): Promise<GithubAppRow | null> {
   return db.prepare(PLATFORM_APP_SQL).first<GithubAppRow>();

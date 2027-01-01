@@ -254,13 +254,13 @@ export function verdictTone(verdict: string): ActivityTone {
   return VERDICT_TONES[normalized] ?? "neutral";
 }
 
+const SYNTHETIC_BOT_PREFIX = /^b\d+-/;
+
 /**
  * `model · provider`, the separator dropped when the payload records no
  * provider. Takes the attribution fields alone: the paged rows and the head's
  * newest review share them, and nothing else here.
  */
-const SYNTHETIC_BOT_PREFIX = /^b\d+-/;
-
 export function reviewAttribution(
   locale: Locale,
   review: { model: string; provider: string },
