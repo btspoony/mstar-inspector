@@ -1,3 +1,5 @@
+import type { AdminDictionary } from "./admin/en";
+
 /**
  * English dictionary — the i18n source of truth.
  *
@@ -18,8 +20,6 @@
  *   - Manifest copy deliberately carries no deployment-level review switch
  *     copy (per-App pause is the only switch).
  */
-import type { AdminDictionary } from "./admin/en";
-
 export const en = {
   nav: {
     brand: "Morning Star Inspector",

@@ -214,7 +214,6 @@ export const RECHECK_ASSIGNMENT_MAX_BYTES = 65_536;
 /** The ask's fixed prose; the document gets what the budget leaves. */
 export const RECHECK_ASSIGNMENT_PROSE_BYTES = utf8Bytes(assignmentText(""));
 
-/** How a round can be asked: the fitted input, or the bytes its target core needs. */
 type RecheckAssignmentFit =
   | { ok: true; input: RecheckInput; omittedSlices: number }
   | { ok: false; requiredBytes: number };
@@ -552,7 +551,6 @@ function addressedProofError(
   return null;
 }
 
-/** The body-free half of evidence validation: shape, closed kind and bounds. */
 function evidenceStructureError(
   evidence: Record<string, unknown>,
   where: string,
@@ -633,7 +631,6 @@ function rowContentError(
   result: Record<string, unknown>,
   rowId: string,
   where: string,
-  /** Present only when the caller holds the full input bodies. */
   slices: ReadonlyMap<string, EvidenceSlice> | null,
   targets: RecheckTarget[] | null,
 ): string | null {
@@ -703,17 +700,6 @@ function rowContentError(
   return null;
 }
 
-/**
- * Recheck document validation (spec §7.3). Document-level distrust — wrong
- * schema, stale HEAD, non-array or oversized results — fails closed as a
- * whole. A row-level fault drops that one row into `rejected` and the
- * surviving rows form `doc.results`, so one imprecise citation cannot discard
- * the rest of the report. Row identity is row-level and decided before any
- * other row-level check: a foreign or duplicate rowId drops that row alone
- * (the first occurrence of a duplicate keeps its normal checks).
- * Omitted selected rows becoming unverifiable is the consumer's
- * reconciliation job, not this validator's.
- */
 type RecheckGateInput = {
   headSha: string;
   rowIds: ReadonlySet<string>;

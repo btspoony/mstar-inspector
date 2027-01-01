@@ -71,7 +71,6 @@ export type UpgradeVerifyContext = { runStartedAt: string | null };
 /** The state machine's states; the table's CHECK is the runtime authority. */
 type DataUpgradeStatus = "pending" | "running" | "verifying" | "completed" | "failed";
 
-/** One upgrade's row, as the console states it. */
 type DataUpgradeState = {
   id: string;
   status: DataUpgradeStatus;
@@ -184,7 +183,6 @@ async function readDataUpgradeState(db: DashboardD1, id: string): Promise<DataUp
   return row === null ? pendingState(id) : stateFromRow(row);
 }
 
-/** One console row: the item's declaration, its state and its preflight counts. */
 type DataUpgradeListing = {
   id: string;
   title: string;

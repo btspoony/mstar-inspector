@@ -1,21 +1,7 @@
-/**
- * Review-result signal contract, `review-result/v1` (architecture note
- * `review-result-monitoring-architecture` §3.3).
- *
- * The producer's only wire shape into the Console. Every field is a closed enum
- * or a shape-checked identifier — there is no free text, because the Console owns
- * every human-readable sentence. `buildReviewSignalBody` snapshots one outbox
- * row into that envelope and REFUSES a row whose values fail the shapes; the
- * sender files a refused row as `failed` / `invalid-row` and posts nothing.
- *
- * No D1 handle, no fetch, no log sink. Timestamps are epoch milliseconds on the
- * row (§4.2) and RFC 3339 UTC strings on the wire.
- */
 import { createHash } from "node:crypto";
 
 const REVIEW_SIGNAL_CONTRACT = "review-result/v1";
 
-/** Producer idempotency key: `attempt_id`, or `'rf:' || review_failures.id`. */
 const EVENT_ID = /^[A-Za-z0-9:._@#/-]{1,200}$/;
 
 /**
@@ -35,17 +21,13 @@ export function postableEventId(eventId: string): string {
   return `${DERIVED_EVENT_ID_PREFIX}${createHash("sha256").update(eventId).digest("hex")}`;
 }
 
-/** A cause is the Console's closed `review.<group>.<name>` vocabulary. */
 const CAUSE = /^review\.[a-z]+(?:\.[a-z_]+)+$/;
 const STAGE = /^[a-z][a-z_-]{0,31}$/;
-/** `APP_VERSION`, a backfill `unknown`, or a pre-release/build-suffixed value. */
 const APP_VERSION = /^(?:unknown|\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{0,64})?)$/;
-/** Lower-cased `owner/repo`, no host, path, query or credentials. */
 const REPOSITORY = /^[a-z0-9][a-z0-9.-]{0,99}\/[a-z0-9_.-]{1,99}$/;
 const HEAD_SHA = /^[0-9a-f]{40}$/;
 
 const MAX_PR_NUMBER = 1_000_000_000;
-/** The last millisecond a JavaScript Date can represent. */
 const MAX_INSTANT_MS = 8_640_000_000_000_000;
 
 type ReviewSignalKind = "failure" | "success";
@@ -104,7 +86,6 @@ export type ReviewSignalRefusal =
 
 type ReviewSignalBuild = { body: ReviewSignalBody } | { refusal: ReviewSignalRefusal };
 
-/** The epoch-millisecond column as an RFC 3339 UTC instant, or `null` when unusable. */
 function instantOf(ms: number): string | null {
   if (!Number.isInteger(ms) || ms < 0 || ms > MAX_INSTANT_MS) return null;
   return new Date(ms).toISOString();
@@ -121,7 +102,6 @@ function instantOf(ms: number): string | null {
 export function buildReviewSignalBody(row: ReviewSignalRow): ReviewSignalBuild {
   if (row.kind !== "failure" && row.kind !== "success") return { refusal: "kind" };
 
-  // A cause is required for a failure and forbidden for a success.
   if (row.cause === null) {
     if (row.kind === "failure") return { refusal: "cause" };
   } else if (row.kind === "success" || !CAUSE.test(row.cause)) {
@@ -146,8 +126,6 @@ export function buildReviewSignalBody(row: ReviewSignalRow): ReviewSignalBuild {
   if (row.settlement !== "settled" && row.settlement !== "dead-lettered" && row.settlement !== "unowned") {
     return { refusal: "settlement" };
   }
-  // A success is always a completed settlement; only a failure can be dead-lettered
-  // or unowned.
   if (row.kind === "success" && row.settlement !== "settled") return { refusal: "settlement" };
   if (row.origin !== "live" && row.origin !== "backfill") return { refusal: "origin" };
 

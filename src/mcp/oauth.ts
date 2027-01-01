@@ -46,7 +46,6 @@ const DISCOVERY_CACHE_CONTROL = "public, max-age=300";
 const CSRF_COOKIE_PREFIX = "__Host-mstar-mcp-oauth-csrf-";
 const CSRF_COOKIE_MAX_AGE_SEC = 600;
 const CSRF_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32}$/;
-// The request id is embedded in the cookie name: `mor_` + base64url(18 bytes).
 const AUTH_REQUEST_ID_PATTERN = /^mor_[A-Za-z0-9_-]{24}$/;
 const OAUTH_LABEL_PREFIX = "OAuth: ";
 const MAX_TOKEN_LABEL_LENGTH = 64;
@@ -522,7 +521,6 @@ async function readTokenRequest(c: McpOAuthContext): Promise<Record<string, stri
 function oauthTokenLabel(clientName: string, clientId: string): string {
   const full = `${OAUTH_LABEL_PREFIX}${clientName}`;
   if (full.length <= MAX_TOKEN_LABEL_LENGTH) return full.trim();
-  // Suffix keeps truncated long names distinct per client within the 64-char limit.
   const suffix = `#${clientId.slice(-4)}`;
   const maxNameLength = MAX_TOKEN_LABEL_LENGTH - OAUTH_LABEL_PREFIX.length - suffix.length;
   return `${OAUTH_LABEL_PREFIX}${clientName.slice(0, maxNameLength).trim()}${suffix}`;

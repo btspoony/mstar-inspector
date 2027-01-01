@@ -1122,7 +1122,6 @@ export class SandboxV1 extends DurableObject {
   }
 
   private get workflowBinding(): Workflow | undefined {
-    // The DurableObject base types env as the deployment-specific binding map.
     const env = this.env as { REVIEW_WORKFLOW?: Workflow } | undefined;
     return env?.REVIEW_WORKFLOW;
   }
@@ -1142,8 +1141,6 @@ export class SandboxV1 extends DurableObject {
   }
 
   async fetch(request: Request): Promise<Response> {
-    // The DO env is the deployment binding map; narrow to the optional
-    // bindings the proxy reads.
     const env = this.env as {
       DB?: D1Database;
       DASHBOARD_ENCRYPTION_KEY?: string;

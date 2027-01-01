@@ -22,10 +22,8 @@ import {
 } from "../store/billing-catalog";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 
-/** One plan of the catalogue, as the create form labels its ceiling field. */
 type QuotaPlan = { id: string; name: string };
 
-/** One row of the operator's version table. */
 type QuotaVersionRow = {
   id: string;
   version: number;
@@ -49,7 +47,6 @@ type QuotaVersionsPayload = {
 
 const PLAN_LIST_SQL = `SELECT id AS id, name AS name FROM plans ORDER BY id ASC`;
 
-/** The plans catalogue, ordered by id (free, pro, unlimited). */
 async function listPlans(db: DashboardD1): Promise<QuotaPlan[]> {
   const res = await db.prepare(PLAN_LIST_SQL).all<QuotaPlan>();
   return res.results;
@@ -99,7 +96,6 @@ export async function listQuotaVersions(db: DashboardD1, now: Date): Promise<Quo
   };
 }
 
-/** The candidate numbers a preview and a publish share. */
 type QuotaCandidate = {
   effectiveFrom: string;
   byokRateBps: number;
@@ -170,7 +166,6 @@ export async function previewQuotaImpact(
   };
 }
 
-/** The full create request: the candidate numbers plus its pricing fields. */
 type CreateQuotaVersionInput = QuotaCandidate & {
   notes: string | null;
   base: Record<ReviewLevel, number>;

@@ -68,14 +68,6 @@ type ChargeUsageInput = {
    * where the existing three-statement RP-only path is unchanged.
    */
   creditAuthorization?: AuthorizedCredit;
-  /**
-   * The attempt decision this charge must still be the CURRENT one for. The
-   * usage row is written only while the handoff is unsettled, carries no
-   * no-charge refusal, and (when stated) still binds exactly this provider
-   * configuration — so the binding, the settlement, the refusal and the charge
-   * are ONE authority. A lost guard means the decision changed under the caller:
-   * it reads no usage row and must re-read the durable facts.
-   */
   decision?: { attemptId: string; providerConfigDigest?: string };
   /**
    * A serving-segment charge: it runs after the launch is `launched` and not
@@ -119,11 +111,6 @@ function decisionGuardSql(input: ChargeUsageInput): string {
   return expr === "" ? "" : ` AND ${expr}`;
 }
 
-/**
- * TRUE when the attempt no longer carries the decision this charge was composed
- * under. Used by the abort statement so a lost decision rolls the WHOLE batch
- * back (binding pin, hold consume, debit) instead of leaving dependent effects.
- */
 function decisionLostSql(input: ChargeUsageInput): string {
   const expr = decisionGuardExprSql(input);
   return expr === "" ? "0" : `NOT (${expr})`;
@@ -281,12 +268,6 @@ export type ChargeRefusal =
   | "billing-period-unconfigured"
   | "not-entitled";
 
-/**
- * How many times a SaaS settlement may re-prepare its FEFO allocation when a
- * concurrent valid settlement moved a lot under it. Each attempt is one atomic
- * batch, so a retry never leaves a partial commit; past the bound the fault is
- * real and the caller blocks the review.
- */
 const MAX_SETTLEMENT_ATTEMPTS = 3;
 
 /**
@@ -374,9 +355,6 @@ export async function chargeUsage(
       ) {
         return { charged: false, refused: await settlementEntitlementRefusal(db, input) };
       }
-      // A concurrent valid settlement may have moved a lot under the prepared
-      // allocation. Every attempt is one atomic batch, so re-preparing against
-      // the committed state is safe; past the bound the fault is real.
       if (attempt >= MAX_SETTLEMENT_ATTEMPTS || !isFefoConflict(error)) throw error;
     }
   }
@@ -664,7 +642,6 @@ async function prepareCreditSettlement(
     )
     .bind(input.executionToken, input.reviewId)
     .first<{ holdStatus: string | null; charged: number; nextSeq: number }>();
-  // The usage fact already holds its (and therefore its ledger's) identity.
   if (Number(state?.charged ?? 0) > 0) return { kind: "replay" };
   if (state?.holdStatus === "consumed") {
     throw new Error(

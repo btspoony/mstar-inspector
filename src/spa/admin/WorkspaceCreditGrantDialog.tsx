@@ -13,7 +13,6 @@ import { t, type Locale } from "../../i18n";
 import { PageNotice } from "../pages/PageNotice";
 import { AdminWriteError, createCreditGrant } from "./api";
 
-/** Credits text (up to 6 decimal places) to integer micro-Credits, or null. */
 function creditsToMicros(raw: string): number | null {
   const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(raw.trim());
   if (match === null) return null;

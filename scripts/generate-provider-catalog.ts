@@ -733,8 +733,6 @@ export type ProviderCatalogEntry = {
   models: readonly string[];
   doc: string | null;
   protocols?: readonly ProviderProtocolOption[];
-  /** Discoverable metadata only: the vendor's native protocols have no
-   *  custom-declaration equivalent, so no UI may offer materialization. */
   catalogOnly?: true;
 };
 

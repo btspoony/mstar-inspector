@@ -133,7 +133,6 @@ function tokenizeGlob(pattern: string): GlobToken[] {
   return tokens;
 }
 
-/** Epsilon closure for tokens that can match an empty run. */
 function addGlobEpsilon(tokens: readonly GlobToken[], states: boolean[]): void {
   for (let i = 0; i < tokens.length; i += 1) {
     if (!states[i]) continue;

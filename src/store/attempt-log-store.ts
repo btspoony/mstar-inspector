@@ -43,7 +43,6 @@ const FAULT_STORE = "attempt_log";
 const CUT_EVENTS = "events";
 const CUT_CHUNKS = "chunks";
 const CUT_BACKFILL = "backfill";
-/** One slot per cut kind (events, chunks, backfill, handoff); ordinary rows get the rest. */
 const ORDINARY_EVENT_CAP = ATTEMPT_MAX_EVENTS - 4;
 
 type EventRow = {
@@ -133,12 +132,6 @@ const INSERT_DELIVERY_SQL = buildInsertSql("delivery");
 const INSERT_BOUND_RECEIPT_SQL = `${INSERT_BOUND_SQL} RETURNING event`;
 const INSERT_DELIVERY_RECEIPT_SQL = `${INSERT_DELIVERY_SQL} RETURNING event`;
 
-/**
- * An explicit marker input goes through this atomic reserved-slot guard, never
- * the ordinary insert: one row per `(attempt, cut)`, and only while the
- * attempt's TOTAL rows are below the 512 cap. Reserved slots are not a licence
- * to exceed the cap, and a refused insert never removes an existing marker.
- */
 const MARKER_INPUT_INSERT_SQL = `WITH src AS (
   SELECT ? AS attempt_id, ? AS delivery_key,
          COALESCE(?, (SELECT h.attempt_id FROM review_attempt_handoffs h WHERE h.delivery_key = ?)) AS owner
@@ -153,10 +146,6 @@ SELECT src.owner, ?, '${MARKER_SOURCE}', '${MARKER_EVENT}', src.delivery_key, ?,
          WHERE m.attempt_id = src.owner AND m.event = '${MARKER_EVENT}'
            AND json_extract(m.data_json, '$.cut') = ?)`;
 
-/** The failure path's own guarded insert: one precise `side_store_fault` row, or
- * nothing. It never writes a cut marker, and `RETURNING event` proves which row
- * landed, so a spent budget cannot be mistaken for a persisted fault.
- */
 const FAULT_INSERT_SQL = `WITH src AS (
   SELECT ? AS attempt_id, ? AS delivery_key,
          COALESCE(?, (SELECT h.attempt_id FROM review_attempt_handoffs h WHERE h.delivery_key = ?)) AS owner
@@ -167,33 +156,20 @@ SELECT src.attempt_id, ?, ?, ?, src.delivery_key, ?, ?, ?, NULL, NULL, NULL, ?, 
  WHERE src.owner IS NULL OR ${visibleCount("ordinary", "delivery")} < ?
 RETURNING event`;
 
-/** No settlement fact at all for the attempt: the fence an `unknown` result uses. */
 const SETTLEMENT_ANY_ROW_ABSENT = `NOT EXISTS (
   SELECT 1 FROM review_attempt_events e
    WHERE e.attempt_id = src.owner AND e.event = 'workflow_settlement_finished')`;
 
-/** No REAL settlement fact (a recovery row carries no kind): the fence a marked outcome uses. */
 const SETTLEMENT_REAL_ROW_ABSENT = `NOT EXISTS (
   SELECT 1 FROM review_attempt_events e
    WHERE e.attempt_id = src.owner AND e.event = 'workflow_settlement_finished'
      AND json_extract(e.data_json, '$.kind') IN ('ok', 'budget-exhausted'))`;
 
-/** No recovery fact yet: one recovery row states the lost real settlement exactly once. */
 const SETTLEMENT_RECOVERY_ROW_ABSENT = `NOT EXISTS (
   SELECT 1 FROM review_attempt_events e
    WHERE e.attempt_id = src.owner AND e.event = 'workflow_settlement_finished'
      AND json_extract(e.data_json, '$.kind') IS NULL)`;
 
-/**
- * One settlement fact, decided atomically together with the handoff read that
- * supplies `landed`: the guard kind picks which existing row fences the write,
- * and `settled_effects` is embedded by the same statement. The budget is the
- * SAME visible-set ordinary count the public read uses (bound rows plus the
- * delivery key's unbound rows); when it is spent the fact is not dropped
- * silently — the reserved events-cut marker states the cut when it is absent
- * and the bound-row total still fits under the hard cap. `RETURNING event`
- * proves whether the settlement row or the marker landed.
- */
 function settlementFinishedInsertSql(guard: string): string {
   const visible = visibleCount("ordinary", "delivery");
   return `WITH src AS (
@@ -273,7 +249,6 @@ const BACKFILL_MARKER_SQL = `UPDATE review_attempt_events
                       AND json_extract(m.data_json, '$.cut') = '${CUT_BACKFILL}')
    AND (SELECT COUNT(*) FROM review_attempt_events e WHERE e.attempt_id = ?) < ${ATTEMPT_MAX_EVENTS}`;
 
-/** Whatever the bind could not take is excess for this delivery: it never bonds to an attempt. */
 const BACKFILL_DROP_SQL = `DELETE FROM review_attempt_events WHERE delivery_key = ? AND attempt_id IS NULL`;
 
 function insertStatement(
@@ -326,7 +301,6 @@ function insertStatement(
     );
 }
 
-/** One explicit marker input, guarded atomically by uniqueness and the total cap. */
 function markerInputStatement(db: D1Like, envelope: AttemptEventEnvelope): D1StatementLike {
   const cut = typeof envelope.data.cut === "string" ? envelope.data.cut : CUT_EVENTS;
   return db
@@ -353,19 +327,12 @@ function reportOnce(): (detail: string) => void {
   };
 }
 
-/** Race the remaining async phases against the budget left after preparation. */
 function withinDeadline<T>(work: Promise<T>, budgetMs: number): Promise<T | null> {
   const { promise, resolve } = Promise.withResolvers<null>();
   const timer = setTimeout(() => resolve(null), Math.max(0, budgetMs));
   return Promise.race([work, promise]).finally(() => clearTimeout(timer));
 }
 
-/**
- * A write that could not land is a `side_store_fault` on the log store; the
- * live tail is the fallback when even that cannot be persisted in the budget
- * left, when the fault row is refused by a spent budget, or when the database
- * detail and the caller's exact secrets cannot be redacted first.
- */
 async function persistFault(
   db: D1Like,
   source: AttemptEventEnvelope | undefined,
@@ -422,7 +389,6 @@ async function persistFault(
       ]),
       remaining,
     );
-    // Only the fault row itself proves the fault landed; a refused insert is no row at all.
     const inserted = result?.[0]?.results?.[0] as { event?: string } | undefined;
     if (inserted?.event === FAULT_EVENT) return;
   } catch {
@@ -431,18 +397,10 @@ async function persistFault(
   report(safeDetail);
 }
 
-/** Project an identifier through shape-then-exact-secret redaction; D1 keeps the canonical value. */
 function projectIdentifier(value: string | null, secrets: readonly string[]): string | null {
   return value === null ? null : redactLogText(value, secrets);
 }
 
-/**
- * Best-effort Workers Logs projection: compact, already-redacted envelope
- * metadata only. D1 stays canonical; the mirror never carries data/content.
- * Teardown is the ONE event whose disclosure allowlist adds three fields: the
- * disposition an operator needs (result, retention, inflight_released) and
- * nothing about the process evidence itself.
- */
 function mirrorAttemptEvent(envelope: AttemptEventEnvelope, secrets: readonly string[]): void {
   writeWorkerLog("info", {
     log_type: "review_attempt_event",
@@ -552,9 +510,6 @@ export async function appendAttemptEvents(
       );
       return 0;
     }
-    // Dispatch the write BEFORE the diagnostic projection: a slow mirror sink
-    // must never suppress the write attempt, and the mirror spends the SAME
-    // function-entry budget.
     const write = db.batch(statements);
     for (const envelope of envelopes) mirrorAttemptEvent(envelope, exactSecrets);
     const results = await withinDeadline(write, EVENT_WRITE_WAIT_MS - (Date.now() - startedAt));
@@ -760,9 +715,6 @@ export async function appendSettlementFinished(
       );
       return false;
     }
-    // Dispatch the fenced statement BEFORE the diagnostic projection: a slow
-    // mirror sink must never suppress the write attempt, and the mirror spends
-    // the SAME function-entry budget.
     const write = db.batch([statement]);
     mirrorAttemptEvent(envelope, exactSecrets);
     const results = await withinDeadline(write, EVENT_WRITE_WAIT_MS - (Date.now() - startedAt));
@@ -815,21 +767,9 @@ function toEnvelope(row: EventRow): AttemptEventEnvelope {
 const EVENT_COLUMNS = `id, attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase,
               stage, outcome, error_code, duration_ms, data_json, content`;
 
-/**
- * The ONE required fact outside the ordinary event budget: the input refusal's
- * classified event. It is written after the budget may already be spent, so the
- * bounded readers must never hide it behind the cap.
- */
 const REQUIRED_EVENT_SQL = `(event = 'workflow_review_classified'
     AND json_extract(data_json, '$.class') = 'adoption_input_overflow')`;
 
-/**
- * At most `ATTEMPT_MAX_EVENTS` rows for one owner. With no required event the
- * read is the ORIGINAL oldest-first cap, unchanged. When a required event
- * exists, EVERY required event is reserved a slot and the remaining slots take
- * the NEWEST ordinary rows — so a late required fact is never the one dropped —
- * and the answer is still returned in time order under the same total bound.
- */
 async function readBoundedEvents(
   db: D1Like,
   where: string,
@@ -844,8 +784,6 @@ async function readBoundedEvents(
     .bind(...binds)
     .all<EventRow>();
   if (required.results.length === 0) {
-    // No required fact to protect: the reader keeps its original shape exactly —
-    // the OLDEST rows up to the cap, in time order.
     const rows = await db
       .prepare(
         `SELECT ${EVENT_COLUMNS} FROM review_attempt_events

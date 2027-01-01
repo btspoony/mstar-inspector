@@ -360,8 +360,6 @@ function rewriteProviderBlockLines(
   return out;
 }
 
-/** Rewrite the capability base into proxy mode: proxy baseUrl per provider,
- * explicit api/auth, `preferWebsockets: false` on every model, no apiKey. */
 function proxyRewriteBaseYaml(baseYaml: string, providersIndex: number, proxyMode: ModelsProxyMode): string {
   const lines = baseYaml.split("\n");
   let sectionEnd = lines.length;
