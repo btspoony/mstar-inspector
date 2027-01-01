@@ -36,7 +36,6 @@
 import { readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-/** What a verdict established, with the paths the message can print. */
 type InstallVerdict =
   | { kind: "local"; target: string; modules: string; manager?: string }
   | { kind: "inherited"; target: string; modules: string }

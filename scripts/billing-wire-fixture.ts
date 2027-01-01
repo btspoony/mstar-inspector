@@ -466,7 +466,6 @@ function formatError(error: unknown): string {
   return error.message;
 }
 
-/** First JSON path at which the two rendered values differ, for drift reports. */
 function firstDifferingPath(expected: unknown, actual: unknown, path: string): string | null {
   if (Array.isArray(expected) && Array.isArray(actual)) {
     if (expected.length !== actual.length) return path === "" ? "<root>" : path;
