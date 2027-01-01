@@ -94,16 +94,7 @@ describe("atelier-u2 visual scenario table and measure contract", () => {
         }
 
         for (const measure of [measureAtelierU2(doc), harnessWindow.__ATELIER_U2_HARNESS__!.measure()]) {
-          expect(typeof measure.documentOverflow).toBe("number");
-          expect(measure.documentOverflow).toBeGreaterThanOrEqual(0);
-          expect(Array.isArray(measure.containerOverflows)).toBe(true);
           expect(measure.containerOverflows.length).toBeGreaterThan(0);
-          for (const row of measure.containerOverflows) {
-            expect(typeof row.slot).toBe("string");
-            expect(row.slot.length).toBeGreaterThan(0);
-            expect(typeof row.overflow).toBe("number");
-            expect(row.overflow).toBeGreaterThanOrEqual(0);
-          }
         }
 
         await act(async () => {

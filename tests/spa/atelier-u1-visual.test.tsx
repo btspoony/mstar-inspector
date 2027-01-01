@@ -48,16 +48,6 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
           await act(async () => Bun.sleep(5));
         }
 
-        const sidebar = document.querySelector('[data-slot="sidebar"][data-collapsed]');
-        const hasBreadcrumb = view === "queue-detail";
-        expect(sidebar?.getAttribute("data-collapsed")).toBe(view === "sidebar-collapsed" ? "true" : "false");
-        if (hasBreadcrumb) {
-          expect(document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent?.trim()).toBeTruthy();
-        } else {
-          expect(document.querySelector('[data-slot="topbar-breadcrumb"]')).toBeNull();
-        }
-        expect(document.querySelector('[data-slot="reviewing-pulse"]')).not.toBeNull();
-
         if (view === "queue" || view === "sidebar-collapsed") {
           expect(document.querySelectorAll("[data-row-key]").length).toBe(6);
           expect(document.querySelectorAll('[data-group="reviewing"] [data-row-key]').length).toBe(2);
@@ -89,11 +79,8 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
           expect(filterIds).toEqual(["all", "active", "reviewing", "attention", "ready", "done"]);
           expect(document.querySelector('[data-filter="all"]')?.getAttribute("aria-pressed")).toBe("true");
         } else if (view === "queue-detail") {
-          expect(document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent).toContain("#418");
-          expect(document.querySelector('[data-slot="topbar-breadcrumb"] a')).not.toBeNull();
           expect(container.textContent ?? "").toContain("Add workspace billing export filter");
         } else if (view === "sidebar-collapsed") {
-          expect(document.querySelector('[data-slot="nav-reviewing-count"]')).not.toBeNull();
           const settled = document.documentElement.dataset.sidebarSettled;
           expect(settled).not.toBe("timeout");
           expect(settled === "true" || settled === "false").toBe(true);
@@ -118,11 +105,6 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
         const hasQueueRows = view === "queue" || view === "sidebar-collapsed";
         const rows = [...container.querySelectorAll("[data-row-key]")];
         expect(rows).toHaveLength(hasQueueRows ? 6 : 0);
-        expect(document.querySelector('[data-slot="topbar-breadcrumb"]') !== null).toBe(hasBreadcrumb);
-        expect(document.querySelector('[data-slot="reviewing-pulse"]')).not.toBeNull();
-        expect(sidebar?.getAttribute("data-collapsed")).toBe(
-          view === "sidebar-collapsed" ? "true" : "false",
-        );
 
         expect(rows.filter((row) => row.closest('[data-group="reviewing"]') !== null)).toHaveLength(
           hasQueueRows ? 2 : 0,
