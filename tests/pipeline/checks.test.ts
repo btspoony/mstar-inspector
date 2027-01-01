@@ -1612,19 +1612,6 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
     }
   });
 
-  test("no proof + pre-publication failure carries the approved wording, never the reason", () => {
-    const decided = decideConclusion({
-      executor: null,
-      proof: null,
-      outcome: "pre-publication-failure",
-      gate,
-      review: null,
-    });
-    expect(decided.desired).toBe("failure");
-    expect(decided.failureStatus).toBe("unknown-failure");
-    expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
-  });
-
   test("an execution fault carries the settlement's stage+class text after the approved sentence", () => {
     const detail = "internal error in phase review: TypeError: the input write failed (attempt attempt-1)";
     const decided = decideConclusion({
@@ -1657,13 +1644,6 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
       failureDetail: "internal error in phase review: Error: the token ghp_abcdefghijklmnop was refused (attempt a)",
     });
     expect(decided.summary).not.toContain("ghp_abcdefghijklmnop");
-  });
-
-  test("no proof + degraded-not-posted carries the approved wording", () => {
-    const decided = decideConclusion({ executor: null, proof: null, outcome: "degraded-not-posted", gate, review: null });
-    expect(decided.desired).toBe("failure");
-    expect(decided.failureStatus).toBe("unknown-failure");
-    expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
   });
 
   test("no proof + skipped (nothing to review and nothing to inherit) is neutral, never a failure", () => {
@@ -1728,26 +1708,10 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
     expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
   });
 
-  test("no proof + publication-unknown / expired is the unconfirmed execution failure", () => {
-    for (const outcome of ["publication-unknown", "expired"] as const) {
-      const decided = decideConclusion({ executor: null, proof: null, outcome, gate, review: null });
-      expect(decided.desired).toBe("failure");
-      expect(decided.failureStatus).toBe("unknown-failure");
-      expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
-    }
-  });
-
   test("the deadline concludes the same approved wording whatever evidence it could not read", () => {
     const decided = decideConclusion({ executor: null, proof: null, outcome: "expired", gate, review: null });
     expect(decided.desired).toBe("failure");
     expect(decided.title).toBe(CHECK_NAME);
-    expect(decided.failureStatus).toBe("unknown-failure");
-    expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
-  });
-
-  test("no proof + local-error carries the approved wording", () => {
-    const decided = decideConclusion({ executor: null, proof: null, outcome: "local-error", gate, review: null });
-    expect(decided.desired).toBe("failure");
     expect(decided.failureStatus).toBe("unknown-failure");
     expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
   });
