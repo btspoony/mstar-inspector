@@ -3207,7 +3207,7 @@ describe("the retired claim table is runtime-unused", () => {
   });
 
   test("attachment and detach write no claim rows", async () => {
-    const { db, store, actor } = world();
+    const { db, store } = world();
     expect(
       await store.attachInstallations({
         appId: "app-repo",
