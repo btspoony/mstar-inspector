@@ -100,7 +100,7 @@ describe("home route and document title", () => {
 
 describe("HomePage markup", () => {
   for (const locale of ["en", "zh_CN"] as const) {
-    test(`renders Dawn Brass delivery summary card, wordmark, subtitle and ${locale} CTA`, async () => {
+    test(`renders Dawn Brass delivery summary card, wordmark, hero heading and ${locale} CTA`, async () => {
       const markup = renderToStaticMarkup(<HomePage boot={{ ...GUEST_BOOT, locale }} />);
       expect(markup).not.toContain("home-hero-score");
       expect(markup).not.toContain(">94<");
@@ -123,19 +123,19 @@ describe("HomePage markup", () => {
         }
         expect(card?.textContent).toContain(t(locale, "home.summary.title"));
         expect(card?.textContent).toContain(t(locale, "home.summary.description"));
+        expect(card?.textContent).toContain(
+          locale === "en" ? "From review to verified fix" : "从审查发现到验证修复",
+        );
+        expect(card?.textContent).not.toContain("闭环");
         for (const item of ["review", "fixPrompt", "insights"] as const) {
           expect(card?.textContent).toContain(t(locale, `home.summary.items.${item}.title`));
           expect(card?.textContent).toContain(t(locale, `home.summary.items.${item}.body`));
         }
         expect(hero!.textContent).toContain(t(locale, "nav.brand"));
-        expect(hero!.textContent).toContain(t(locale, "home.subtitle"));
-        expect(hero!.querySelector("h1")?.textContent).toBe(
-          locale === "en" ? "Score and Secure your delivery" : "量化并守护每次交付",
-        );
-        expect(t(locale, "home.subtitle")).toBe(
-          locale === "en"
-            ? "Autonomously reviews and secures every pull request with your own models."
-            : "使用自选模型，全自动审查并把关每一次 Pull Request。",
+        const heading = hero!.querySelector("h1");
+        expect(heading?.textContent).toBe(t(locale, "home.title"));
+        expect(heading?.textContent).toBe(
+          locale === "en" ? "The verification loop for code" : "自动化研发的验证回路",
         );
         expect(hero!.textContent).toContain(
           locale === "en"
@@ -148,6 +148,7 @@ describe("HomePage markup", () => {
             : "使用 GitHub 账号创建工作区或加入团队。",
         );
         const cta = hero!.querySelector('a[href="/dashboard"]');
+        expect(heading?.nextElementSibling).toBe(cta);
         expect(cta?.textContent).toBe(t(locale, "home.enterDashboard"));
         expect(cta?.textContent).toBe(locale === "en" ? "Enter Dashboard" : "进入控制台");
       });
