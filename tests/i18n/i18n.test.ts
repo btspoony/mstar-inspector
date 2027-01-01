@@ -37,6 +37,15 @@ describe("dictionary parity", () => {
   });
 
   test("no main i18n key is dead: every key is referenced by tracked source or tests", () => {
+    // Dead dictionary entries awaiting production cleanup (no caller anywhere).
+    // Exempt them explicitly rather than faking a reference in a test.
+    const KNOWN_DEAD_KEYS: Record<string, true> = {
+      "targets.metricReviews": true,
+      "targets.metricReviews7d": true,
+      "botSettings.shareTitle": true,
+      "settings.installationsState": true,
+      "settings.installationsLive": true,
+    };
     const roots = ["src", "tests", "scripts", "packages"];
     const files: string[] = [];
     const walk = (dir: string): void => {
@@ -68,6 +77,7 @@ describe("dictionary parity", () => {
     }
 
     const dead = collectKeys(en).filter((key) => {
+      if (KNOWN_DEAD_KEYS[key]) return false;
       if (corpus.includes(`"${key}"`)) return false;
       if (corpus.includes(`'${key}'`)) return false;
       if (corpus.includes(`\`${key}\``)) return false;
@@ -271,11 +281,6 @@ describe("App detail IA copy", () => {
       "This App is installed, but grants no repository.",
     );
     expect(t("zh_CN", "targets.addDialog.duplicates").length).toBeGreaterThan(0);
-    // Dead-key check counts test references; these two keys have no production
-    // caller and stay pinned until their dictionary entries are removed.
-    for (const key of ["targets.metricReviews", "targets.metricReviews7d"] as const) {
-      expect(isDictionaryKey(key), key).toBe(true);
-    }
     expect(t("en", "targets.addDialog.stepApp")).toBe("1 · App");
     expect(t("zh_CN", "targets.addDialog.stepApp")).toBe("1 · 选择应用");
     expect(t("en", "targets.addDialog.stepRepos")).toBe("2 · Repositories");
@@ -358,11 +363,6 @@ describe("App detail IA copy", () => {
   });
 
   test("the installations section keys exist atomically; the retired eyebrow and sentence keys are removed, not aliased", () => {
-    // Dead-key check counts test references; these two keys have no production
-    // caller and stay pinned until their dictionary entries are removed.
-    for (const key of ["settings.installationsState", "settings.installationsLive"] as const) {
-      expect(isDictionaryKey(key), key).toBe(true);
-    }
     for (const locale of ["en", "zh_CN"] as const) {
       expect(t(locale, "settings.installationsId"), locale).not.toBe(
         t(locale, "settings.installations"),
@@ -504,9 +504,6 @@ describe("the shared-bot surfaces' copy", () => {
     }
   });
 
-  test("the share-title key stays pinned while its dictionary entry has no production caller", () => {
-    expect(isDictionaryKey("botSettings.shareTitle")).toBe(true);
-  });
 });
 
 describe("App/Bot IA contract keys (Task 4)", () => {
