@@ -127,7 +127,7 @@ describe("theme parity", () => {
     ]) {
       expect(varying, `--${name} should differ per theme`).toContain(name);
     }
-    for (const name of ["control-h-md", "radius-control", "typo-copy-14-size", "row-h-comfort"]) {
+    for (const name of ["control-h-md", "control-h-field", "radius-control", "typo-copy-14-size", "row-h-comfort"]) {
       expect(varying, `--${name} must be theme-invariant`).not.toContain(name);
     }
     expect(resolveTheme("dark").semantic["on-brand"]).not.toBe(resolveTheme("light").semantic["on-brand"]);
@@ -197,6 +197,7 @@ describe("resolution", () => {
       expect(semantic["control-h-xs"]).toBe("24px");
       expect(semantic["control-h-sm"]).toBe("26px");
       expect(semantic["control-h-md"]).toBe("30px");
+      expect(semantic["control-h-field"]).toBe("34px");
       expect(semantic["control-h-lg"]).toBe("38px");
       expect(semantic["tab-h"]).toBe("36px");
       expect(semantic["row-h-compact"]).toBe("34px");

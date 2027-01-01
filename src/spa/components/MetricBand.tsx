@@ -23,14 +23,14 @@ export function MetricBand({ metrics }: { metrics: readonly Metric[] }) {
         >
           <span
             data-slot="metric-key"
-            className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint) [overflow-wrap:anywhere]"
+            className="text-(length:--typo-meta-12-size) leading-(--typo-meta-12-line) tracking-(--typo-meta-12-tracking) font-medium uppercase text-(--text-faint) [overflow-wrap:anywhere]"
           >
             {metric.key}
           </span>
           <span
             data-slot="metric-value"
             data-tone={metric.tone}
-            className={`font-mono text-(length:--typo-heading-20-size) leading-(--typo-heading-20-line) tracking-(--typo-heading-20-tracking) font-(weight:--typo-heading-20-weight) tabular-nums${
+            className={`font-display font-semibold text-(length:--typo-numeral-28-size) leading-(--typo-numeral-28-line) tracking-(--typo-numeral-28-tracking) tabular-nums${
               metric.tone === "danger" ? " text-(--tone-danger-fg)" : ""
             }`}
           >

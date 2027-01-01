@@ -126,6 +126,7 @@ export function SearchableCombobox({
   return (
     <div ref={rootRef} className={cn("relative min-w-0 w-full", className)} data-slot="searchable-combobox">
       <div
+        data-slot="searchable-combobox-trigger"
         data-disabled={String(disabled)}
         className={cn(
           "flex h-(--control-h-md) items-center gap-1.5 rounded-(--radius-control) border border-(--field-border) bg-(--field-bg) px-2.5 transition-colors duration-(--duration-fast) ease-(--ease-out)",

@@ -315,6 +315,7 @@ describe("src/spa/styles/tokens.css ↔ fixture ↔ DESIGN.md", () => {
 
     expect(rootVars["spacing-24"]).toBe("96px");
     expect(rootVars["control-h-md"]).toBe("30px");
+    expect(rootVars["control-h-field"]).toBe("34px");
     expect(rootVars["control-h-lg"]).toBe("38px");
     expect(rootVars["tab-h"]).toBe("36px");
     expect(rootVars["radius-control"]).toBe("6px");

@@ -7,6 +7,7 @@ const commonSemantics = {
   "control-h-xs": "24px",
   "control-h-sm": "26px",
   "control-h-md": "30px",
+  "control-h-field": "34px",
   "control-h-lg": "38px",
   "tab-h": "36px",
   "row-h-compact": "34px",

@@ -21,7 +21,7 @@ export function PageHeader({
           <div className="flex flex-wrap items-start justify-between gap-(--spacing-4)">
             <h1
               data-slot="page-header-title"
-              className="font-semibold text-(length:--typo-heading-20-size) leading-(--typo-heading-20-line) tracking-(--typo-heading-20-tracking)"
+              className="font-display font-semibold text-(length:--typo-display-24-size) leading-(--typo-display-24-line) tracking-(--typo-display-24-tracking)"
             >
               {title}
             </h1>
@@ -37,7 +37,7 @@ export function PageHeader({
           {description ? (
             <p
               data-slot="page-header-subtitle"
-              className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)"
+              className="text-(length:--typo-meta-12-size) leading-(--typo-meta-12-line) tracking-(--typo-meta-12-tracking) font-medium text-(--text-muted)"
             >
               {description}
             </p>

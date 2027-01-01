@@ -116,7 +116,7 @@ describe("dashboard shell scroll contract (SSR)", () => {
   test("the top bar is a compact 52px mobile / 56px desktop shell surface with a hairline bottom border", () => {
     const header = html.match(/<header[^>]*>/)?.[0] ?? "";
     expect(header).toContain("h-13");
-    expect(header).toContain("md:h-14");
+    expect(header).toContain("desktop:h-14");
     expect(header).toContain("bg-(--surface-shell)");
     expect(header).toContain("border-(--border-subtle)");
   });

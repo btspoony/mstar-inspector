@@ -26,6 +26,11 @@
    components — follow the app theme instead of the OS preference. */
 @custom-variant dark (&:where(:root:not([data-theme="light"]), :root:not([data-theme="light"]) *));
 
+/* The shell breakpoint: desktop shell/fused sidebar starts at 851px; mobile
+   drawer and 44px touch targets hold at <= 850px. */
+@custom-variant desktop (@media (min-width: 851px));
+@custom-variant mobile (@media (max-width: 850px));
+
 /* The primitives live outside the Vite root (`src/spa`), which is where
    Tailwind v4's automatic content detection starts, so their class list is
    invisible to the scanner until it is named here. Without this the migrated
@@ -161,10 +166,10 @@ body {
   background: var(--surface-page);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: var(--typo-copy-13-size);
-  font-weight: var(--typo-copy-13-weight);
-  line-height: var(--typo-copy-13-line);
-  letter-spacing: var(--typo-copy-13-tracking);
+  font-size: var(--typo-body-14-size);
+  font-weight: 400;
+  line-height: var(--typo-body-14-line);
+  letter-spacing: var(--typo-body-14-tracking);
 }
 
 /* The derived destructive hover, for engines that support `color-mix`. The
@@ -655,6 +660,46 @@ body {
   border-color: transparent;
   background: linear-gradient(var(--surface-card), var(--surface-card)) padding-box,
     var(--orbit-rim-active) border-box;
+}
+
+/* Mobile touch targets: <= 850px keeps every interactive target at least 44px. */
+@media (max-width: 850px) {
+  [data-slot="button"]:not([data-variant="link"]),
+  [data-slot="sheet-trigger"],
+  [data-slot="dropdown-menu-trigger"],
+  [data-slot="account-menu-trigger"],
+  [data-slot="input"],
+  [data-slot="select-trigger"],
+  [data-slot="toggle"],
+  [data-slot="toggle-group-item"],
+  [data-slot="tabs-list"],
+  [data-slot="tabs-trigger"],
+  [data-slot="searchable-combobox-trigger"],
+  [data-slot="searchable-combobox-trigger"] input,
+  [data-slot="searchable-combobox-trigger"] button,
+  [data-slot="searchable-combobox-option"],
+  [data-slot="repo-combobox-trigger"],
+  [data-slot="repo-combobox-trigger"] input,
+  [data-slot="repo-combobox-trigger"] button,
+  [data-slot="repo-combobox-option"],
+  [data-slot="pr-queue-stream"] button,
+  .orbit-palette-item,
+  [data-slot="sidebar-menu-button"],
+  .orbit-topbar-control,
+  .orbit-capsule {
+    min-height: 44px;
+  }
+
+  [data-slot="button"][data-size^="icon"],
+  [data-slot="button"]:has(> svg:only-child),
+  [data-slot="sheet-trigger"],
+  [data-slot="account-menu-trigger"],
+  [data-slot="searchable-combobox-trigger"] button,
+  [data-slot="repo-combobox-trigger"] button,
+  .orbit-topbar-control,
+  .orbit-capsule {
+    min-width: 44px;
+  }
 }
 
 /* Reduced motion folds every orbit transition. */

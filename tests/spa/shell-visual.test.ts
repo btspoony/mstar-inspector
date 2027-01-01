@@ -201,7 +201,7 @@ describe("shell brand surfaces (A1/A2)", () => {
   test("navbar is a compact 52px mobile / 56px desktop shell bar on hairline and shell surface tokens, zero raw hex", () => {
     const headerTag = layout.match(/<header[^>]*>/)?.[0] ?? "";
     expect(headerTag).toContain("h-13");
-    expect(headerTag).toContain("md:h-14");
+    expect(headerTag).toContain("desktop:h-14");
     expect(headerTag).not.toContain("h-12");
     expect(headerTag).toContain("bg-(--surface-shell)");
     expect(headerTag).toContain("border-b border-(--border-subtle)");

@@ -51,7 +51,7 @@ describe("dashboard shell accessibility", () => {
 
       const header = win.document.querySelector("header");
       expect(header?.className).toContain("h-13");
-      expect(header?.className).toContain("md:h-14");
+      expect(header?.className).toContain("desktop:h-14");
       expect(header?.className).toContain("bg-(--surface-shell)");
       expect(header?.className).toContain("border-(--border-subtle)");
       const switcherTrigger = header?.querySelector('[data-slot="dropdown-menu-trigger"]');
@@ -156,7 +156,7 @@ describe("dashboard shell accessibility", () => {
     }
   });
 
-  test("the mobile navigation sheet closes on nav selection, Escape, and the close button, and tears down across the md breakpoint", async () => {
+  test("the mobile navigation sheet closes on nav selection, Escape, and the close button, and tears down across the 851px breakpoint", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
     const scope = globalThis as unknown as Record<string, unknown>;
     const prevPopState = scope.PopStateEvent;
@@ -166,7 +166,7 @@ describe("dashboard shell accessibility", () => {
     const prevMatchMedia = win.matchMedia;
     win.matchMedia = ((query: string) => ({
       get matches() {
-        return query === "(min-width: 768px)" ? desktopMatches : false;
+        return query === "(min-width: 851px)" ? desktopMatches : false;
       },
       media: query,
       onchange: null,
@@ -200,7 +200,7 @@ describe("dashboard shell accessibility", () => {
       await act(async () => root.render(shell("/dashboard/acme/apps")));
       expect(dialog()).toBeNull();
       expect(trigger()?.getAttribute("aria-expanded")).toBe("false");
-      expect(container.querySelector('[data-slot="sidebar"]')?.className).toContain("max-md:hidden");
+      expect(container.querySelector('[data-slot="sidebar"]')?.className).toContain("mobile:hidden");
 
       await press(win, trigger());
       expect(dialog()).not.toBeNull();

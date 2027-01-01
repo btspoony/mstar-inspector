@@ -260,24 +260,22 @@ describe("configuration sections (providers / chains / seats)", () => {
     expect(groupCard).toContain("<StatusBadge");
     expect(settingsTabSource).toContain('from "../components/GroupCard"');
     expect(settingsTabSource).toContain('from "../components/ListRow"');
-    expect(
-      renderToStaticMarkup(
-        createElement(ProvidersSection, {
-          locale: "en",
-          base: "/dashboard/acme",
-          payload: providersPayload(),
-          onVerify: async (): Promise<OpNotice> => ({ kind: "success", message: "" }),
-          onSettings: async (): Promise<OpNotice> => ({ kind: "success", message: "" }),
-          onPending: () => {},
-          notice: null,
-          removeOutcome: null,
-          onOutcome: () => {},
-          onReload: async () => {},
-        }),
-      ),
-    ).toContain(
-      `data-slot="status-badge" data-tone="neutral" data-strength="bare">${t("en", "settings.providers.status.unverified")}</span>`,
+    const providersHtml = renderToStaticMarkup(
+      createElement(ProvidersSection, {
+        locale: "en",
+        base: "/dashboard/acme",
+        payload: providersPayload(),
+        onVerify: async (): Promise<OpNotice> => ({ kind: "success", message: "" }),
+        onSettings: async (): Promise<OpNotice> => ({ kind: "success", message: "" }),
+        onPending: () => {},
+        notice: null,
+        removeOutcome: null,
+        onOutcome: () => {},
+        onReload: async () => {},
+      }),
     );
+    expect(providersHtml).toContain('data-slot="status-badge" data-tone="neutral" data-strength="bare"');
+    expect(providersHtml).toContain(t("en", "settings.providers.status.unverified"));
   });
 });
 

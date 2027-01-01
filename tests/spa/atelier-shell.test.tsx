@@ -192,7 +192,7 @@ describe("Atelier topbar and grouped sidebar", () => {
     const shell = await mountShell({ url: "http://localhost/dashboard/acme/prs" });
     const header = shell.container.querySelector("header");
     expect(header?.className).toContain("h-13");
-    expect(header?.className).toContain("md:h-14");
+    expect(header?.className).toContain("desktop:h-14");
     const trigger = header?.querySelector('[data-slot="dropdown-menu-trigger"]');
     expect(trigger).not.toBeNull();
     expect(trigger?.getAttribute("aria-label")).toBeNull();

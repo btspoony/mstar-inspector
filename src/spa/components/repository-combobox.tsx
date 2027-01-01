@@ -363,6 +363,7 @@ export function RepositoryCombobox({
     <div className="flex flex-col gap-2">
       <div ref={rootRef} className="relative" data-slot="repo-combobox">
         <div
+          data-slot="repo-combobox-trigger"
           data-disabled={String(disabled)}
           className={cn(
             "flex h-(--field-height) items-center gap-2 rounded-sm border border-(--field-border) bg-(--field-bg) px-3 transition-colors duration-(--duration-fast) ease-(--ease-out)",

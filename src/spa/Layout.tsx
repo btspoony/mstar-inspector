@@ -247,11 +247,11 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
     setNavOpen(false);
   }, [pathname]);
 
-  // Keep the Sheet modal in sync with the md: visibility boundary: crossing
+  // Keep the Sheet modal in sync with the 851px visibility boundary: crossing
   // into desktop must never leave an invisible Sheet locking focus/scroll.
   useEffect(() => {
     if (!navOpen) return;
-    const mql = window.matchMedia("(min-width: 768px)");
+    const mql = window.matchMedia("(min-width: 851px)");
     const closeOnDesktop = () => {
       if (mql.matches) setNavOpen(false);
     };
@@ -305,14 +305,14 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
             tabIndex={-1}
             className="h-svh overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset print:h-auto print:overflow-visible"
           >
-            <header className="flex h-13 shrink-0 items-center justify-between gap-1 border-b border-(--border-subtle) bg-(--surface-shell) px-2 sm:gap-2 sm:px-4 md:h-14">
+            <header className="flex h-13 shrink-0 items-center justify-between gap-1 border-b border-(--border-subtle) bg-(--surface-shell) px-2 sm:gap-2 sm:px-4 desktop:h-14">
               <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
                 <SheetTrigger asChild>
                   <Button
                     type="button"
                     variant="ghost"
                     size="icon-sm"
-                    className="max-md:min-h-11 max-md:min-w-11 shrink-0 md:hidden"
+                    className="max-md:min-h-11 max-md:min-w-11 shrink-0 desktop:hidden"
                     aria-label={t(boot.locale, "nav.menuTrigger")}
                   >
                     <Menu aria-hidden="true" />
@@ -323,7 +323,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                   variant="ghost"
                   size="icon"
                   data-slot="sidebar-collapse-toggle"
-                  className="hidden shrink-0 md:inline-flex"
+                  className="hidden shrink-0 desktop:inline-flex"
                   aria-label={collapseLabel}
                   aria-expanded={!sidebarCollapsed}
                   title={`${collapseLabel} ([)`}

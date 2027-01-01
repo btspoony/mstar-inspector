@@ -74,34 +74,70 @@ const CELLS = SCENARIOS.flatMap((view) =>
   ),
 );
 
-const EXPECTED: Readonly<Record<string, string>> = {
-  bodyFontSize: "13px",
-  bodyLineHeight: "19.5px",
+const EXPECTED_DESKTOP: Readonly<Record<string, string>> = {
+  bodyFontSize: "14px",
+  bodyLineHeight: "21px",
   buttonDefaultHeight: "30px",
   buttonDefaultRadius: "6px",
   buttonSmHeight: "26px",
   buttonSmRadius: "6px",
   buttonLgHeight: "38px",
   buttonLgRadius: "6px",
-  inputHeight: "30px",
+  inputHeight: "34px",
   inputRadius: "6px",
   tabsListHeight: "36px",
   tabsTriggerFontSize: "13px",
   tableHeadRowHeight: "34px",
-  tableHeadFontSize: "11px",
+  tableHeadFontSize: "12px",
   settingsCardRadius: "10px",
   settingsRowTitleFontSize: "13px",
   settingsRowValueFontSize: "13px",
-  statusBadgeFontSize: "11px",
+  statusBadgeFontSize: "12px",
 };
 
-const EXPECTED_PRIMITIVES: Readonly<Record<string, string>> = {
-  ...EXPECTED,
-  selectHeight: "30px",
-  selectRadius: "6px",
-  cardRadius: "10px",
-  cardPaddingTop: "16px",
-  cardContentPaddingLeft: "16px",
+const EXPECTED_MOBILE: Readonly<Record<string, string>> = {
+  bodyFontSize: "14px",
+  bodyLineHeight: "21px",
+  buttonDefaultHeight: "44px",
+  buttonDefaultRadius: "6px",
+  buttonSmHeight: "44px",
+  buttonSmRadius: "6px",
+  buttonLgHeight: "44px",
+  buttonLgRadius: "6px",
+  inputHeight: "44px",
+  inputRadius: "6px",
+  tabsListHeight: "44px",
+  tabsTriggerFontSize: "13px",
+  tableHeadRowHeight: "34px",
+  tableHeadFontSize: "12px",
+  settingsCardRadius: "10px",
+  settingsRowTitleFontSize: "13px",
+  settingsRowValueFontSize: "13px",
+  statusBadgeFontSize: "12px",
+};
+
+const EXPECTED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  "1440x900": EXPECTED_DESKTOP,
+  "375x812": EXPECTED_MOBILE,
+};
+
+const EXPECTED_PRIMITIVES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  "1440x900": {
+    ...EXPECTED_DESKTOP,
+    selectHeight: "30px",
+    selectRadius: "6px",
+    cardRadius: "10px",
+    cardPaddingTop: "16px",
+    cardContentPaddingLeft: "16px",
+  },
+  "375x812": {
+    ...EXPECTED_MOBILE,
+    selectHeight: "44px",
+    selectRadius: "6px",
+    cardRadius: "10px",
+    cardPaddingTop: "16px",
+    cardContentPaddingLeft: "16px",
+  },
 };
 
 test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
@@ -267,9 +303,10 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
               measuredCells += 1;
               for (const problem of result.problems) failures.push(`${cell.label}: ${problem}`);
               for (const error of pageErrors) failures.push(`${cell.label}: pageerror ${error}`);
+              const expectedMap = EXPECTED[cell.viewport]!;
               for (const [metric, value] of Object.entries(result.metrics)) {
-                note(metric, value);
-                const expected = EXPECTED[metric];
+                note(`${cell.viewport}|${metric}`, value);
+                const expected = expectedMap[metric];
                 if (expected !== undefined && value !== expected) {
                   failures.push(`${cell.label}: ${metric}=${value} expected=${expected}`);
                 }
@@ -285,12 +322,16 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
         }),
       );
 
-      for (const metric of Object.keys(EXPECTED)) {
-        const values = observed[metric];
-        if (values === undefined || values.size === 0) {
-          failures.push(`metric ${metric} was never observed`);
-        } else if (values.size !== 1 || [...values][0] !== EXPECTED[metric]) {
-          failures.push(`metric ${metric} observed=${[...values].join(",")} expected=${EXPECTED[metric]}`);
+      for (const [viewport, expectedMap] of Object.entries(EXPECTED)) {
+        for (const metric of Object.keys(expectedMap)) {
+          const values = observed[`${viewport}|${metric}`];
+          if (values === undefined || values.size === 0) {
+            failures.push(`metric ${viewport} ${metric} was never observed`);
+          } else if (values.size !== 1 || [...values][0] !== expectedMap[metric]) {
+            failures.push(
+              `metric ${viewport} ${metric} observed=${[...values].join(",")} expected=${expectedMap[metric]}`,
+            );
+          }
         }
       }
 
@@ -450,7 +491,7 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
             }
             for (const th of doc.querySelectorAll<HTMLElement>('[data-slot="table-head"]')) {
               const fontSize = getComputedStyle(th).fontSize;
-              if (fontSize !== "11px") problems.push(`table head font-size=${fontSize} expected=11px`);
+              if (fontSize !== "12px") problems.push(`table head font-size=${fontSize} expected=12px`);
             }
             const bodyRow = query('[data-slot="table-body"] tr');
             if (bodyRow) {
@@ -476,8 +517,13 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
           });
 
           for (const problem of result.problems) failures.push(`${cell.label}: ${problem}`);
+          const expectedMap = EXPECTED_PRIMITIVES[cell.viewport]!;
           for (const [metric, value] of Object.entries(result.metrics)) {
-            (observed[metric] ??= new Set()).add(value);
+            (observed[`${cell.viewport}|${metric}`] ??= new Set()).add(value);
+            const expected = expectedMap[metric];
+            if (expected !== undefined && value !== expected) {
+              failures.push(`${cell.label}: ${metric}=${value} expected=${expected}`);
+            }
           }
         }
 
@@ -513,13 +559,16 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
         if (!page.isClosed()) await page.close();
       }
 
-      for (const metric of Object.keys(EXPECTED_PRIMITIVES)) {
-        const values = observed[metric];
-        const expected = EXPECTED_PRIMITIVES[metric];
-        if (values === undefined || values.size === 0) {
-          failures.push(`metric ${metric} was never observed`);
-        } else if (values.size !== 1 || [...values][0] !== expected) {
-          failures.push(`metric ${metric} observed=${[...values].join(",")} expected=${expected}`);
+      for (const [viewport, expectedMap] of Object.entries(EXPECTED_PRIMITIVES)) {
+        for (const metric of Object.keys(expectedMap)) {
+          const values = observed[`${viewport}|${metric}`];
+          if (values === undefined || values.size === 0) {
+            failures.push(`metric ${viewport} ${metric} was never observed`);
+          } else if (values.size !== 1 || [...values][0] !== expectedMap[metric]) {
+            failures.push(
+              `metric ${viewport} ${metric} observed=${[...values].join(",")} expected=${expectedMap[metric]}`,
+            );
+          }
         }
       }
 
