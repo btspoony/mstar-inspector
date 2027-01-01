@@ -108,7 +108,6 @@ function grantEntryStatement(
 /** The read-only pending monthly Free allowance surfaced before its lot exists. */
 export type PendingFreeGrant = { amountMicros: number; expiresAt: string };
 
-/** The deterministic identity and allowance of one month's Free lot. */
 type PlannedFreeMonthlyGrant = {
   lotId: string;
   month: string;
@@ -523,7 +522,6 @@ export async function creditDebitStatements(
   return { statements, allocatedMicros: allocated, shortfallMicros: amount - allocated };
 }
 
-/** One expired lot's pair: the `expire` entry, then the guarded zeroing. */
 function expireLotStatements(
   db: Pick<D1Like, "prepare">,
   workspaceId: string,

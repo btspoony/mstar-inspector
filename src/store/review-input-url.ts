@@ -55,7 +55,6 @@ export function resolveReviewInputPassThrough(
   };
 }
 
-/** The deployment shape and credentials one signature needs. */
 type ReviewInputUrlEnv = {
   REVIEW_INPUT_ACCOUNT_ID?: string;
   REVIEW_INPUT_BUCKET_NAME?: string;

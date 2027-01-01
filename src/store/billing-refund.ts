@@ -113,11 +113,6 @@ export async function refundPlatformFaultExecution(
     throw new Error("platform fault refund needs an execution token");
   }
 
-  // A settled proof (`proof_json`) or a durable/already-published phase blocks
-  // the refund. A terminal `failed`/`superseded` journal concluded nothing to
-  // publish, and a proven `zero-dispatch` row never left the Worker — neither
-  // is a deliverable. A row still in `prepared`/`sending`/`unknown` without a
-  // zero-dispatch proof stays conservative: it might yet reach the PR.
   if (await hasDurablePublication(db, input.attemptId)) {
     return { kind: "noop", reason: "publication-exists" };
   }
@@ -160,10 +155,6 @@ export async function refundPlatformFaultExecution(
 
   const at = (input.now ?? new Date()).toISOString();
   const amountMicros = Number(amount);
-  // The guard is evaluated inside the write and the primary keys are the final
-  // at-most-once fence: concurrent recoveries cannot mint a second lot or entry,
-  // and a publication committed after the pre-read blocks both inserts inside
-  // the same atomic batch.
   const results = await db.batch([
     db
       .prepare(

@@ -2359,8 +2359,6 @@ export async function settlementStatementIfDischarged(
  */
 function deadLetterStatement(db: D1Like, guardSql: string, replayEligible: boolean): D1StatementLike {
   const rowGuard = replayEligible ? REPLAY_ELIGIBLE_SQL : settlementOpenSql("review_attempt_handoffs");
-  // RETURNING is the receipt: D1's `meta.changes` also counts rows a trigger
-  // wrote (0167), so an exact count cannot say whether this guarded move landed.
   return db.prepare(
     `UPDATE review_attempt_handoffs
         SET settling_ms = NULL, settlement_dead_letter = ?, updated_ms = ?
@@ -3541,8 +3539,6 @@ export async function landAdoptionExpiryFailure(
         })),
     started,
   ]);
-  // `marked` reads the mark's RETURNING row: D1's `meta.changes` also counts the
-  // outbox row a trigger wrote (0167), so it can be 2 for this one-row update.
   const marked = results[1]?.results[0];
   return {
     inserted: (results[0]?.meta.changes ?? 0) === 1,

@@ -109,11 +109,6 @@ type ParsedOriginal = {
   category?: string;
 };
 
-/**
- * Parse the stored `OriginalFinding` JSON defensively. A JSON syntax error
- * throws to the fail-open boundary; any other malformed shape yields null so
- * one unusable row is skipped. The raw `body` is never read into the result.
- */
 function parseOriginal(raw: string): ParsedOriginal | null {
   const parsed: unknown = JSON.parse(raw);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
@@ -143,8 +138,6 @@ function parseOriginal(raw: string): ParsedOriginal | null {
 function mapRow(row: PriorFindingRow): PriorFinding | null {
   const original = parseOriginal(row.original_json);
   if (original === null) return null;
-  // Addressed rows only enter via negative feedback; the wire state vocabulary
-  // has no `addressed`, so a non-open row is represented as closed/dismissed.
   const finding: PriorFinding = {
     state: row.state === "open" ? "open" : "dismissed",
     ...original,

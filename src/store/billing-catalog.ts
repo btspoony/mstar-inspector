@@ -153,13 +153,6 @@ function includedCreditMicros(
   return value;
 }
 
-/**
- * The plan-derived terms in force. A non-sellable plan — the non-commercial
- * operator tier — has no snapshot, so it refuses here rather than freezing a
- * row nothing can interpret; `included_members = NULL` is a sold unlimited
- * seat cap. The `plans` UPDATE/DELETE trigger is what keeps these terms stable
- * after the first snapshot.
- */
 async function derivePlanTerms(db: D1Like, planId: string): Promise<PlanTerms> {
   const plan = await db
     .prepare(
@@ -202,11 +195,6 @@ export function quotaTermsForCeiling(
   };
 }
 
-/**
- * The quota-derived terms at `instant`. An absent ceiling row is a
- * configuration defect, so it refuses with the profile's own diagnostic
- * instead of freezing a row nothing can interpret.
- */
 async function deriveQuotaTerms(db: D1Like, planId: string, instant: string): Promise<QuotaTerms> {
   const profile = await resolveQuotaProfile(db, instant);
   const ceilingRows = await db
@@ -229,7 +217,6 @@ function sameQuotaTerms(row: CatalogRow, terms: QuotaTerms): boolean {
   );
 }
 
-/** The newest snapshot for `planId` at or before `instant`, or null. */
 async function coveringSnapshot(
   db: D1Like,
   planId: string,
@@ -245,7 +232,6 @@ async function coveringSnapshot(
     .first<CatalogRow>();
 }
 
-/** Whether this plan has ANY snapshot — the authority has started. */
 async function hasAnySnapshot(db: D1Like, planId: string): Promise<boolean> {
   const row = await db
     .prepare(`SELECT 1 AS present FROM billing_catalog_versions WHERE plan_id = ?1 LIMIT 1`)
@@ -254,12 +240,10 @@ async function hasAnySnapshot(db: D1Like, planId: string): Promise<boolean> {
   return row !== null;
 }
 
-/** The deterministic id of the snapshot for one plan at one instant. */
 function snapshotId(planId: string, instant: string): string {
   return `${planId}:${instant}`;
 }
 
-/** The insert for one immutable row; a concurrent twin leaves the first. */
 function snapshotInsertStatement(
   db: D1Like,
   planId: string,
@@ -750,16 +734,12 @@ export async function planBillingCatalogSnapshot(
     return { version: catalogVersion(covering), statements: [], conflictFence: null };
   }
 
-  // A snapshot exists, so none older than the authority can be priced.
   if (covering === null) {
     throw new Error(
       `billing catalog has no snapshot covering plan '${planId}' at ${instant}; mutable plans are not a historical price source, so this period needs an explicit catalogVersionId`,
     );
   }
 
-  // An exact row for this period start IS the authority: a later profile
-  // publication may materialize a new version at a different instant, but it
-  // can never reprice a period whose key is already frozen.
   if (covering.effective_from === instant) {
     return { version: catalogVersion(covering), statements: [], conflictFence: null };
   }
@@ -905,7 +885,6 @@ export type BillingCatalogSnapshotInput = {
   /** Deployment-mode stamp; not part of the canonical payload digest. */
   livemode?: boolean;
   plans: readonly BillingCatalogPlanInput[];
-  /** Additive Top-Up packs; omitted keeps the legacy subscription-only digest. */
   packs?: readonly BillingCatalogPackInput[];
 };
 
@@ -945,8 +924,6 @@ function canonicalCatalogSnapshot(snapshot: BillingCatalogSnapshotInput): string
       active: plan.active,
     }))
     .sort((a, b) => (a.planId < b.planId ? -1 : a.planId > b.planId ? 1 : 0));
-  // The `packs` key is added only when the sender included it, so every
-  // subscription-only snapshot keeps its historical digest bytes verbatim.
   const packs =
     snapshot.packs === undefined
       ? undefined
@@ -1019,11 +996,6 @@ function guardedPackInsertStatement(
     );
 }
 
-/**
- * Abort the batch when a concurrent writer landed a differing snapshot for this
- * `(pack_id, effective_from)`. A moved sync state no-ops the fence so the CAS
- * retries against fresh authority.
- */
 function packSyncFenceStatement(
   db: D1Like,
   packId: string,
@@ -1138,13 +1110,6 @@ function guardedSnapshotInsertStatement(
     );
 }
 
-/**
- * Abort the batch when a concurrent writer already materialized a row at this
- * `(plan_id, effective_from)` with different terms. The guard runs against the
- * same expected sync state, so a moved sync state no-ops the fence and lets the
- * CAS retry instead of reporting a false conflict. A differing row reuses its
- * own primary-key id, so the insert aborts the whole batch.
- */
 function catalogSyncFenceStatement(
   db: D1Like,
   planId: string,

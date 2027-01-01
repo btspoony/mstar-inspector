@@ -106,7 +106,6 @@ export function tokenUsageStatements(
   ];
 }
 
-/** The caller-built pieces of one attempt's terminal settlement batch. */
 type TerminalSettlementInput = {
   /** The caller-built review_failures INSERT (ON CONFLICT(id) DO NOTHING). */
   failureRow: D1StatementLike;
