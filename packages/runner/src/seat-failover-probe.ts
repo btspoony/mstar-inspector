@@ -2,10 +2,8 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent";
 import { DEFAULT_COMPACTION_SETTINGS, resolveBudgetReserveTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import { hasConfiguredProvider, type PoolManifest } from "../../shared/src/pool-manifest";
 
-/** The runtime's gates, in the order the retry walk applies them. */
 type ProbeGate = "registry" | "pool_key" | "context" | "eligible";
 
-/** One resolved model, as the registry reports it. */
 type ProbeModelMetadata = {
   provider: string;
   id: string;
@@ -119,7 +117,6 @@ export function walkSeatGates(opts: {
   return selectors;
 }
 
-/** One CONFIGURED chain selector, as the failed round's attribution reports it. */
 type ChainAttribution = {
   selector: string;
   role: "served" | "candidate";

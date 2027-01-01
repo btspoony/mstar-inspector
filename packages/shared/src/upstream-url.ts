@@ -21,7 +21,6 @@ const CLOUD_METADATA_HOSTS: Readonly<Record<string, true>> = {
   "fd00:ec2::254": true,
 };
 
-/** Lowercase, strip IPv6 brackets and trailing FQDN dots. */
 function normalizeHostname(rawHostname: string): string {
   let host = rawHostname.trim().toLowerCase();
   if (host.startsWith("[") && host.endsWith("]")) {

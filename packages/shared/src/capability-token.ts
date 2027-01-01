@@ -103,7 +103,6 @@ export type ProxyBotRecord = {
   keyIds?: Record<string, readonly string[]>;
 };
 
-/** One upstream lane behind a logical alias. */
 type ProxyAliasLane = { api: string; baseUrl: string };
 
 /** One logical provider alias bound to a bot and its provider lanes/models. */

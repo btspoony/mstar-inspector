@@ -143,7 +143,6 @@ function basenameOf(path: string): string {
   return slash === -1 ? path : path.slice(slash + 1);
 }
 
-/** Strip a worktree-absolute prefix (raw or realpath-normalized) to a relative path. */
 function stripWorktreePrefix(raw: string, worktreePath: string): string | null {
   if (worktreePath === "") return null;
   const prefixes = new Set<string>();
@@ -163,7 +162,6 @@ function stripWorktreePrefix(raw: string, worktreePath: string): string | null {
   return null;
 }
 
-/** Normalize a cited path to a repo-relative POSIX path, or null if it is not one. */
 function normalizeCitation(raw: string, worktreePath?: string): string | null {
   let value = raw.trim();
   for (let i = 0; i < 3; i += 1) {
@@ -190,7 +188,6 @@ function normalizeCitation(raw: string, worktreePath?: string): string | null {
   return segments.join("/");
 }
 
-/** Normalize a path that came from git ls-files, a directory walk, or pr.diff. */
 function normalizeRepoPath(raw: string): string | null {
   let value = raw.replace(/\\/g, "/").trim();
   value = value.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
@@ -815,7 +812,6 @@ function boundedDroppedPaths(dropped: readonly DroppedFinding[]): string[] {
   return out;
 }
 
-/** Only carry coverage entries the engine's synthesizeReview accepts. */
 function validCoverageFields(
   envelope: MstarReviewV1,
 ): Pick<MstarReviewV1, "coverage_notes" | "truncated_scopes"> {

@@ -33,7 +33,6 @@ export const CREDENTIAL_PAYLOAD_VERSION = 1;
 /** Provider id → ordered key pool (the order the credential store rows carry). */
 export type CredentialPools = Record<string, string[]>;
 
-/** Decoded payload plus whether its entries are proxy capability tokens. */
 type DecodedCredentialPayload = { pools: CredentialPools; capability: boolean };
 
 /** Serialize one payload for the runner's stdin (consumer side). */

@@ -245,7 +245,6 @@ function parseCustomProviderModelsMeta(
   return meta;
 }
 
-/** The stored snapshot's identity and the private URLs that fetch it. */
 type RunnerArtifactDescriptor = {
   attemptId: string;
   headSha: string;

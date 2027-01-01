@@ -49,7 +49,6 @@ export type BudgetExhaustedOutcome = {
   kind: "budget-exhausted";
   cause: "runner-deadline" | "consumer-deadline" | "sandbox-kill";
   budgetWindow: "runner" | "preparation";
-  /** Which limit set the stopped window: the tier's own ceiling, or the derived cap. */
   limitedBy: LimitedBy;
   tier: ReviewLevel;
   budgetMs: number;
