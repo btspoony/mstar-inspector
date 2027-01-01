@@ -463,6 +463,7 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
     expect(themeVars["color-secondary-hover"]).toBe("var(--secondary-hover)");
     expect(themeVars["color-destructive-hover"]).toBe("var(--destructive-hover)");
     expect(themeVars["color-sidebar-accent"]).toBe("var(--sidebar-accent)");
+    expect(themeVars["font-display"]).toBe("var(--font-display)");
   });
 
   test("every reference the hand-written stylesheets, shells and modules consume still names a token", () => {

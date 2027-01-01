@@ -476,7 +476,7 @@ const sidebarMenuButtonVariants = cva(
           "bg-background shadow-[0_0_0_1px_var(--sidebar-border)] hover:bg-sidebar-accent/40 hover:text-sidebar-accent-foreground",
       },
       size: {
-        default: "h-8 text-(length:--typo-label-13-size) leading-(--typo-label-13-line) tracking-(--typo-label-13-tracking) font-(weight:--typo-label-13-weight)",
+        default: "h-9 text-(length:--typo-label-13-size) leading-(--typo-label-13-line) tracking-(--typo-label-13-tracking) font-(weight:--typo-label-13-weight)",
         sm: "h-7 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight)",
         lg: "h-12 text-(length:--typo-label-13-size) leading-(--typo-label-13-line) tracking-(--typo-label-13-tracking) font-(weight:--typo-label-13-weight) group-data-[collapsible=icon]:p-0!",
       },

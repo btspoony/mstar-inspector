@@ -186,7 +186,7 @@ export function CommandPalette({
         aria-keyshortcuts="Meta+K Control+K"
         title={t(locale, "nav.commandPaletteAria")}
         onClick={() => setOpen(true)}
-        className="orbit-capsule inline-flex h-7 max-md:min-h-11 max-md:min-w-11 shrink-0 items-center gap-1.5 border border-(--border-default) bg-(--surface-recessed) px-2 text-xs text-(--text-muted) outline-none hover:text-(--text-primary) focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
+        className="orbit-capsule inline-flex h-8 max-md:min-h-11 max-md:min-w-11 shrink-0 items-center gap-1.5 border border-(--border-default) bg-(--surface-recessed) px-2 text-xs text-(--text-muted) outline-none hover:text-(--text-primary) focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
       >
         <Search aria-hidden="true" className="size-3.5 shrink-0" />
         <span className="hidden md:inline">{t(locale, "nav.commandPaletteTrigger")}</span>

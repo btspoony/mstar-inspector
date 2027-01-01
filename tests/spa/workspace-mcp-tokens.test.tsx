@@ -601,7 +601,7 @@ describe("workspace MCP tokens row", () => {
     try {
       const mintButton = findButton(page.row(), t("en", "workspace.mcpTokensMintAction"));
       expect(mintButton?.disabled).toBe(true);
-      expect(page.labelInput()?.classList.contains("h-(--control-h-md)")).toBe(true);
+      expect(page.labelInput()?.classList.contains("h-(--control-h-field)")).toBe(true);
       expect(mintButton?.classList.contains("h-(--control-h-sm)")).toBe(true);
       expect(mintButton?.classList.contains("h-7.5")).toBe(false);
       const mintClasses = mintButton?.className.split(/\s+/) ?? [];

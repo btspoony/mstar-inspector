@@ -150,6 +150,7 @@
   --radius-xl: var(--radius-container);
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
+  --font-display: var(--font-display);
 }
 
 /* Body canvas (v0.3.4): the SPA paints the page canvas itself. Deliberate
