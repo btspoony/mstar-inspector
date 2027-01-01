@@ -226,8 +226,8 @@ function RepositoryComboboxPanel({
                 disabled={rowDisabled || busy}
                 className={cn(
                   "flex w-full items-center justify-between gap-2 bg-transparent px-3 py-2 text-left text-sm text-(--text-primary) transition-colors duration-(--duration-fast) ease-(--ease-out)",
-                  !rowDisabled && !busy && "cursor-pointer hover:bg-(--surface-overlay)",
-                  isActive && "bg-(--surface-overlay)",
+                  !rowDisabled && !busy && "cursor-pointer hover:bg-(--surface-raised)",
+                  isActive && "bg-(--surface-raised)",
                   (rowDisabled || busy) && "cursor-not-allowed opacity-55",
                 )}
                 onMouseMove={() => {
@@ -363,6 +363,7 @@ export function RepositoryCombobox({
     <div className="flex flex-col gap-2">
       <div ref={rootRef} className="relative" data-slot="repo-combobox">
         <div
+          data-slot="repo-combobox-trigger"
           data-disabled={String(disabled)}
           className={cn(
             "flex h-(--field-height) items-center gap-2 rounded-sm border border-(--field-border) bg-(--field-bg) px-3 transition-colors duration-(--duration-fast) ease-(--ease-out)",

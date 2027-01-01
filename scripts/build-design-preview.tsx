@@ -266,10 +266,11 @@ function typeSpecimens(semantic: Readonly<Record<string, string>>): string[] {
   return [
     "<h2>Type</h2>",
     ...roles.map((role) => {
-      const declarations = Object.entries(TYPO_PROPERTY).map(([slot, property]) => {
-        tokensOf(semantic, `typo-${role}-${slot}`, `the ${role} type role`);
-        return `${property}: var(--typo-${role}-${slot});`;
-      });
+      const declarations = Object.entries(TYPO_PROPERTY).flatMap(([slot, property]) =>
+        semantic[`typo-${role}-${slot}`] === undefined
+          ? []
+          : [`${property}: var(--typo-${role}-${slot});`],
+      );
       return `<p class="type-sample" data-typo="${role}" style="${declarations.join("")}">Aa 0123 — ${role}</p>`;
     }),
   ];

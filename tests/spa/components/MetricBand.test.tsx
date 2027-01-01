@@ -27,8 +27,12 @@ describe("MetricBand", () => {
       four.map((metric) => [String(metric.key), String(metric.value)]),
     );
     for (const value of slotTags(html, "metric-value")) {
-      expect(value).toContain("font-mono");
+      expect(value).toContain("font-display");
+      expect(value).toContain("text-(length:--typo-numeral-28-size)");
       expect(value).toContain("tabular-nums");
+    }
+    for (const key of slotTags(html, "metric-key")) {
+      expect(key).toContain("text-(length:--typo-meta-12-size)");
     }
   });
 

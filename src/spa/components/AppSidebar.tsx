@@ -174,7 +174,7 @@ export function MobileTopUpStrip() {
       data-balance-tier={model.tier}
       aria-label={model.actionLabel !== null ? `${model.label} · ${model.actionLabel}` : model.label}
       onClick={model.onActivate}
-      className="flex w-full shrink-0 border-b border-(--border-subtle) bg-(--surface-shell) px-(--spacing-3) py-(--spacing-2) outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-(--focus-ring) md:hidden"
+      className="flex min-h-11 w-full shrink-0 border-b border-(--border-subtle) bg-(--surface-shell) px-(--spacing-3) py-(--spacing-2) outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-(--focus-ring) desktop:hidden"
     >
       <span
         className={`flex w-full items-center justify-between gap-(--spacing-2) rounded-(--radius-control) px-2.5 py-1.5 text-left text-(length:--typo-label-12-size) font-medium ${PILL_TONE[model.tier].box}`}
@@ -204,7 +204,7 @@ function SidebarNavBody({
     <>
       <SidebarHeader className={`border-b border-sidebar-border ${collapsed ? "p-2" : "p-3"}`}>
         <a
-          className={`flex items-center gap-2 rounded-sm px-2 py-1 text-sidebar-foreground no-underline outline-none transition-[color,background-color] duration-(--duration-base) ease-(--ease-in-out) hover:bg-sidebar-accent/40 hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring ${collapsed ? "justify-center px-0" : ""}`}
+          className={`flex mobile:min-h-11 items-center gap-2 rounded-sm px-2 py-1 text-sidebar-foreground no-underline outline-none transition-[color,background-color] duration-(--duration-base) ease-(--ease-in-out) hover:bg-sidebar-accent/40 hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring ${collapsed ? "justify-center px-0" : ""}`}
           href={model.brandHref}
           title={collapsed ? model.brand : undefined}
           onClick={(event) => {
@@ -247,7 +247,7 @@ function SidebarNavBody({
                         asChild
                         isActive={item.current}
                         tooltip={item.label}
-                        className={`relative data-[active=true]:before:absolute data-[active=true]:before:-left-2 data-[active=true]:before:top-1.5 data-[active=true]:before:bottom-1.5 data-[active=true]:before:w-0.5 data-[active=true]:before:rounded-full data-[active=true]:before:bg-(--brand-mark-gold) data-[active=true]:bg-(--surface-raised) data-[active=true]:text-(--text-primary) data-[active=true]:shadow-[inset_0_0_0_1px_var(--border-default)] ${collapsed ? "justify-center" : ""}`}
+                        className={`orbit-nav-item relative mobile:min-h-11 ${collapsed ? "justify-center" : ""}`}
                       >
                         <a
                           href={item.href}
@@ -307,7 +307,7 @@ function SidebarNavBody({
                   : pillModel.label
               }
               onClick={pillModel.onActivate}
-              className={`flex w-full items-center justify-between gap-(--spacing-2) rounded-(--radius-control) px-2.5 py-2 text-left text-(length:--typo-label-12-size) outline-none transition-colors duration-(--duration-base) ease-(--ease-in-out) focus-visible:ring-2 focus-visible:ring-(--focus-ring) ${collapsed ? "justify-center px-0" : ""} ${PILL_TONE[pillModel.tier].box}`}
+              className={`flex min-h-11 w-full items-center justify-between gap-(--spacing-2) rounded-(--radius-control) px-2.5 py-2 text-left text-(length:--typo-label-12-size) outline-none transition-colors duration-(--duration-base) ease-(--ease-in-out) focus-visible:ring-2 focus-visible:ring-(--focus-ring) ${collapsed ? "justify-center px-0" : ""} ${PILL_TONE[pillModel.tier].box}`}
             >
               {collapsed ? (
                 <span aria-hidden="true" className={`size-2 shrink-0 rounded-(--radius-pill) ${PILL_TONE[pillModel.tier].dot}`} />
@@ -336,7 +336,7 @@ function SidebarNavBody({
                 <SidebarMenuButton
                   asChild
                   tooltip={model.operatorLink.label}
-                  className={collapsed ? "justify-center" : undefined}
+                  className={`orbit-nav-item mobile:min-h-11 ${collapsed ? "justify-center" : ""}`}
                 >
                   <a
                     href={model.operatorLink.href}
@@ -361,7 +361,7 @@ export function AppSidebar({ model, collapsed = false }: { model: SidebarModel; 
       collapsible="none"
       data-collapsed={collapsed ? "true" : "false"}
       data-state={collapsed ? "collapsed" : "expanded"}
-      className={`h-full max-md:hidden shrink-0 overflow-hidden transition-[width] duration-(--duration-base) ease-(--ease-in-out) ${collapsed ? "w-14" : ""}`}
+      className={`orbit-sidebar ${collapsed ? "orbit-sidebar-collapsed w-14" : ""} h-full mobile:hidden shrink-0 overflow-hidden transition-[width] duration-(--duration-base) ease-(--ease-in-out)`}
       role="navigation"
       aria-label={model.navLabel}
     >
@@ -371,8 +371,8 @@ export function AppSidebar({ model, collapsed = false }: { model: SidebarModel; 
 }
 
 /**
- * Narrow-screen (< md) navigation drawer content. Rendered inside the shell's
- * Sheet root so the header's SheetTrigger owns open/close focus return.
+ * Narrow-screen (<= 850px) navigation drawer content. Rendered inside the
+ * shell's Sheet root so the header's SheetTrigger owns open/close focus return.
  */
 export function AppSidebarSheet({
   model,
@@ -386,7 +386,7 @@ export function AppSidebarSheet({
   return (
     <SheetContent
       side="left"
-      className="w-72 max-w-[85vw] gap-0 bg-sidebar p-0 text-sidebar-foreground md:hidden"
+      className="w-72 max-w-[85vw] gap-0 bg-sidebar p-0 text-sidebar-foreground [&>button]:inline-flex [&>button]:size-11 [&>button]:items-center [&>button]:justify-center desktop:hidden"
       onCloseAutoFocus={onCloseAutoFocus}
     >
       <SheetHeader className="sr-only">

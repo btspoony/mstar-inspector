@@ -23,7 +23,7 @@ describe("design-system preview", () => {
     expect(coverage.controlHeights).toBe(coverage.expectedControlHeights);
     expect(coverage.remaps).toBe(coverage.expectedRemaps);
     expect(coverage.expectedTonePairs).toBe(30);
-    expect(coverage.expectedControlHeights).toBe(8);
+    expect(coverage.expectedControlHeights).toBe(10);
   });
 
   test("renders one section per theme, carrying that theme's own values", () => {

@@ -579,6 +579,19 @@ describe("CommandPalette", () => {
     expect(view.win.location.pathname).toBe("/dashboard/acme/insights");
   });
 
+  test("palette trigger and items carry the orbit-notch hooks with the active row marked", async () => {
+    const view = await mountPalette();
+    const trigger = view.container.querySelector('[data-slot="command-palette-trigger"]');
+    expect(trigger?.className).toContain("orbit-capsule");
+    await keydown(view.win, view.win, "k", { metaKey: true });
+    await settle(4);
+    expect(view.dialog()?.querySelector(".orbit-palette-search")).not.toBeNull();
+    const options = view.options();
+    expect(options.length).toBeGreaterThan(0);
+    for (const option of options) expect(option.className).toContain("orbit-palette-item");
+    expect(options[0]?.getAttribute("data-active")).toBe("true");
+  });
+
   test("palette toggles Dark/Light theme and switches locale via callbacks", async () => {
     const view = await mountPalette();
     await keydown(view.win, view.win, "k", { metaKey: true });

@@ -223,7 +223,7 @@ header .user a {
   font-size: var(--typo-button-12-size);
   font-weight: var(--typo-button-12-weight);
 }
-header .user a:hover { background: var(--surface-overlay); }
+header .user a:hover { background: var(--surface-raised); }
 header .user a:focus-visible { outline: none; box-shadow: var(--focus-halo); }
 header .user span { padding: 0 var(--spacing-2); color: var(--text-secondary); white-space: nowrap; }
 .banner a { color: inherit; }
@@ -374,7 +374,7 @@ main.task.refusal .brand { display: flex; width: fit-content; margin-bottom: var
 .rows li { display: flex; align-items: center; gap: var(--spacing-3); min-height: var(--row-h-compact); padding: 9px 12px; background: var(--surface-inset); }
 .rows .repo { flex: 0 1 auto; min-width: 76px; overflow: hidden; text-overflow: ellipsis; font-family: var(--font-mono); font-size: var(--typo-label-14-size); white-space: nowrap; }
 .rows .pill:first-of-type { margin-left: auto; }
-.choices li.selected { background: var(--surface-overlay); }
+.choices li.selected { background: var(--surface-raised); }
 .choices .pick { flex: 1; min-width: 0; font-size: var(--typo-label-14-size); font-weight: var(--typo-label-14-weight); }
 .choices form { margin: 0; }
 .pill {
@@ -431,7 +431,7 @@ main.task.refusal .task-notice { margin-top: 0; }
 .btn-primary { background: var(--button-primary-bg); border-color: var(--button-primary-border); color: var(--button-primary-fg); }
 .btn-primary:hover { background: var(--button-primary-hover-bg); }
 .btn-secondary { background: var(--button-secondary-bg); border-color: var(--button-secondary-border); color: var(--button-secondary-fg); }
-.btn-secondary:hover { background: var(--surface-overlay); }
+.btn-secondary:hover { background: var(--surface-raised); }
 .btn-sm { height: var(--button-height-sm); padding: var(--button-padding-sm); }
 .task-link { color: var(--focus-ring); text-decoration: none; font-size: var(--typo-copy-14-size); }
 .task-link:hover { text-decoration: underline; }

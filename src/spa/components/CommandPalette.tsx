@@ -186,7 +186,7 @@ export function CommandPalette({
         aria-keyshortcuts="Meta+K Control+K"
         title={t(locale, "nav.commandPaletteAria")}
         onClick={() => setOpen(true)}
-        className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-(--border-default) bg-(--surface-recessed) px-2 text-xs text-(--text-muted) outline-none hover:text-(--text-primary) focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
+        className="orbit-capsule inline-flex h-8 max-md:min-h-11 max-md:min-w-11 shrink-0 items-center gap-1.5 border border-(--border-default) bg-(--surface-recessed) px-2 text-xs text-(--text-muted) outline-none hover:text-(--text-primary) focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
       >
         <Search aria-hidden="true" className="size-3.5 shrink-0" />
         <span className="hidden md:inline">{t(locale, "nav.commandPaletteTrigger")}</span>
@@ -203,10 +203,10 @@ export function CommandPalette({
             event.preventDefault();
             inputRef.current?.focus();
           }}
-          className="top-24 translate-y-0 gap-0 overflow-hidden rounded-lg border-(--border-default) bg-(--surface-overlay) p-0 shadow-(--shadow-pop) sm:max-w-xl"
+          className="top-24 translate-y-0 gap-0 overflow-hidden rounded-(--radius-container) border-(--border-default) bg-(--surface-overlay) p-0 shadow-(--shadow-pop) sm:max-w-xl"
         >
           <DialogTitle className="sr-only">{t(locale, "nav.commandPaletteAria")}</DialogTitle>
-          <div className="flex items-center gap-2 border-b border-(--border-subtle) px-3 py-2.5">
+          <div className="orbit-palette-search flex items-center gap-2 border-b border-(--border-subtle) px-3 py-2.5">
             <Search aria-hidden="true" className="size-4 shrink-0 text-(--text-faint)" />
             <input
               ref={inputRef}
@@ -254,11 +254,7 @@ export function CommandPalette({
                     }}
                     onKeyDown={(event) => onOptionKeyDown(event, index)}
                     onClick={() => execute(index)}
-                    className={`flex cursor-pointer items-center justify-between gap-3 rounded-md px-2.5 py-2 text-left text-sm ${
-                      active
-                        ? "bg-(--surface-inset) text-(--text-primary)"
-                        : "text-(--text-secondary) hover:bg-(--surface-inset)"
-                    }`}
+                    className="orbit-palette-item flex cursor-pointer items-center justify-between gap-3 rounded-(--radius-container) px-2.5 py-2 text-left text-sm text-(--text-secondary)"
                   >
                     <span className="min-w-0 truncate">{item.label}</span>
                     <span className="shrink-0 text-xs text-(--text-faint)">{item.tag}</span>

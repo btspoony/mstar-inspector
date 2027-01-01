@@ -186,8 +186,22 @@ describe("source → fixture → DESIGN.md chain", () => {
       if (role !== undefined) roles.add(role);
     }
     expect(Object.keys(fm.typography).sort()).toEqual([...roles].sort());
-    for (const entry of Object.values(fm.typography)) {
-      expect(Object.keys(entry).sort()).toEqual([...TYPO_FIELDS].sort());
+    const canonicalRoles: Record<string, true> = {
+      "display-24": true,
+      "title-16": true,
+      "body-14": true,
+      "dense-13": true,
+      "meta-12": true,
+      "micro-11": true,
+      "numeral-28": true,
+      "mono-12": true,
+    };
+    for (const role of Object.keys(canonicalRoles)) expect(fm.typography[role], role).toBeDefined();
+    for (const [role, entry] of Object.entries(fm.typography)) {
+      const fields = Object.hasOwn(canonicalRoles, role)
+        ? TYPO_FIELDS.filter((field) => field !== "fontWeight")
+        : TYPO_FIELDS;
+      expect(Object.keys(entry).sort(), role).toEqual([...fields].sort());
     }
 
     const spacingFixture: Record<string, string> = {};
@@ -257,7 +271,7 @@ describe("DESIGN.md theme and version contract", () => {
   test("dotted version, matching change-note, dark default, manual toggle", async () => {
     const fm = await loadFrontmatter();
     const version = String(fm.version);
-    expect(version).toBe("0.9");
+    expect(version).toBe("1.0");
     expect(version).toMatch(/^\d+\.\d+(?:\.\d+)?$/);
     expect(fm.description).toContain(`v${version}`);
     expect(fm.defaultTheme).toBe("dark");
@@ -301,6 +315,7 @@ describe("src/spa/styles/tokens.css ↔ fixture ↔ DESIGN.md", () => {
 
     expect(rootVars["spacing-24"]).toBe("96px");
     expect(rootVars["control-h-md"]).toBe("30px");
+    expect(rootVars["control-h-field"]).toBe("34px");
     expect(rootVars["control-h-lg"]).toBe("38px");
     expect(rootVars["tab-h"]).toBe("36px");
     expect(rootVars["radius-control"]).toBe("6px");
@@ -437,7 +452,7 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
     expect(rootVars["ring"]).toBe("var(--focus-ring)");
     expect(rootVars["sidebar-ring"]).toBe("var(--focus-ring)");
 
-    expect(css).not.toMatch(/var\(--(?:background|gray|brand|red|blue|amber|green|teal|pink|purple)-/);
+    expect(css).not.toMatch(/var\(--(?:background-|gray-|brand-\d|red-|blue-|amber-|green-|teal-|pink-|purple-)/);
 
     expect(rootVars["destructive-hover"]).toBe(rootVars["destructive"]);
     const guarded = extractBlock(css, "@supports (color: color-mix(in srgb, red, blue)) {");
@@ -448,6 +463,7 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
     expect(themeVars["color-secondary-hover"]).toBe("var(--secondary-hover)");
     expect(themeVars["color-destructive-hover"]).toBe("var(--destructive-hover)");
     expect(themeVars["color-sidebar-accent"]).toBe("var(--sidebar-accent)");
+    expect(themeVars["font-display"]).toBe("var(--font-display)");
   });
 
   test("every reference the hand-written stylesheets, shells and modules consume still names a token", () => {
@@ -739,7 +755,10 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
 describe("DESIGN.md self-hosted Outfit typeface", () => {
   const FONTS_CSS = new URL("../../src/spa/styles/fonts.css", import.meta.url);
   const FONT_DIR = fileURLToPath(new URL("../../src/spa/assets/fonts/", import.meta.url));
-  const OUTFIT_STACK = '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+  const SANS_STACK =
+    'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif';
+  const DISPLAY_STACK =
+    '"Outfit", "Avenir Next", system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
   const MONO_STACK = '"JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
   const VENDORED = ["outfit-latin-variable.woff2"];
 
@@ -770,24 +789,28 @@ describe("DESIGN.md self-hosted Outfit typeface", () => {
     }
   });
 
-  test("the Outfit and mono stacks are identical at all three value sites", async () => {
+  test("the Dawn Brass type stacks are identical at all three value sites", async () => {
     const fm = await loadFrontmatter();
     const css = await Bun.file(TOKENS_CSS).text();
     const { errorPage } = await import("../../src/dashboard/views");
 
     for (const [name, fields] of Object.entries(fm.typography)) {
-      if (name === "mono-13") continue;
-      expect(fields.fontFamily, name).toBe(OUTFIT_STACK);
+      const stack = /^(?:display|numeral)-/.test(name)
+        ? DISPLAY_STACK
+        : name.startsWith("mono")
+          ? MONO_STACK
+          : SANS_STACK;
+      expect(fields.fontFamily, name).toBe(stack);
     }
-    expect(fm.typography["mono-13"]!.fontFamily).toBe(MONO_STACK);
 
     const rootProps = cssCustomProperties(extractBlock(css, ":root {"));
-    expect(rootProps["font-sans"]).toBe(OUTFIT_STACK);
+    expect(rootProps["font-sans"]).toBe(SANS_STACK);
+    expect(rootProps["font-display"]).toBe(DISPLAY_STACK);
     expect(rootProps["font-mono"]).toBe(MONO_STACK);
 
     const html = errorPage("boom");
     const style = html.slice(html.indexOf("<style>"), html.indexOf("</style>"));
-    expect(style.match(/--font-sans: ([^;]+);/)?.[1]).toBe(OUTFIT_STACK);
+    expect(style.match(/--font-sans: ([^;]+);/)?.[1]).toBe(SANS_STACK);
   });
 
   test("vendored binaries are real woff2, inside the 150KB budget, with the OFL license", () => {

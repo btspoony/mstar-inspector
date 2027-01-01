@@ -652,7 +652,7 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
         expect(chip.className).toContain("px-2");
       }
       const search = container.querySelector('input[type="search"]') as HTMLElement;
-      expect(search.className).toContain("h-(--control-h-md)");
+      expect(search.className).toContain("h-(--control-h-field)");
       expect(search.parentElement?.querySelector("svg")).not.toBeNull();
     });
   });

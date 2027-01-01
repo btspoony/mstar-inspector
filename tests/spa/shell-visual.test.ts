@@ -138,10 +138,15 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(sidebar).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
-  test("active nav carries a 2px Dawn Brass left bar on brand tokens without touching hover /40 or motion rules", () => {
-    expect(sidebar).toContain("data-[active=true]:before:w-0.5");
-    expect(sidebar).toContain("data-[active=true]:before:bg-(--brand-mark-gold)");
-    expect(sidebar).not.toContain("data-[active=true]:before:bg-(--tone-accent-fg)");
+  test("active nav rides the orbit-notch fused tab hooks instead of the retired vertical gold bar", () => {
+    expect(sidebar).toContain("orbit-sidebar");
+    expect(sidebar).toContain("orbit-sidebar-collapsed");
+    expect(sidebar).toContain("orbit-nav-item");
+    expect(sidebar).not.toContain("before:w-0.5");
+    const goldBeforeLines = sidebar
+      .split("\n")
+      .filter((line) => line.includes("before:") && line.includes("brand-mark-gold"));
+    expect(goldBeforeLines).toEqual([]);
   });
 
   test("desktop sidebar collapse state switches width and label visibility on the motion-token clock", () => {
@@ -193,10 +198,11 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(withCount).toContain("justify-center");
     expect(renderCollapsed(0)).not.toContain("data-slot=\"nav-reviewing-count\"");
   });
-  test("navbar is a 48px quiet shell bar on hairline and shell surface tokens, zero raw hex", () => {
+  test("navbar is a compact 52px mobile / 56px desktop shell bar on hairline and shell surface tokens, zero raw hex", () => {
     const headerTag = layout.match(/<header[^>]*>/)?.[0] ?? "";
-    expect(headerTag).toContain("h-12");
-    expect(headerTag).not.toContain("h-14");
+    expect(headerTag).toContain("h-13");
+    expect(headerTag).toContain("desktop:h-14");
+    expect(headerTag).not.toContain("h-12");
     expect(headerTag).toContain("bg-(--surface-shell)");
     expect(headerTag).toContain("border-b border-(--border-subtle)");
     expect(layout).toMatch(/<header[^>]*bg-\(--[a-z0-9-]+\)/);
@@ -266,6 +272,31 @@ describe("sidebar hover hierarchy recipe (AD-622)", () => {
     }
     expect(appSidebar).toMatch(/hover:text-[^\s"]+/);
     expect(appSidebar).not.toMatch(hoverMotion);
+  });
+});
+
+describe("desktop fused sidebar tab (memo-005)", () => {
+  const fusedBlock =
+    themeCSS.match(/@media\s*\(\s*min-width\s*:\s*851px\s*\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+  const activeRule =
+    fusedBlock.match(
+      /\[data-slot="sidebar"\]\[data-state="expanded"\] \[data-slot="sidebar-menu-button"\]\[data-active="true"\][^{]*\{([^}]*)\}/,
+    )?.[1] ?? "";
+
+  test("the active tab spans the 8px group padding to the sidebar edge", () => {
+    expect(fusedBlock).not.toBe("");
+    expect(activeRule).toMatch(/width:\s*calc\(100%\s*\+\s*8px\)/);
+    expect(activeRule).toMatch(/margin-right:\s*-1px\b/);
+  });
+
+  test("the active tab unclips its concave fillets and the scroll container reserves their extents", () => {
+    expect(activeRule).toMatch(/overflow:\s*visible\b/);
+    const contentRule =
+      fusedBlock.match(
+        /\[data-slot="sidebar"\]\[data-state="expanded"\] \[data-slot="sidebar-content"\]\s*\{([^}]*)\}/,
+      )?.[1] ?? "";
+    expect(contentRule).toMatch(/padding-(?:top|block)\s*:/);
+    expect(contentRule).toMatch(/padding-(?:bottom|block)\s*:/);
   });
 });
 

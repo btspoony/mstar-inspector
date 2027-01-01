@@ -18,7 +18,9 @@ describe("PageHeader", () => {
     const [headerTag = ""] = html.match(/<header[^>]*>/) ?? [];
     expect(headerTag).not.toContain("border-b");
     expect(html).not.toContain("bg-(--surface-shell)");
-    expect(html).toContain("--typo-heading-20-size");
+    expect(html).toContain("--typo-display-24-size");
+    expect(html).toContain("font-display");
+    expect(html).toContain("font-semibold");
   });
 
   test("subtitle is optional and follows the title", () => {
@@ -27,6 +29,7 @@ describe("PageHeader", () => {
 
     const html = render({ title: "Members", description: "Visible to members" });
     expect(html).toContain('data-slot="page-header-subtitle"');
+    expect(html).toContain("--typo-meta-12-size");
     expect(html).toContain(">Visible to members</p>");
     expect(html.indexOf("<h1")).toBeLessThan(html.indexOf("Visible to members"));
   });

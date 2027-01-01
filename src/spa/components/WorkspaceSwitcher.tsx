@@ -118,7 +118,7 @@ export function WorkspaceSwitcher({
             variant="outline"
             size="sm"
             title={current?.name ?? model.label}
-            className="h-auto min-h-7 w-full max-w-full min-w-0 shrink gap-1.5 rounded-md border-(--border-subtle) bg-(--surface-card) px-2 py-1 text-(length:--typo-label-12-size) font-semibold whitespace-normal hover:border-(--border-default)"
+            className="h-auto min-h-7 max-md:min-h-11 w-full max-w-full min-w-0 shrink gap-1.5 rounded-md border-(--border-subtle) bg-(--surface-card) px-2 py-1 text-(length:--typo-label-12-size) font-semibold whitespace-normal hover:border-(--border-default)"
           >
             <span
               data-slot="workspace-switcher-name"

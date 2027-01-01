@@ -13,7 +13,7 @@ import type { FlashKind } from "./flash";
 import { PageNotice } from "./pages/PageNotice";
 import { botNameLabelOf, parsePullRequestList, parseTargets, scopedPullRequestsUrl, targetRepoLabelOf } from "./pages/data";
 import { documentFaceOf, pageDocumentTitle } from "./document-title";
-import { matchSpaRoute, workspaceRefOf } from "./routes";
+import { matchSpaRoute, workspaceRefOf, type SpaPageId, type SpaRoute } from "./routes";
 import { cachedApiJson } from "./query-cache";
 import {
   BREADCRUMB_LABELS_EVENT,
@@ -50,6 +50,33 @@ const FLASH_NOTICE: Record<
   workspaceUnavailable: { kind: "warn", key: "notice.warn.workspaceUnavailable" },
 };
 
+/** Task-driven content measures: scanning lists use the wide measure, detail
+ * pages keep the reading sheet, config rows stay calm and onboarding narrow. */
+const CONTENT_MEASURE = {
+  list: "max-w-[1280px]",
+  reading: "max-w-[880px]",
+  config: "max-w-[960px]",
+  onboarding: "max-w-[720px]",
+} as const;
+
+const CONFIG_PAGES: Partial<Record<SpaPageId, true>> = {
+  apps: true,
+  settings: true,
+  members: true,
+};
+
+export function contentMeasureOf(route: SpaRoute | null, search: string): string {
+  if (route === null) return CONTENT_MEASURE.list;
+  if (route.page === "onboarding") return CONTENT_MEASURE.onboarding;
+  if (CONFIG_PAGES[route.page] === true) return CONTENT_MEASURE.config;
+  if (route.page === "app-detail" || route.page === "bot-detail") return CONTENT_MEASURE.reading;
+  if (route.page === "repos" && route.targetId !== undefined) return CONTENT_MEASURE.reading;
+  if (route.page === "prs" && new URLSearchParams(search).get("pr") !== null) {
+    return CONTENT_MEASURE.reading;
+  }
+  return CONTENT_MEASURE.list;
+}
+
 function LoginChrome({ children }: { children: ReactNode }) {
   return <div className="min-h-svh bg-(--surface-page) text-(--text-primary) font-sans">{children}</div>;
 }
@@ -65,6 +92,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   const [navOpen, setNavOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [search, setSearch] = useState(() => (typeof window === "undefined" ? "" : window.location.search));
+  const contentMeasure = contentMeasureOf(routeMatch, search);
   const [reviewingCount, setReviewingCount] = useState(0);
   const [reposCount, setReposCount] = useState(0);
   const openedPathname = useRef(pathname);
@@ -219,11 +247,11 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
     setNavOpen(false);
   }, [pathname]);
 
-  // Keep the Sheet modal in sync with the md: visibility boundary: crossing
+  // Keep the Sheet modal in sync with the 851px visibility boundary: crossing
   // into desktop must never leave an invisible Sheet locking focus/scroll.
   useEffect(() => {
     if (!navOpen) return;
-    const mql = window.matchMedia("(min-width: 768px)");
+    const mql = window.matchMedia("(min-width: 851px)");
     const closeOnDesktop = () => {
       if (mql.matches) setNavOpen(false);
     };
@@ -277,14 +305,14 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
             tabIndex={-1}
             className="h-svh overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset print:h-auto print:overflow-visible"
           >
-            <header className="flex h-12 shrink-0 items-center justify-between gap-1 border-b border-(--border-subtle) bg-(--surface-shell) px-2 sm:gap-2 sm:px-4">
+            <header className="flex h-13 shrink-0 items-center justify-between gap-1 border-b border-(--border-subtle) bg-(--surface-shell) px-2 sm:gap-2 sm:px-4 desktop:h-14">
               <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
                 <SheetTrigger asChild>
                   <Button
                     type="button"
                     variant="ghost"
                     size="icon-sm"
-                    className="shrink-0 md:hidden"
+                    className="max-md:min-h-11 max-md:min-w-11 shrink-0 desktop:hidden"
                     aria-label={t(boot.locale, "nav.menuTrigger")}
                   >
                     <Menu aria-hidden="true" />
@@ -295,7 +323,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                   variant="ghost"
                   size="icon"
                   data-slot="sidebar-collapse-toggle"
-                  className="hidden shrink-0 md:inline-flex"
+                  className="hidden shrink-0 desktop:inline-flex"
                   aria-label={collapseLabel}
                   aria-expanded={!sidebarCollapsed}
                   title={`${collapseLabel} ([)`}
@@ -313,7 +341,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                     // Keep the PR `#N` current crumb on mobile per the 375px
                     // contract; other trails collapse like p1 so the switcher
                     // never squeezes or clips the current crumb.
-                    className={`${breadcrumb[breadcrumb.length - 1]?.label.startsWith("#") ? "flex" : "hidden sm:flex"} min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs whitespace-nowrap sm:gap-1.5 md:text-sm`}
+                    className={`${breadcrumb[breadcrumb.length - 1]?.label.startsWith("#") ? "flex" : "hidden sm:flex"} min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs whitespace-nowrap max-sm:flex-none sm:gap-1.5 md:text-sm`}
                   >
                     {breadcrumb.map((segment, index) => (
                       <Fragment key={`${segment.label}-${index}`}>
@@ -348,7 +376,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                   <span
                     data-slot="reviewing-pulse"
                     title={t(boot.locale, "nav.reviewingCount", { count: reviewingCount })}
-                    className="inline-flex h-7 max-w-24 shrink-0 items-center gap-1.5 rounded-(--radius-pill) border border-(--tone-warn-border) bg-(--tone-warn-bg) px-2 text-(length:--typo-label-12-size) font-medium text-(--tone-warn-fg) sm:max-w-none"
+                    className="inline-flex h-7 max-w-24 max-sm:hidden shrink-0 items-center gap-1.5 rounded-(--radius-pill) border border-(--tone-warn-border) bg-(--tone-warn-bg) px-2 text-(length:--typo-label-12-size) font-medium text-(--tone-warn-fg) sm:max-w-none"
                   >
                     <span
                       aria-hidden="true"
@@ -366,7 +394,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                   onThemeChange={applyTheme}
                   onSwitchLocale={switchLocale}
                 />
-                <Button type="button" variant="ghost" size="icon-sm" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
+                <Button type="button" variant="ghost" size="icon-sm" className="max-md:min-h-11 max-md:min-w-11" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
                   {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
                 </Button>
                 {boot.login ? (
@@ -398,7 +426,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                     onSubmit={() => rememberLocaleChoice(navbar.languageTarget)}
                   >
                     <input type="hidden" name="locale" value={navbar.languageTarget} />
-                    <Button type="submit" variant="ghost" size="sm" className="px-1.5 text-xs sm:px-3 sm:text-sm">
+                    <Button type="submit" variant="ghost" size="sm" className="max-md:min-h-11 px-1.5 text-xs sm:px-3 sm:text-sm">
                       {navbar.languageLabel}
                     </Button>
                   </form>
@@ -410,7 +438,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
               <div
                 id="content"
                 tabIndex={-1}
-                className="mx-auto w-full max-w-[1080px] outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset"
+                className={`mx-auto w-full ${contentMeasure} outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset`}
               >
                 <SupportNotice boot={boot} pathname={pathname} />
                 {flashNotice ? (

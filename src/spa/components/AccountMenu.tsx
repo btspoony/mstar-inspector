@@ -32,7 +32,7 @@ export function AccountMenu({
           data-slot="account-menu-trigger"
           aria-label={t(locale, "nav.accountMenuAria")}
           title={displayName}
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-(--border-strong) bg-(--surface-inset) text-xs font-semibold text-(--text-primary) outline-none transition-colors duration-(--duration-fast) ease-(--ease-in-out) hover:border-(--tone-accent-fg) focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
+          className="inline-flex size-7 max-md:min-h-11 max-md:min-w-11 shrink-0 items-center justify-center rounded-full border border-(--border-strong) bg-(--surface-inset) text-xs font-semibold text-(--text-primary) outline-none transition-colors duration-(--duration-fast) ease-(--ease-in-out) hover:border-(--tone-accent-fg) focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
         >
           {initials}
         </button>

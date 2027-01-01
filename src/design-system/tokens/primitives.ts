@@ -3,9 +3,9 @@
  * semantic layer names the jobs.
  *
  * The colour palette is compass D14: the 96 steps `tokens.css` declared are
- * reduced to the 26 the semantic bands consume. Dawn Brass recolors those
- * steps from the 17-role dual-theme table. Bands, not a hand-picked list,
- * decide them — surfaces from the neutral solids ladder, text from
+ * reduced to the 26 the semantic bands consume. Dawn Brass v1.0 recolors those
+ * steps from the dual-theme table in design-spec §3. Bands, not a hand-picked
+ * list, decide them — surfaces from the neutral solids ladder, text from
  * `gray-600/700/900/1000`, hairlines from `gray-alpha-400/500`,
  * tone-backgrounds from each family's 100 step, tone-borders from the 300-400
  * band, tone-foregrounds from family 700 (800 where 700 fails 4.5:1 against
@@ -23,38 +23,38 @@
 export type ThemeName = "dark" | "light";
 
 const survivorDark = {
-  "background-100": "#0b1524",
-  "background-200": "#17263b",
-  "background-300": "#20324b",
+  "background-100": "#0e1420",
+  "background-200": "#192334",
+  "background-300": "#1f2b3f",
 
-  "gray-200": "#1e2e45",
-  "gray-600": "#a3aec0",
-  "gray-700": "#a3aec0",
-  "gray-900": "#c9ced8",
-  "gray-1000": "#f5f1e8",
+  "gray-200": "#1b2638",
+  "gray-600": "#8c9cb3",
+  "gray-700": "#a0aec2",
+  "gray-900": "#cfd7e3",
+  "gray-1000": "#f3efe6",
 
-  "gray-alpha-400": "#2e3f57",
-  "gray-alpha-500": "#3d5270",
+  "gray-alpha-400": "#2b384d",
+  "gray-alpha-500": "#3d4f6a",
 
-  "brand-600": "#c9ced8",
-  "brand-700": "#bdb6ee",
+  "brand-600": "#cfd7e3",
+  "brand-700": "#b8b0ee",
 
-  "blue-700": "#ada3f5",
+  "blue-700": "#b8b0ee",
 
-  "red-100": "#3a1a21",
-  "red-400": "#7a3a45",
-  "red-700": "#ff8f9c",
+  "red-100": "#2e151d",
+  "red-400": "#6f313e",
+  "red-700": "#f47c8b",
 
-  "amber-100": "#3a260f",
-  "amber-400": "#7a5320",
-  "amber-600": "#ffb86a",
-  "amber-700": "#ffb86a",
+  "amber-100": "#2d1f0e",
+  "amber-400": "#6e4a1b",
+  "amber-600": "#f2b45a",
+  "amber-700": "#f2b45a",
 
-  "green-100": "#0f332c",
-  "green-300": "#1e6b57",
-  "green-400": "#1e6b57",
-  "green-700": "#6fddb4",
-  "green-800": "#6fddb4",
+  "green-100": "#0f2b25",
+  "green-300": "#1e5c4c",
+  "green-400": "#1e5c4c",
+  "green-700": "#5ad2a7",
+  "green-800": "#5ad2a7",
 
   "purple-700": "#c4b5fd",
 } as const;
@@ -63,38 +63,38 @@ export type SurvivorStep = keyof typeof survivorDark;
 type SurvivorColors = Readonly<Record<SurvivorStep, string>>;
 
 const survivorLight: SurvivorColors = {
-  "background-100": "#f6f3ec",
-  "background-200": "#fffdf8",
-  "background-300": "#ece7dc",
+  "background-100": "#faf9f6",
+  "background-200": "#f4f2ec",
+  "background-300": "#ffffff",
 
-  "gray-200": "#e3ddd0",
-  "gray-600": "#4a5463",
-  "gray-700": "#4a5463",
-  "gray-900": "#34445a",
-  "gray-1000": "#13233a",
+  "gray-200": "#e6e2d9",
+  "gray-600": "#556275",
+  "gray-700": "#465366",
+  "gray-900": "#303f54",
+  "gray-1000": "#121e30",
 
-  "gray-alpha-400": "#ccc4b3",
-  "gray-alpha-500": "#b3aa96",
+  "gray-alpha-400": "#cfc9bc",
+  "gray-alpha-500": "#b4ac9c",
 
-  "brand-600": "#34445a",
+  "brand-600": "#303f54",
   "brand-700": "#474889",
 
   "blue-700": "#4f4fa8",
 
-  "red-100": "#fbe7ea",
-  "red-400": "#e3a6b0",
-  "red-700": "#a82239",
+  "red-100": "#fbe9ec",
+  "red-400": "#e3a7b2",
+  "red-700": "#b4233c",
 
-  "amber-100": "#fdf0dc",
-  "amber-400": "#e7c58a",
-  "amber-600": "#764e00",
-  "amber-700": "#764e00",
+  "amber-100": "#fcf0dc",
+  "amber-400": "#e5c388",
+  "amber-600": "#8c5400",
+  "amber-700": "#8c5400",
 
-  "green-100": "#e0f5ec",
-  "green-300": "#9adbc4",
-  "green-400": "#9adbc4",
-  "green-700": "#00654a",
-  "green-800": "#00654a",
+  "green-100": "#e2f5ec",
+  "green-300": "#9bd9c3",
+  "green-400": "#9bd9c3",
+  "green-700": "#0b6b4f",
+  "green-800": "#0b6b4f",
 
   "purple-700": "#6d4fa8",
 };
@@ -127,7 +127,8 @@ export const transitionalSteps: TransitionalSteps = [];
 export const survivorSteps: readonly SurvivorStep[] = Object.keys(survivorDark) as SurvivorStep[];
 
 const invariant = {
-  "font-sans": '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+  "font-sans": 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif',
+  "font-display": '"Outfit", "Avenir Next", system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
   "font-mono": '"JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
   "breakpoint-sm": "640px",
   "breakpoint-md": "768px",

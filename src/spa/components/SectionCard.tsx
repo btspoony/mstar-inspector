@@ -26,7 +26,7 @@ export function SectionCardTitle({ className, ...props }: ComponentProps<typeof 
   return (
     <CardTitle
       className={cn(
-        "text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) tracking-(--typo-heading-16-tracking)",
+        "text-(length:--typo-title-16-size) leading-(--typo-title-16-line) tracking-(--typo-title-16-tracking)",
         className,
       )}
       {...props}

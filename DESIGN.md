@@ -1,7 +1,7 @@
 ---
-version: "0.9"
+version: "1.0"
 name: mstar-inspector Console
-description: "Dawn Brass v0.9 dual-theme design system for the mstar-inspector developer dashboard, aligned with inspector.mstar.page. Calm, authoritative, state through color + copy; a midnight navy surface ladder in dark (warm alabaster in light) carrying a deep recessed well plane (surface-recessed), solid slate and warm-stone hairlines, a twilight lavender accent, a pure monochrome primary CTA (ivory in dark, midnight navy in light), and brass reserved for the brand star mark, with focus reserved for links and keyboard focus. v0.8 retunes the surface ladder, opaque hairline ladder and six harmonious chart fills (all distinct from chart marks, >=4.01:1 on page/card/inset) while keeping the D14 26-survivor palette and the 153-token semantic layer (52 color tokens including per-theme brand-mark-navy / brand-mark-gold) that component and page code consume exclusively. Dark is the default theme — deterministic in every browser; the navbar theme toggle stores a manual choice (localStorage mstar.dashboard.theme, light|dark) and the stored choice wins; unset renders dark (the OS preference is not consulted); light is a first-class face, not a parity checkbox. Supersedes the earlier theme lock (2026-09-04, user instruction). Upstream direction: baseline reference → token source → generated stylesheet and fixture → this document; the document is raised onto the fixture, never the reverse. v0.9 compacts the control, row, tab and radius scale to the approved prototype and adds 13px/11px semantic typography roles."
+description: "Dawn Brass v1.0 dual-theme design system for the mstar-inspector developer dashboard, aligned with inspector.mstar.page. Calm, authoritative, state through color + copy; a midnight navy surface ladder in dark (warm alabaster in light) carrying a deep recessed well plane (surface-recessed), solid slate and warm-stone hairlines, a twilight lavender accent, a pure monochrome primary CTA (ivory in dark, midnight navy in light), and brass reserved for the brand star mark, with focus reserved for links and keyboard focus. v1.0 carries the Dawn Brass v1.0 dark/light palette (four distinct text steps, AA >= 4.5:1 on every text/surface and tone pair), eight canonical typography roles with legacy aliases kept deprecated, two-tier radii with no r2 alias, bare StatusBadge defaults, and the full-system orbit-notch optical rim grammar. Dark is the default theme — deterministic in every browser; the navbar theme toggle stores a manual choice (localStorage mstar.dashboard.theme, light|dark) and the stored choice wins; unset renders dark (the OS preference is not consulted); light is a first-class face, not a parity checkbox. Supersedes the earlier theme lock (2026-09-04, user instruction). Upstream direction: baseline reference → token source → generated stylesheet and fixture → this document; the document is raised onto the fixture, never the reverse."
 
 # Runtime default = dark. Top-level colors: mirrors themes.dark.colors so
 # {colors.X} component refs resolve to the console default. Light values
@@ -11,85 +11,85 @@ themeMechanism: "manual data-theme override (navbar toggle); unset = dark defaul
 
 colors:
   # survivor — surface planes (Dawn Brass midnight solids ladder)
-  background-100: "#0b1524"
-  background-200: "#17263b"
-  background-300: "#20324b"
-  gray-200: "#1e2e45"
-  gray-600: "#a3aec0"
-  gray-700: "#a3aec0"
-  gray-900: "#c9ced8"
-  gray-1000: "#f5f1e8"
-  gray-alpha-400: "#2e3f57"
-  gray-alpha-500: "#3d5270"
-  brand-600: "#c9ced8"
-  brand-700: "#bdb6ee"
-  blue-700: "#ada3f5"
-  red-100: "#3a1a21"
-  red-400: "#7a3a45"
-  red-700: "#ff8f9c"
-  amber-100: "#3a260f"
-  amber-400: "#7a5320"
-  amber-600: "#ffb86a"
-  amber-700: "#ffb86a"
-  green-100: "#0f332c"
-  green-300: "#1e6b57"
-  green-400: "#1e6b57"
-  green-700: "#6fddb4"
-  green-800: "#6fddb4"
+  background-100: "#0e1420"
+  background-200: "#192334"
+  background-300: "#1f2b3f"
+  gray-200: "#1b2638"
+  gray-600: "#8c9cb3"
+  gray-700: "#a0aec2"
+  gray-900: "#cfd7e3"
+  gray-1000: "#f3efe6"
+  gray-alpha-400: "#2b384d"
+  gray-alpha-500: "#3d4f6a"
+  brand-600: "#cfd7e3"
+  brand-700: "#b8b0ee"
+  blue-700: "#b8b0ee"
+  red-100: "#2e151d"
+  red-400: "#6f313e"
+  red-700: "#f47c8b"
+  amber-100: "#2d1f0e"
+  amber-400: "#6e4a1b"
+  amber-600: "#f2b45a"
+  amber-700: "#f2b45a"
+  green-100: "#0f2b25"
+  green-300: "#1e5c4c"
+  green-400: "#1e5c4c"
+  green-700: "#5ad2a7"
+  green-800: "#5ad2a7"
   purple-700: "#c4b5fd"
   # semantic — surfaces
-  surface-recessed: "#08101c"
-  surface-page: "#0b1524"
-  surface-shell: "#111d2f"
-  surface-raised: "#17263b"
-  surface-card: "#111d2f"
-  surface-inset: "#1e2e45"
-  surface-overlay: "#20324b"
-  surface-scrim: "#0b1524ad"
-  border-subtle: "#1f3046"
-  border-default: "#2e3f57"
-  border-strong: "#3d5270"
-  text-primary: "#f5f1e8"
-  text-secondary: "#c9ced8"
-  text-muted: "#a3aec0"
-  text-faint: "#a3aec0"
-  tone-neutral-bg: "#1e2e45"
-  tone-neutral-border: "#2e3f57"
-  tone-neutral-fg: "#c9ced8"
-  tone-neutral-solid: "#a3aec0"
-  tone-accent-bg: "#24213f"
-  tone-accent-border: "#5a548c"
-  tone-accent-fg: "#bdb6ee"
+  surface-recessed: "#070b12"
+  surface-page: "#0e1420"
+  surface-shell: "#090e17"
+  surface-raised: "#192334"
+  surface-card: "#131b29"
+  surface-inset: "#1b2638"
+  surface-overlay: "#1f2b3f"
+  surface-scrim: "#05080fc2"
+  border-subtle: "#1d2738"
+  border-default: "#2b384d"
+  border-strong: "#3d4f6a"
+  text-primary: "#f3efe6"
+  text-secondary: "#cfd7e3"
+  text-muted: "#a0aec2"
+  text-faint: "#8c9cb3"
+  tone-neutral-bg: "#1b2638"
+  tone-neutral-border: "#2b384d"
+  tone-neutral-fg: "#cfd7e3"
+  tone-neutral-solid: "#a0aec2"
+  tone-accent-bg: "#1f1d38"
+  tone-accent-border: "#4f4a7e"
+  tone-accent-fg: "#b8b0ee"
   tone-accent-solid: "#ede5d3"
-  tone-success-bg: "#0f332c"
-  tone-success-border: "#1e6b57"
-  tone-success-fg: "#6fddb4"
-  tone-success-solid: "#6fddb4"
-  tone-warn-bg: "#3a260f"
-  tone-warn-border: "#7a5320"
-  tone-warn-fg: "#ffb86a"
-  tone-warn-solid: "#ffb86a"
-  tone-danger-bg: "#3a1a21"
-  tone-danger-border: "#7a3a45"
-  tone-danger-fg: "#ff8f9c"
-  tone-danger-solid: "#ff8f9c"
+  tone-success-bg: "#0f2b25"
+  tone-success-border: "#1e5c4c"
+  tone-success-fg: "#5ad2a7"
+  tone-success-solid: "#5ad2a7"
+  tone-warn-bg: "#2d1f0e"
+  tone-warn-border: "#6e4a1b"
+  tone-warn-fg: "#f2b45a"
+  tone-warn-solid: "#f2b45a"
+  tone-danger-bg: "#2e151d"
+  tone-danger-border: "#6f313e"
+  tone-danger-fg: "#f47c8b"
+  tone-danger-solid: "#f47c8b"
   chart-1: "#b8b1eb"
   chart-2: "#52cfa3"
   chart-3: "#ebb065"
   chart-4: "#f07b8a"
   chart-5: "#7aa2f7"
   chart-6: "#b794f4"
-  chart-1-mark: "#bdb6ee"
-  chart-2-mark: "#6fddb4"
-  chart-3-mark: "#ffb86a"
-  chart-4-mark: "#ff8f9c"
-  chart-5-mark: "#ada3f5"
+  chart-1-mark: "#b8b0ee"
+  chart-2-mark: "#5ad2a7"
+  chart-3-mark: "#f2b45a"
+  chart-4-mark: "#f47c8b"
+  chart-5-mark: "#b8b0ee"
   chart-6-mark: "#c4b5fd"
-  brand-mark-navy: "#111d2f"
-  brand-mark-gold: "#ebcb84"
-  on-brand: "#0b1524"
-  on-danger-solid: "#0b1524"
-  focus-ring: "#ada3f5"
+  brand-mark-navy: "#090e17"
+  brand-mark-gold: "#e5c06e"
+  on-brand: "#090e17"
+  on-danger-solid: "#090e17"
+  focus-ring: "#b8b0ee"
 
 themes:
   default: dark
@@ -104,150 +104,150 @@ themes:
   dark:
     colors:
       # survivor — surface planes (Dawn Brass midnight solids ladder)
-      background-100: "#0b1524"
-      background-200: "#17263b"
-      background-300: "#20324b"
-      gray-200: "#1e2e45"
-      gray-600: "#a3aec0"
-      gray-700: "#a3aec0"
-      gray-900: "#c9ced8"
-      gray-1000: "#f5f1e8"
-      gray-alpha-400: "#2e3f57"
-      gray-alpha-500: "#3d5270"
-      brand-600: "#c9ced8"
-      brand-700: "#bdb6ee"
-      blue-700: "#ada3f5"
-      red-100: "#3a1a21"
-      red-400: "#7a3a45"
-      red-700: "#ff8f9c"
-      amber-100: "#3a260f"
-      amber-400: "#7a5320"
-      amber-600: "#ffb86a"
-      amber-700: "#ffb86a"
-      green-100: "#0f332c"
-      green-300: "#1e6b57"
-      green-400: "#1e6b57"
-      green-700: "#6fddb4"
-      green-800: "#6fddb4"
+      background-100: "#0e1420"
+      background-200: "#192334"
+      background-300: "#1f2b3f"
+      gray-200: "#1b2638"
+      gray-600: "#8c9cb3"
+      gray-700: "#a0aec2"
+      gray-900: "#cfd7e3"
+      gray-1000: "#f3efe6"
+      gray-alpha-400: "#2b384d"
+      gray-alpha-500: "#3d4f6a"
+      brand-600: "#cfd7e3"
+      brand-700: "#b8b0ee"
+      blue-700: "#b8b0ee"
+      red-100: "#2e151d"
+      red-400: "#6f313e"
+      red-700: "#f47c8b"
+      amber-100: "#2d1f0e"
+      amber-400: "#6e4a1b"
+      amber-600: "#f2b45a"
+      amber-700: "#f2b45a"
+      green-100: "#0f2b25"
+      green-300: "#1e5c4c"
+      green-400: "#1e5c4c"
+      green-700: "#5ad2a7"
+      green-800: "#5ad2a7"
       purple-700: "#c4b5fd"
       # semantic — surfaces
-      surface-recessed: "#08101c"
-      surface-page: "#0b1524"
-      surface-shell: "#111d2f"
-      surface-raised: "#17263b"
-      surface-card: "#111d2f"
-      surface-inset: "#1e2e45"
-      surface-overlay: "#20324b"
-      surface-scrim: "#0b1524ad"
-      border-subtle: "#1f3046"
-      border-default: "#2e3f57"
-      border-strong: "#3d5270"
-      text-primary: "#f5f1e8"
-      text-secondary: "#c9ced8"
-      text-muted: "#a3aec0"
-      text-faint: "#a3aec0"
-      tone-neutral-bg: "#1e2e45"
-      tone-neutral-border: "#2e3f57"
-      tone-neutral-fg: "#c9ced8"
-      tone-neutral-solid: "#a3aec0"
-      tone-accent-bg: "#24213f"
-      tone-accent-border: "#5a548c"
-      tone-accent-fg: "#bdb6ee"
+      surface-recessed: "#070b12"
+      surface-page: "#0e1420"
+      surface-shell: "#090e17"
+      surface-raised: "#192334"
+      surface-card: "#131b29"
+      surface-inset: "#1b2638"
+      surface-overlay: "#1f2b3f"
+      surface-scrim: "#05080fc2"
+      border-subtle: "#1d2738"
+      border-default: "#2b384d"
+      border-strong: "#3d4f6a"
+      text-primary: "#f3efe6"
+      text-secondary: "#cfd7e3"
+      text-muted: "#a0aec2"
+      text-faint: "#8c9cb3"
+      tone-neutral-bg: "#1b2638"
+      tone-neutral-border: "#2b384d"
+      tone-neutral-fg: "#cfd7e3"
+      tone-neutral-solid: "#a0aec2"
+      tone-accent-bg: "#1f1d38"
+      tone-accent-border: "#4f4a7e"
+      tone-accent-fg: "#b8b0ee"
       tone-accent-solid: "#ede5d3"
-      tone-success-bg: "#0f332c"
-      tone-success-border: "#1e6b57"
-      tone-success-fg: "#6fddb4"
-      tone-success-solid: "#6fddb4"
-      tone-warn-bg: "#3a260f"
-      tone-warn-border: "#7a5320"
-      tone-warn-fg: "#ffb86a"
-      tone-warn-solid: "#ffb86a"
-      tone-danger-bg: "#3a1a21"
-      tone-danger-border: "#7a3a45"
-      tone-danger-fg: "#ff8f9c"
-      tone-danger-solid: "#ff8f9c"
+      tone-success-bg: "#0f2b25"
+      tone-success-border: "#1e5c4c"
+      tone-success-fg: "#5ad2a7"
+      tone-success-solid: "#5ad2a7"
+      tone-warn-bg: "#2d1f0e"
+      tone-warn-border: "#6e4a1b"
+      tone-warn-fg: "#f2b45a"
+      tone-warn-solid: "#f2b45a"
+      tone-danger-bg: "#2e151d"
+      tone-danger-border: "#6f313e"
+      tone-danger-fg: "#f47c8b"
+      tone-danger-solid: "#f47c8b"
       chart-1: "#b8b1eb"
       chart-2: "#52cfa3"
       chart-3: "#ebb065"
       chart-4: "#f07b8a"
       chart-5: "#7aa2f7"
       chart-6: "#b794f4"
-      chart-1-mark: "#bdb6ee"
-      chart-2-mark: "#6fddb4"
-      chart-3-mark: "#ffb86a"
-      chart-4-mark: "#ff8f9c"
-      chart-5-mark: "#ada3f5"
+      chart-1-mark: "#b8b0ee"
+      chart-2-mark: "#5ad2a7"
+      chart-3-mark: "#f2b45a"
+      chart-4-mark: "#f47c8b"
+      chart-5-mark: "#b8b0ee"
       chart-6-mark: "#c4b5fd"
-      brand-mark-navy: "#111d2f"
-      brand-mark-gold: "#ebcb84"
-      on-brand: "#0b1524"
-      on-danger-solid: "#0b1524"
-      focus-ring: "#ada3f5"
+      brand-mark-navy: "#090e17"
+      brand-mark-gold: "#e5c06e"
+      on-brand: "#090e17"
+      on-danger-solid: "#090e17"
+      focus-ring: "#b8b0ee"
   light:
     colors:
       # survivor — surface planes (Dawn Brass alabaster ladder)
-      background-100: "#f6f3ec"
-      background-200: "#fffdf8"
-      background-300: "#ece7dc"
-      gray-200: "#e3ddd0"
-      gray-600: "#4a5463"
-      gray-700: "#4a5463"
-      gray-900: "#34445a"
-      gray-1000: "#13233a"
-      gray-alpha-400: "#ccc4b3"
-      gray-alpha-500: "#b3aa96"
-      brand-600: "#34445a"
+      background-100: "#faf9f6"
+      background-200: "#f4f2ec"
+      background-300: "#ffffff"
+      gray-200: "#e6e2d9"
+      gray-600: "#556275"
+      gray-700: "#465366"
+      gray-900: "#303f54"
+      gray-1000: "#121e30"
+      gray-alpha-400: "#cfc9bc"
+      gray-alpha-500: "#b4ac9c"
+      brand-600: "#303f54"
       brand-700: "#474889"
       blue-700: "#4f4fa8"
-      red-100: "#fbe7ea"
-      red-400: "#e3a6b0"
-      red-700: "#a82239"
-      amber-100: "#fdf0dc"
-      amber-400: "#e7c58a"
-      amber-600: "#764e00"
-      amber-700: "#764e00"
-      green-100: "#e0f5ec"
-      green-300: "#9adbc4"
-      green-400: "#9adbc4"
-      green-700: "#00654a"
-      green-800: "#00654a"
+      red-100: "#fbe9ec"
+      red-400: "#e3a7b2"
+      red-700: "#b4233c"
+      amber-100: "#fcf0dc"
+      amber-400: "#e5c388"
+      amber-600: "#8c5400"
+      amber-700: "#8c5400"
+      green-100: "#e2f5ec"
+      green-300: "#9bd9c3"
+      green-400: "#9bd9c3"
+      green-700: "#0b6b4f"
+      green-800: "#0b6b4f"
       purple-700: "#6d4fa8"
       # semantic — surfaces
-      surface-recessed: "#eae4d8"
-      surface-page: "#f6f3ec"
-      surface-shell: "#efeae0"
-      surface-raised: "#fffdf8"
-      surface-card: "#fffdf8"
-      surface-inset: "#e3ddd0"
-      surface-overlay: "#ece7dc"
-      surface-scrim: "#13233a52"
-      border-subtle: "#ddd6c7"
-      border-default: "#ccc4b3"
-      border-strong: "#b3aa96"
-      text-primary: "#13233a"
-      text-secondary: "#34445a"
-      text-muted: "#4a5463"
-      text-faint: "#4a5463"
-      tone-neutral-bg: "#e3ddd0"
-      tone-neutral-border: "#ccc4b3"
-      tone-neutral-fg: "#4a5463"
-      tone-neutral-solid: "#4a5463"
+      surface-recessed: "#f2f0ea"
+      surface-page: "#faf9f6"
+      surface-shell: "#ece9e2"
+      surface-raised: "#f4f2ec"
+      surface-card: "#ffffff"
+      surface-inset: "#e6e2d9"
+      surface-overlay: "#ffffff"
+      surface-scrim: "#121e3052"
+      border-subtle: "#e3dfd7"
+      border-default: "#cfc9bc"
+      border-strong: "#b4ac9c"
+      text-primary: "#121e30"
+      text-secondary: "#303f54"
+      text-muted: "#465366"
+      text-faint: "#556275"
+      tone-neutral-bg: "#e6e2d9"
+      tone-neutral-border: "#cfc9bc"
+      tone-neutral-fg: "#465366"
+      tone-neutral-solid: "#556275"
       tone-accent-bg: "#ecebf7"
-      tone-accent-border: "#b9b6e0"
+      tone-accent-border: "#b8b5de"
       tone-accent-fg: "#474889"
-      tone-accent-solid: "#13233a"
-      tone-success-bg: "#e0f5ec"
-      tone-success-border: "#9adbc4"
-      tone-success-fg: "#00654a"
-      tone-success-solid: "#00654a"
-      tone-warn-bg: "#fdf0dc"
-      tone-warn-border: "#e7c58a"
-      tone-warn-fg: "#764e00"
-      tone-warn-solid: "#764e00"
-      tone-danger-bg: "#fbe7ea"
-      tone-danger-border: "#e3a6b0"
-      tone-danger-fg: "#a82239"
-      tone-danger-solid: "#a82239"
+      tone-accent-solid: "#121e30"
+      tone-success-bg: "#e2f5ec"
+      tone-success-border: "#9bd9c3"
+      tone-success-fg: "#0b6b4f"
+      tone-success-solid: "#0b6b4f"
+      tone-warn-bg: "#fcf0dc"
+      tone-warn-border: "#e5c388"
+      tone-warn-fg: "#8c5400"
+      tone-warn-solid: "#8c5400"
+      tone-danger-bg: "#fbe9ec"
+      tone-danger-border: "#e3a7b2"
+      tone-danger-fg: "#b4233c"
+      tone-danger-solid: "#b4233c"
       chart-1: "#3d3f7d"
       chart-2: "#0f7256"
       chart-3: "#9a5b08"
@@ -255,98 +255,138 @@ themes:
       chart-5: "#2e5fa8"
       chart-6: "#5b3e96"
       chart-1-mark: "#474889"
-      chart-2-mark: "#00654a"
-      chart-3-mark: "#764e00"
-      chart-4-mark: "#a82239"
+      chart-2-mark: "#0b6b4f"
+      chart-3-mark: "#8c5400"
+      chart-4-mark: "#b4233c"
       chart-5-mark: "#4f4fa8"
       chart-6-mark: "#6d4fa8"
-      brand-mark-navy: "#0b1524"
-      brand-mark-gold: "#946a1c"
-      on-brand: "#faf7f0"
-      on-danger-solid: "#faf7f0"
+      brand-mark-navy: "#121e30"
+      brand-mark-gold: "#865a0d"
+      on-brand: "#faf9f6"
+      on-danger-solid: "#faf9f6"
       focus-ring: "#4f4fa8"
 
 typography:
+  display-24:
+    fontFamily: '"Outfit", "Avenir Next", system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontSize: "24px"
+    lineHeight: "30px"
+    letterSpacing: "-0.02em"
+  title-16:
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
+    fontSize: "16px"
+    lineHeight: "24px"
+    letterSpacing: "-0.01em"
+  body-14:
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
+    fontSize: "14px"
+    lineHeight: "21px"
+    letterSpacing: "0"
+  dense-13:
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
+    fontSize: "13px"
+    lineHeight: "18px"
+    letterSpacing: "0"
+  meta-12:
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
+    fontSize: "12px"
+    lineHeight: "16px"
+    letterSpacing: "0"
+  micro-11:
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
+    fontSize: "11px"
+    lineHeight: "14px"
+    letterSpacing: "0.02em"
+  numeral-28:
+    fontFamily: '"Outfit", "Avenir Next", system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontSize: "28px"
+    lineHeight: "30px"
+    letterSpacing: "-0.02em"
+  mono-12:
+    fontFamily: '"JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+    fontSize: "12px"
+    lineHeight: "18px"
+    letterSpacing: "0"
   heading-32:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "32px"
     fontWeight: "600"
     lineHeight: "1.2"
     letterSpacing: "-0.02em"
   heading-24:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "24px"
     fontWeight: "600"
     lineHeight: "1.25"
     letterSpacing: "-0.01em"
   heading-20:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "20px"
     fontWeight: "600"
     lineHeight: "1.3"
     letterSpacing: "-0.01em"
   heading-16:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "16px"
     fontWeight: "600"
     lineHeight: "1.4"
     letterSpacing: "0"
   label-14:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "14px"
     fontWeight: "500"
     lineHeight: "1.4"
     letterSpacing: "0"
   label-13:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "13px"
     fontWeight: "500"
     lineHeight: "1.4"
     letterSpacing: "0"
   label-12:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "12px"
     fontWeight: "500"
     lineHeight: "1.4"
     letterSpacing: "0.01em"
   label-11:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "11px"
     fontWeight: "500"
     lineHeight: "1.35"
     letterSpacing: "0.01em"
   copy-16:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "16px"
     fontWeight: "400"
     lineHeight: "1.6"
     letterSpacing: "0"
   copy-14:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "14px"
     fontWeight: "400"
     lineHeight: "1.55"
     letterSpacing: "0"
   copy-13:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "13px"
     fontWeight: "400"
     lineHeight: "1.5"
     letterSpacing: "0"
   button-14:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "14px"
     fontWeight: "500"
     lineHeight: "1.4"
     letterSpacing: "0"
   button-13:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "13px"
     fontWeight: "500"
     lineHeight: "1.4"
     letterSpacing: "0"
   button-12:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     fontSize: "12px"
     fontWeight: "500"
     lineHeight: "1.4"
@@ -539,6 +579,22 @@ reduction's 26 surviving step names, the semantic layer is the vocabulary every
 component consumes, and this file states what the machine truth already holds:
 where the two disagree, the fixture wins and this document is wrong.
 
+**v1.0 (Dawn Brass v1.0)** retunes every surface, border, text, tone, chart,
+brand and focus token to the Dawn Brass v1.0 table: dark ships
+`surface-recessed #070b12`, `surface-shell #090e17`, `surface-page #0e1420`,
+`surface-card #131b29`, `surface-raised #192334`, `surface-inset #1b2638`,
+`surface-overlay #1f2b3f`, four distinct text steps (`text-primary #f3efe6`,
+`text-secondary #cfd7e3`, `text-muted #a0aec2`, `text-faint #8c9cb3`), brand
+gold `#e5c06e` and focus `#b8b0ee`; light ships warm vellum
+`surface-shell #ece9e2`, page `#faf9f6`, card `#ffffff`, raised `#f4f2ec`,
+inset `#e6e2d9`, overlay `#ffffff`, four distinct text steps (`#121e30`,
+`#303f54`, `#465366`, `#556275`), brand gold `#865a0d` and focus `#4f4fa8`.
+Every `text-*` on `surface-page/card/shell/overlay/inset` and every
+`tone-*-fg` on `tone-*-bg` pair clears WCAG AA ≥ 4.5:1 in both themes — the
+`design-system-check.ts` gate measures all of them. The frontmatter below is
+the synced source of the exact per-token values; where older prose in this
+document still quotes a v0.9 hex, the frontmatter and token source govern.
+
 ## Upstream direction — baseline → tokens → fixture → this document
 
 One direction, four stations. Nothing is ever edited downstream and pushed
@@ -603,18 +659,13 @@ Apps install-state IA on 2026-12-03.
   providers, chains, seats, destructive ops. Providers before chains, seats
   after chains, destructive ops last. The baseline specimen is shorter and
   omits providers and seats.
-- **Sidebar** — three flat items (Apps, Members, Settings) in one group, no
-  group headings, and the shell model carries no group field. The baseline §7
-  sidebar is a pattern specimen with five links under three headings: 工作区
-  (应用, 成员), 设置 (模型提供方, 工作区设置), 支持 (帮助与工单). Three of
-  them are destinations here — 应用 and 成员 are the first two items, and
-  工作区设置 is the third, reached as Settings. The other two are not nav
-  destinations: model providers are a section inside an App's settings tab,
-  and help & tickets has no face at all (the only "support" surface is the
-  platform operator's read-only grant view). Headings over the three shipped
-  items would leave Settings alone under 设置 and give 支持 no child, so the
-  list stays flat. The operator console entry sits in the footer, outside the
-  item list.
+- **Sidebar** — the live sidebar IA is two groups, six items plus the footer:
+  `审查` holds `PR 队列` and `质量洞察`; `配置` holds `仓库`, `机器人`, `应用`
+  and `设置`; the platform operator entry `平台运营` sits in the footer,
+  outside the item list. The baseline §7 sidebar is a pattern specimen with
+  five links under three headings (工作区, 设置, 支持); model providers live
+  inside an App's settings tab and help & tickets has no face, so the shipped
+  groups follow the live shell model (`buildSidebarModel`) instead.
 - **Apps page IA** — two sections, not the baseline's one list. **Available
   Apps** stands above and answers "what can this workspace install": the
   workspace's Default App selector (managers and owners only), then one card
@@ -675,9 +726,9 @@ one file under `themes:`.
 
 | Layer | Count | Contains | May reference |
 |-------|-------|----------|---------------|
-| primitive | 32 | 26 palette steps, 2 font stacks, 4 breakpoints | nothing — raw values only |
-| semantic | 153 | 52 colour tokens, 7 control/tab/row heights, 3 radii, 9 spacing steps, 75 typography properties, 5 motion values, 2 shadows | the primitive layer |
-| component | 35 | button variants and sizes, the text field, the card | **the semantic layer only**, with two recorded carve-outs: `button-primary-hover-bg` names the primitive `brand-600` (the monochrome solid hover step: `#c9ced8` in dark, `#34445a` in light, distinct from the ivory/midnight `tone-accent-solid` fill, while the ops variant can still re-map it), and the padding values (`button-padding-xs/sm/md/lg`, `field-padding`) are literals, not tokens |
+| primitive | 33 | 26 palette steps, 3 font stacks, 4 breakpoints | nothing — raw values only |
+| semantic | 185 | 52 colour tokens, 7 control/tab/row heights, 3 radii, 9 spacing steps, 107 typography properties (8 canonical roles + deprecated aliases), 5 motion values, 2 shadows | the primitive layer |
+| component | 35 | button variants and sizes, the text field, the card | **the semantic layer only**, with two recorded carve-outs: `button-primary-hover-bg` names the primitive `brand-600` (the monochrome solid hover step: `#cfd7e3` in dark, `#303f54` in light, distinct from the ivory/midnight `tone-accent-solid` fill, while the ops variant can still re-map it), and the padding values (`button-padding-xs/sm/md/lg`, `field-padding`) are literals, not tokens |
 
 The boundary rule is a **fact** of the tree as of 2026-11-01 (the console
 migration): component and page
@@ -964,15 +1015,17 @@ Four named control heights — `control-h-xs` 24px, `control-h-sm` 26px,
 and two row heights — `row-h-compact` 34px, `row-h-comfort` 40px. A control
 picks a height token, never a raw number.
 
-Radius is two tiers plus the pill (AD-574): `radius-control` 6px — **the
-control tier** (buttons, inputs, selects, tab triggers, menu items; the
-user-directly-manipulated face) — and `radius-container` 10px — **the
-container tier** (cards, dialogs, popovers, panels), always exactly +4px
-above the control tier so nesting reads as deliberate. `radius-pill`
-(9999px) stays pill-only: badges, avatars, spinners. The shadcn bridge maps
-`--radius-lg`/`--radius-xl` onto the container tier so copy-in faces land
-without hand edits. Micro inner corners (checkbox checks, nested chips) are
-documented exceptions inside controls.
+Radius is two tiers (AD-574): `radius-control` 6px — **the control tier**
+(buttons, inputs, selects, tab triggers, menu items; the user-directly-manipulated
+face) — and `radius-container` 10px — **the container tier** (cards, dialogs,
+popovers, panels), always exactly +4px above the control tier so nesting reads
+as deliberate. `radius-pill` (9999px) stays pill-only for badges, avatars and
+spinners, while the orbit-notch grammar paints capsule `999px` chrome on
+buttons, inputs, pickers, segmented switches and feedback pills. No `--r2`,
+`--r1` or `--r3` alias exists; the shadcn bridge maps `--radius-lg`/`--radius-xl`
+onto the container tier so copy-in faces land without hand edits. Micro inner
+corners (checkbox checks, nested chips) are documented exceptions inside
+controls.
 
 ## Light theme — a first-class face
 
@@ -1009,37 +1062,41 @@ that differ by more than value:
 
 ## Typography
 
-Frontmatter `typography:` is the SSOT. The type identity is **Outfit**: a
-single unmodified latin variable woff2 binary
-(`src/spa/assets/fonts/outfit-latin-variable.woff2`, 32,292 bytes, covering
-weights 100–900; provenance sha256 `6c18d579…e887` recorded in the
-`fonts.css` header) self-hosted with one `@font-face` declaration in
-`src/spa/styles/fonts.css`. `font-display: swap` keeps first paint on the
-system stack; the declared `unicode-range` excludes CJK codepoints, so zh
-text never selects the face or triggers a download and falls back to the
-system CJK entries of `--font-sans` (`PingFang SC`, `Hiragino Sans GB`,
-`Microsoft YaHei`). License: SIL OFL 1.1, vendored as
-`src/spa/assets/fonts/OFL.txt`. The mono scale (`mono-13`) uses
-`--font-mono`, which prefers `JetBrains Mono` from the system stack and
-falls back to `"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas,
-monospace` — no JetBrains Mono binary is bundled or preloaded.
+Frontmatter `typography:` is the SSOT. The canonical authoring vocabulary is
+the **8 non-overlapping type roles**; each carries `family`, `size`, `line`
+and `tracking` only, never a `-weight` slot (weights `400`/`500`/`600` are
+applied through utilities at the call site):
 
-- `heading-32` — rare page heroes (login wordmark-scale titles).
-- `heading-24` — page title.
-- `heading-20` — panel titles.
-- `heading-16` — section titles, card titles.
-- `label-14` / `label-13` / `label-12` — card and section titles, nav,
-  SettingsRow titles, tab triggers, form labels, menu items.
-- `label-11` — StatusBadge, DataTable `TableHead` headers and compact micro
-  pills; `letter-spacing: 0.01em`, `line-height: 1.35`.
-- `copy-16` / `copy-14` / `copy-13` — body and secondary copy; `copy-13`
-  (`13px`, `line-height: 1.5`) is the SPA `body` default.
-- `button-14` — legacy 14px button labels retained for SSR surfaces.
-- `button-13` — default control face (`Button` default/lg, `Input`,
-  `SelectTrigger`).
-- `button-12` — 12px labels: the SSR dashboard header action and the SPA's
-  `xs` / `sm` button faces (`components.button-xs`, `components.button-sm`).
-- `mono-13` — ids, hashes, timestamps; use tabular figures.
+| Role | Family | Size / Line | Tracking | Usage |
+|------|--------|-------------|----------|-------|
+| `typo-display-24` | `font-display` | `24px / 30px` | `-0.02em` | page titles, detail title |
+| `typo-title-16` | `font-sans` | `16px / 24px` | `-0.01em` | section headers, decision brief headline, brand name |
+| `typo-body-14` | `font-sans` | `14px / 21px` | `0` | PR titles, body prose, finding titles, primary buttons |
+| `typo-dense-13` | `font-sans` | `13px / 18px` | `0` | controls, filter tabs, dense row signals, nav items |
+| `typo-meta-12` | `font-sans` | `12px / 16px` | `0` | metadata, table headers (normal case), badges, legends |
+| `typo-micro-11` | `font-sans` | `11px / 14px` | `0.02em` | keycaps, micro plan tag, wordmark subtitle |
+| `typo-numeral-28` | `font-display` | `28px / 30px` | `-0.02em` | insights KPI values, detail score numeral |
+| `typo-mono-12` | `font-mono` | `12px / 18px` | `0` | `#PR`, commit SHA, rounds, file paths, tabular counts |
+
+`font-sans` is the system UI Latin+CJK stack (`system-ui, -apple-system,
+BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+"Microsoft YaHei", "Noto Sans CJK SC", sans-serif`). `font-display` leads with
+the self-hosted **Outfit** latin variable woff2
+(`src/spa/assets/fonts/outfit-latin-variable.woff2`, 32,292 bytes, weights
+100–900, SIL OFL 1.1, `fonts.css` header) followed by `"Avenir Next"` and the
+system CJK fallbacks, and is reserved for display and numeral roles. `font-mono`
+prefers `JetBrains Mono` from the system stack and falls back to
+`"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace` — no
+JetBrains Mono binary is bundled. `@font-face` keeps `font-display: swap` and
+a unicode-range that excludes CJK codepoints, so zh text falls back to the
+system CJK entries of `--font-sans` with zero external fetches.
+
+**Legacy aliases (deprecated).** `heading-32/24/20/16`, `label-14/13/12/11`,
+`copy-16/14/13`, `button-14/13/12` and `mono-13` remain declared with their
+current family/size/weight/line/tracking values as deprecated compatibility
+aliases while Track 2/3 pages migrate to the eight canonical roles; `copy-13`
+remains the SPA `body` default until that migration completes. They are retired
+when no consumer names them.
 
 Dashboard numerals: `font-variant-numeric: tabular-nums` on counts, ids, and
 any column of figures a user might scan or compare.
@@ -1058,12 +1115,11 @@ Card padding: `spacing-6` (24px) default; `spacing-4` (16px) compact;
 `spacing-8` (32px) hero. Page gutter: `spacing-6`. Content max-width 960px
 on stacked pages; full-bleed shell + inner max-width on the SPA layout.
 
-The SPA measures the inner content column in two tiers, centred with
-`mx-auto w-full` (below the tier width the column fills the available
-width). `Layout.tsx` keys the tier on the route face: the `repos`, `apps`,
-`members` and `bots` list faces take max-width 1200px; form/detail surfaces
-(`settings`, `app-detail`, workspace setup, support) and the default face
-take max-width 960px.
+The SPA measures the inner content column by task, centred with
+`mx-auto w-full` (below the measure the column fills the available width):
+list and insights faces take `1280px`, the detail reading sheet `880px`,
+settings/config faces `800–960px` (960px) and onboarding `560–720px` (720px).
+The former global 1080px cap is retired.
 
 ## Breakpoints
 
@@ -1124,6 +1180,33 @@ Discipline:
   transitions become immediate.
 - Entrances trigger via IntersectionObserver; never a `window` scroll
   listener. No infinite loops except semantic state indicators (spinners).
+
+## Orbit-notch (r6)
+
+`src/spa/styles/shadcn-theme.css` owns the full-system **orbit-notch** optical
+rim grammar; every T1-owned source carries zero vertical left/right edge
+highlight bars.
+
+1. **Rest** — calm hairlines plus a transparent `1px` border reserve on
+   borderless interactive elements, so hover never shifts layout.
+2. **Whisper orbital hover** — a `1px` `conic-gradient` rim (`42–54%` brass
+   `brand-mark-gold` flowing into `34–46%` lavender `tone-accent-fg` across the
+   border box) on nav items, buttons, inputs, pickers, palette items, checkboxes
+   and toggles; row hover suppresses the adjacent divider hairlines.
+3. **Active / focus** — the desktop expanded sidebar renders a fused
+   concave-fillet tab that erases the shell seam (`margin-right: -1px` with
+   radial fillets), scoped strictly inside `@media (min-width: 851px)`. The
+   collapsed rail and the mobile drawer (outside the media block) keep the
+   closed `999px` orbit pill fallback. Capsule `999px` chrome covers topbar
+   controls, buttons, inputs, pickers, segmented switches and feedback pills;
+   line tabs carry a `bottom: 0` brass-to-lavender gradient indicator; expanded
+   cards take an orbital rim; a unified `:focus-visible` ring paints on
+   `focus-ring` and suppresses the inner rectangular outline on field inputs.
+
+`@media (prefers-reduced-motion: reduce)` disables every orbit transition.
+The ticket-stub semicircular notch pattern is exported as `.orbit-ticket-notch`
+with `--ticket-notch-*` tokens and reserved for Track 2 focused queue rows and
+the P6 override callout; T1 shell chrome never applies it.
 
 ## Components
 
@@ -1323,11 +1406,13 @@ surface drops below `label-11`.
 column. Tighter gaps inside one primitive are that primitive's own
 micro-rhythm, not a page-level choice.
 
-**StatusBadge** maps its `tone` prop onto the tone system — `neutral` =
-`tone-neutral-bg`/`-fg`, `success` / `warning` / `error` = the matching
-tone's bg/fg pair, `brand` = `tone-accent-solid` with the `on-brand` label.
-Shape is the pill radius at 20px. The caller passes the label and owns what
-a status means; `brand` is an accent surface, never an alert.
+**StatusBadge** maps its `tone` prop onto the tone system and now defaults to
+the **bare** strength: icon + word + tone foreground (`tone-*-fg`), with no
+pill fill and no pill radius. `soft` (tone `-bg`/`-border`/`-fg` at pill
+radius) is reserved for `must-fix` severity and the detail hero `blocked`
+verdict; `quiet` and `solid` remain available as explicit strengths. The
+caller passes the label and owns what a status means; `brand` is an accent
+surface, never an alert.
 
 **Documented gaps.** Two remain, and this iteration closed neither: the
 outside-card section heading was closed before it, by the r3 shell pass.
@@ -1404,11 +1489,12 @@ instead of restating them — and the settings/commercial faces live in
   open — the primitive stays hook-free — and a caller passing neither prop
   renders the plain table, byte-identical, with no second row.
 - **Sidebar / console chrome** — `surface-shell` band, `border-default`
-  hairline, `label-13` labels. Active item: the accent tint through the
-  bridge's `--sidebar-primary` with the `on-brand`-faced label; hover and
-  open-hover keep the neutral `surface-overlay` tint; no edge marker
-  (AD-641 — the brand accent edge is retired). Muted meta uses
-  `text-secondary`.
+  hairline, `dense-13` labels, live IA two groups (审查 / 配置), six items and
+  the footer `平台运营`. Active item: on the desktop expanded rail
+  (`@media (min-width: 851px)`) the fused concave-fillet orbit-notch tab
+  erases the seam; the collapsed rail and mobile drawer keep the closed
+  `999px` orbit pill. No vertical edge marker exists; hover wears the whisper
+  orbital rim, and muted meta uses `text-secondary`.
 - **Tabs** — two faces, one component, chosen by `variant` at the
   consumption site: the **page-level line tab** (full-width list over a
   bottom hairline, `label-13` triggers, 36px `tab-h` bar, active =
