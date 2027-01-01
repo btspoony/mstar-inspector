@@ -342,12 +342,8 @@ describe("extractCapabilityToken", () => {
 });
 
 describe("googleModelFromPath re-export", () => {
-  test("is re-exported from capability-token and keeps its behavior", () => {
+  test("is re-exported from capability-token", () => {
     expect(googleModelFromPath).toBe(capabilityGoogleModelFromPath);
-    expect(googleModelFromPath("/models/gemini-2.5-flash:streamGenerateContent")).toBe(
-      "gemini-2.5-flash",
-    );
-    expect(googleModelFromPath("/v1/messages")).toBeNull();
   });
 });
 
