@@ -1132,8 +1132,6 @@ describe("createReviewConsumer", () => {
     });
 
     // the D1 row still proves nothing paid, so the retry re-provisions.
-    // (Boundary classification — which failures are terminal — is A3's; here the
-    // error class and the fact that nothing was paid are what A1 owns.)
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toBeInstanceOf(ContainerUnavailableError);
 
     expect(h.sandbox.provisionCalls).toBe(1);
@@ -10064,8 +10062,6 @@ describe("usage ledger (migration 0031)", () => {
       .prepare(`INSERT INTO workspaces (id, slug, name, created_at) VALUES ('tenant', 'tenant', 'Tenant', datetime('now'))`)
       .run();
     await seedReviewingApp(db, TEST_SECOND_APP_ID, 434344, "deep");
-    // The split backfilled a shared bot's multiplier from the old source rate
-    // (10); D11/D37 keep that price by reading it from the bot instead.
     db.raw.prepare("UPDATE review_bots SET scope = 'shared', multiplier = 10 WHERE id = ?").run(TEST_SECOND_APP_ID);
     db.raw
       .prepare(`INSERT INTO review_targets
@@ -10118,10 +10114,6 @@ describe("usage ledger (migration 0031)", () => {
   });
 
   test("a replay of a terminal attempt bills nothing a second time", async () => {
-    // note: A redelivery replays the SAME attempt id (the handoff row), and the
-    // design's D1 gate refuses to prepare a row that is no longer `provisioned`.
-    // Billing a second execution of one review would charge for work that can
-    // never run, so the only correct answer is the refusal.
     const db = await createSeededTestD1();
     h.sandbox.runnerExitCode = 1;
     h.sandbox.runnerStderr = "review: session failed: boom\n";

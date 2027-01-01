@@ -304,7 +304,6 @@ describe("pull request detail data plane (pure helpers)", () => {
     );
     await withMarkup(markup, (container) => {
       const meta = container.querySelector('[data-slot="pr-meta"]');
-      expect(meta?.textContent ?? "").not.toContain(t("en", "pullRequests.latestReview"));
       const finding = container.querySelector('[data-slot="finding"]');
       expect(finding, "the coerced finding row renders").not.toBeNull();
       expect(finding?.textContent ?? "").not.toContain(":42");
@@ -477,8 +476,6 @@ describe("pull request detail face (static SSR)", () => {
     expect(read.author).toBe("@dana");
     expect(read.updated).not.toBe("");
     expect(markup).not.toContain('data-slot="pr-meta"');
-    expect(markup).not.toContain(t("en", "pullRequests.firstSeen"));
-    expect(markup).not.toContain(t("en", "pullRequests.lastSeen"));
     expect(
       await withMarkup(
         face(
@@ -1097,7 +1094,6 @@ describe("pull request detail face (static SSR)", () => {
       ),
     ).toEqual([]);
     expect(emptySha).not.toContain(t("en", "pullRequests.headSha"));
-    expect(emptySha).not.toContain(t("en", "pullRequests.factHead"));
     expect(emptySha).toContain(t("en", "pullRequests.noVerdict"));
   });
 

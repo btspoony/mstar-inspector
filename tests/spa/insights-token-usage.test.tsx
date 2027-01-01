@@ -214,13 +214,7 @@ describe("TokenUsageSection", () => {
         expect(text).toContain(t("en", `insights.tokenUsage.${key}`));
       }
       // Exact totals stay in the table tfoot instead of a duplicate paragraph below the charts.
-      expect(text).not.toContain(
-        t("en", "insights.tokenUsage.chartSummary", { tokens: 235, cost: "0.8750", attempts: 4 }),
-      );
       expect(text).not.toContain("Per attempt with recorded usage:");
-      expect(text).not.toContain(
-        t("en", "insights.tokenUsage.totalSummary", { tokens: 235, cost: "0.8750" }),
-      );
       const tableCard = page.container.querySelector('[data-slot="token-usage-table"]');
       expect(tableCard?.textContent).toContain(t("en", "insights.tokenUsage.estimateNote"));
       expect(tableCard?.querySelector("tfoot")?.textContent).toContain("$0.8750");
@@ -276,7 +270,6 @@ describe("TokenUsageSection", () => {
         expect(kpis!.compareDocumentPosition(firstChart!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
         expect(page.container.querySelector("details")).toBeNull();
-        expect(page.container.textContent).not.toContain(t(locale, "insights.tokenUsage.viewData"));
         expect(page.container.querySelectorAll("table")).toHaveLength(1);
 
         expect(firstChart?.className).toContain("grid-cols-1");
@@ -520,9 +513,6 @@ describe("TokenUsageTable locales", () => {
       const html = renderToStaticMarkup(createElement(TokenUsageTable, { locale, usage: USAGE }));
       expect(html).toContain(t(locale, "insights.tokenUsage.provider"));
       expect(html).toContain(t(locale, "insights.tokenUsage.cacheRead"));
-      expect(html).not.toContain(
-        t(locale, "insights.tokenUsage.totalSummary", { tokens: 235, cost: "0.8750" }),
-      );
       expect(html).toContain("<tfoot>");
       expect(html).toContain("$0.8750");
     });

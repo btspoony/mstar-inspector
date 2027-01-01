@@ -804,7 +804,6 @@ function HarnessController({ config }: { config: DashboardUxV3Config }) {
     let stopped = false;
     let timer = 0;
     let tabClicks = 0;
-    let mcpLoads = 0;
     let lowerTyped = false;
     const tick = () => {
       if (stopped) return;
@@ -815,18 +814,6 @@ function HarnessController({ config }: { config: DashboardUxV3Config }) {
         );
         if (button !== null && button.getAttribute("aria-selected") !== "true") {
           button.click();
-        }
-      }
-      if (config.view === "mcp") {
-        const panel = document.querySelector('[data-slot="workspace-mcp-panel"]');
-        if (panel !== null && !(panel.textContent ?? "").includes("Laptop CLI") && mcpLoads < 4) {
-          const loadButton = Array.from(panel.querySelectorAll("button")).find(
-            (button) => button.textContent?.trim() === t(config.locale, "workspace.mcpTokensLoadAction"),
-          );
-          if (loadButton !== undefined && !loadButton.disabled) {
-            mcpLoads += 1;
-            loadButton.click();
-          }
         }
       }
       if (config.view === "bot-chains") {

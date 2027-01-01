@@ -859,26 +859,11 @@ export function scenarioDomReady(config: LaunchV2Config): boolean {
 function HarnessController({ config }: { config: LaunchV2Config }) {
   useEffect(() => {
     let stopped = false;
-    let mcpClicks = 0;
     let lastConfigClickAt = 0;
     let openedEditor = false;
     let timer = 0;
     const tick = () => {
       if (stopped) return;
-      if (config.view === "settings-mcp" && mcpClicks < 5) {
-        const panel = document.querySelector('[data-slot="workspace-mcp-panel"]');
-        if (panel && !(panel.textContent ?? "").includes("Laptop CLI")) {
-          const loadButton = Array.from(panel.querySelectorAll("button")).find(
-            (button) =>
-              button.textContent?.trim() === t(config.locale, "workspace.mcpTokensLoadAction") &&
-              !button.disabled,
-          );
-          if (loadButton instanceof HTMLButtonElement) {
-            mcpClicks += 1;
-            loadButton.click();
-          }
-        }
-      }
       if (config.view === "bot-chains") {
         const configTab = Array.from(document.querySelectorAll<HTMLElement>('[role="tab"]')).find(
           (node) => node.textContent?.trim() === t(config.locale, "botDetail.tab.config"),

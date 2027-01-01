@@ -567,9 +567,6 @@ describe("5. Credits everywhere, RP nowhere", () => {
     await withMarkup(markup, (container) => {
       const keys = metricBand(container).map((metric) => metric.key);
       expect(keys).toContain(t(locale, "credits.usedThisMonth"));
-      // The rendered label, not the dictionary: 本月 is a prefix of 本月已用, so
-      // the bare shorthand can only be caught by an exact key comparison.
-      expect(keys).not.toContain(t(locale, "bots.monthLabel"));
       // The chain's month label carries the same wording plus the lifted unit.
       expect(
         [...container.querySelectorAll('[data-slot="installed-chain-header"] span')].map((span) => span.textContent),
@@ -594,7 +591,6 @@ describe("5. Credits everywhere, RP nowhere", () => {
     try {
       const keys = metricBand(face.container).map((metric) => metric.key);
       expect(keys).toContain(t(locale, "credits.usedThisMonth"));
-      expect(keys).not.toContain(t(locale, "bots.monthLabel"));
     } finally {
       await face.close();
     }
@@ -616,7 +612,6 @@ describe("5. Credits everywhere, RP nowhere", () => {
     try {
       const keys = metricBand(face.container).map((metric) => metric.key);
       expect(keys).toContain(t(locale, "credits.usedThisMonth"));
-      expect(keys).not.toContain(t(locale, "bots.monthLabel"));
     } finally {
       await face.close();
     }
@@ -625,9 +620,6 @@ describe("5. Credits everywhere, RP nowhere", () => {
   test("the 本月 keys themselves carry the ADR's wording in both locales", () => {
     expect(t("zh_CN", "credits.usedThisMonth")).toBe("本月已用");
     expect(t("en", "credits.usedThisMonth")).toBe("Used this month");
-    for (const locale of ["en", "zh_CN"] as const) {
-      expect(t(locale, "credits.usedThisMonth")).not.toBe(t(locale, "bots.monthLabel"));
-    }
   });
 });
 

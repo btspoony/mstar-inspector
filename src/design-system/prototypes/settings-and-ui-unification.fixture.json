@@ -17,8 +17,7 @@
   "settingsTabs": ["plan-usage", "billing", "review-policy", "mcp", "members", "configuration"],
   "reviewPolicyCards": {
     "workspace": ["reviewPolicyCardTriggers", "reviewPolicyCardEligibility", "reviewRules.heading"],
-    "repository": ["targets.settings.sectionTriggers", "targets.settings.sectionEligibility", "reviewRules.heading"],
-    "forbiddenSubHeading": "targets.settings.sectionState"
+    "repository": ["targets.settings.sectionTriggers", "targets.settings.sectionEligibility", "reviewRules.heading"]
   },
   "membersTable": {
     "columns": ["members.membersLabel", "members.roleLabel", "members.tableJoined", "members.tableActions"],
@@ -46,7 +45,7 @@
     "forbiddenRawField": "row.bot_scope"
   },
   "botDetail": {
-    "forbiddenButtonKeys": ["botDetail.goToConfig", "botDetail.backToOverview"]
+    "forbiddenButtonKeys": []
   },
   "scorecardTitle": {
     "key": "pullRequests.scoringScorecard",

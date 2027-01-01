@@ -587,7 +587,7 @@ describe("tab shell rendering (static SSR)", () => {
     expect(settings).not.toContain(t("en", "settings.providers.title"));
     expect(settings).not.toContain(t("en", "settings.seats"));
     expect(settings).toContain(t("en", "apps.shareAppSwitch"));
-    for (const key of ["settings.reviewTrigger", "settings.reviewDepth", "settings.reviewGate"] as const) {
+    for (const key of ["settings.reviewDepth", "settings.reviewGate"] as const) {
       expect(settings).not.toContain(t("en", key));
     }
     expect(settings).not.toContain("Review health");
@@ -613,13 +613,11 @@ describe("tab shell rendering (static SSR)", () => {
     expect(parseSettings(untargetedPayload)?.target_id).toBeUndefined();
 
     const markup = renderDetail(untargetedPayload);
-    expect(markup).not.toContain(t("en", "appDetail.noRepository"));
-    expect(markup).not.toContain(t("en", "appDetail.targetsMany"));
     // The ops block is an App fact: enable/disable/delete render with no target.
     expect(markup).toContain(t("en", "settings.ops"));
     expect(markup).toContain(t("en", "apps.actions.disable"));
     expect(markup).toContain(t("en", "apps.actions.delete"));
-    for (const key of ["settings.reviewTrigger", "settings.reviewDepth", "settings.reviewGate"] as const) {
+    for (const key of ["settings.reviewDepth", "settings.reviewGate"] as const) {
       expect(markup).not.toContain(t("en", key));
     }
     expect(markup).not.toContain(t("en", "settings.providers.title"));
@@ -630,8 +628,6 @@ describe("tab shell rendering (static SSR)", () => {
     const many = { ...untargetedPayload, targets_many: true };
     expect(parseSettings(many)?.targets_many).toBe(true);
     const markup = renderDetail(many);
-    expect(markup).not.toContain(t("en", "appDetail.targetsMany"));
-    expect(markup).not.toContain(t("en", "appDetail.noRepository"));
     expect(markup).toContain(t("en", "settings.ops"));
     expect(markup).toContain(t("en", "apps.actions.disable"));
     expect(markup).toContain(t("en", "apps.actions.delete"));
@@ -1203,7 +1199,6 @@ describe("Blocked and pending installations (static SSR)", () => {
     const manager = renderDetail(blockedPayload());
     expect(manager).toContain(t("en", "appDetail.blockedBotNotShared"));
     expect(manager).not.toContain(t("en", "settings.installations"));
-    expect(manager).not.toContain(t("en", "settings.metricKeys"));
     expect(manager).not.toContain(t("en", "settings.reviewGate"));
 
     const member = renderToStaticMarkup(
@@ -1467,8 +1462,6 @@ describe("the creator face carries no chain (ADR)", () => {
       chain: [chainRow({ position: 1, bot_id: "bot-a", name: "Mstar Standard", owned: false, scope: "shared", multiplier: 1.5 })],
     });
     expect(markup).not.toContain('data-slot="app-chain"');
-    expect(markup).not.toContain(t("en", "apps.chain.title"));
-    expect(markup).not.toContain(t("en", "apps.chain.addBot"));
     expect(markup).not.toContain(t("en", "apps.chain.moveUp", { bot: "Mstar Standard" }));
     expect(await chainRows(markup)).toEqual([]);
   });

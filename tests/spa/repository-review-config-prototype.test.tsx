@@ -426,7 +426,7 @@ async function mountDetailScenario(
     editorButton,
     text: () => container.textContent ?? "",
     openEditor: async (key: SettingKey) => {
-      await click(win, rowButton(key, t(locale, "common.edit" as DictionaryKey)));
+      await click(win, rowButton(key, t(locale, "settingsRow.edit")));
     },
     request: (body: Record<string, unknown>) =>
       globalThis.fetch("/dashboard/acme/api/targets/t-1", {
@@ -779,7 +779,7 @@ describe("single-value review configuration UX (shared contract)", () => {
         expect(view.editor()).toBeNull();
         expect(view.row("trigger")?.getAttribute("data-state")).toBe("overridden");
         expect(view.win.document.activeElement as unknown).toBe(
-          view.rowButton("trigger", t("en", "common.edit" as DictionaryKey)),
+          view.rowButton("trigger", t("en", "settingsRow.edit")),
         );
       } finally {
         await view.unmount();
@@ -809,7 +809,7 @@ describe("single-value review configuration UX (shared contract)", () => {
     const view = await mountDetailScenario(scenarioById("readonly"));
     try {
       for (const key of SETTING_KEYS) {
-        const edit = view.rowButton(key, t("en", "common.edit" as DictionaryKey));
+        const edit = view.rowButton(key, t("en", "settingsRow.edit"));
         if (edit) await click(view.win, edit);
         const restore = view.rowButton(key, t("en", "targets.settings.restore" as DictionaryKey));
         if (restore) await click(view.win, restore);

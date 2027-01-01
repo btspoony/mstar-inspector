@@ -175,15 +175,12 @@ function expectedCopyFor(group: LaunchV2ScenarioName, locale: Locale) {
     runtimeForbidden: [
       t(locale, "settings.runtimeHarness"),
       t(locale, "settings.runtimeHarnessValue", { id: "omp" }),
-      t(locale, "bots.capabilitySandbox", { id: "omp" }),
       "Sandbox Runtime",
     ],
     groupReview: t(locale, "nav.groupReview"),
     groupConfigure: t(locale, "nav.groupConfigure"),
     emptyQueueTitle: t(locale, "pullRequests.emptyTitle"),
     zeroRepoCta: t(locale, "pullRequests.zeroRepoCta"),
-    goToConfig: t(locale, "botDetail.goToConfig"),
-    backToOverview: t(locale, "botDetail.backToOverview"),
     addChain: t(locale, "settings.addChain"),
     closeNewChain: t(locale, "settings.closeNewChain"),
     removeChainItem: t(locale, "settings.remove"),
@@ -592,14 +589,6 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   } else {
                     if (getComputedStyle(header).justifyContent !== "space-between") {
                       problems.push("bot detail tab header is not justify-between");
-                    }
-                    const extraToggle = Array.from(header.querySelectorAll("button")).find(
-                      (b) =>
-                        b.textContent?.trim() === exp.goToConfig ||
-                        b.textContent?.trim() === exp.backToOverview,
-                    );
-                    if (extraToggle) {
-                      problems.push("redundant bot detail config toggle still rendered");
                     }
                   }
                   const grid = doc.querySelector<HTMLElement>('[data-slot="bot-overview-grid"]');

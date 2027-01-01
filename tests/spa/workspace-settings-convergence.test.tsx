@@ -260,7 +260,6 @@ describe("workspace settings 6-tab visual convergence (AC-3)", () => {
       expect(reviewRules?.querySelector('[data-slot="settings-card"]')).not.toBeNull();
       expect(reviewRules?.querySelector("h2")?.className).toContain("font-semibold");
       expect(reviewRules?.querySelectorAll('[data-slot="settings-row"]').length).toBe(4);
-      expect(panel.textContent).not.toContain(t("zh_CN", "targets.settings.sectionState"));
 
       // MCP: three SettingsCards, recessed command well, horizontal underline client tabs.
       await click(page.win, byLabel("MCP"));

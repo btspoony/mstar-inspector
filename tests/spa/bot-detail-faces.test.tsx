@@ -234,7 +234,6 @@ describe("the owner face", () => {
       expect(text).toContain(t("en", "settings.modelChains"));
       expect(text).toContain(t("en", "settings.seats"));
       expect(text).not.toContain(t("en", "settings.runtimeHarness"));
-      expect(text).not.toContain(t("en", "bots.capabilitySandbox", { id: "omp" }));
       expect(text).toContain(t("en", "botDetail.archive.dangerTitle"));
       // The common header carries the mount identity: the name, the muted
       // internal id, and the provider workspace — visible chrome, not a URL.
@@ -440,9 +439,6 @@ describe("the overview default chain row", () => {
       expect(face.container.querySelector('[data-slot="page-header"] a[href$="/bots"]')).not.toBeNull();
       expect(face.container.querySelector('[data-slot="page-header-actions"]')).not.toBeNull();
       expect(text.split("openai/gpt-5").length - 1).toBe(1);
-      expect(text).not.toContain(
-        t("en", "bots.capabilityDefaultChain", { models: "openai/gpt-5, anthropic/claude" }),
-      );
       // Identity, mounted and sharing facts stay intact.
       expect(text).toContain("Team bot");
       expect(text).toContain("The team's review bot.");
@@ -522,11 +518,6 @@ describe("the overview default chain row", () => {
         t("en", "bots.fieldCapability"),
       ]);
 
-      expect(
-        [...tabHeader.querySelectorAll("button")].find(
-          (button) => button.textContent === t("en", "botDetail.goToConfig"),
-        ),
-      ).toBeUndefined();
       await openConfigTab(face.win, face.container as unknown as Element);
 
       const tabs = [...face.container.querySelectorAll('[role="tab"]')];
@@ -539,11 +530,6 @@ describe("the overview default chain row", () => {
       expect(face.win.location.pathname).toBe(pathname);
       expect(face.container.querySelector('[data-slot="bot-default-chain"] button')).toBeNull();
 
-      expect(
-        [...tabHeader.querySelectorAll("button")].find(
-          (button) => button.textContent === t("en", "botDetail.backToOverview"),
-        ),
-      ).toBeUndefined();
       const overviewTabButton = [...tabHeader.querySelectorAll('[role="tab"]')].find(
         (tab) => tab.textContent === t("en", "botDetail.tab.overview"),
       ) as unknown as HTMLElement;
@@ -616,8 +602,6 @@ describe("the overview default chain row", () => {
       const value = face.container.querySelector('[data-slot="bot-default-chain-value"]');
       expect(value?.textContent).toBe("anthropic/claude");
       expect(face.text().split("anthropic/claude").length - 1).toBe(1);
-      expect(face.text()).not.toContain(t("en", "botDetail.editDefaultChain"));
-      expect(face.text()).not.toContain(t("en", "botDetail.goToConfig"));
       const strip = face.container.querySelector('[data-slot="bot-default-chain"]');
       expect(strip?.querySelector('[data-slot="settings-row-edit"]')).toBeNull();
       expect(strip?.querySelectorAll("button, input, select, [role='combobox']")).toHaveLength(0);

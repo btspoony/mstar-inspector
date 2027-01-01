@@ -179,9 +179,9 @@ describe("workspace configuration", () => {
       expect(container.textContent).not.toContain("Shown in the workspace switcher");
       expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme");
       expect(nameInput(container)).toBeNull();
-      expect(button(container, t("en", "common.edit"))).toBeDefined();
+      expect(button(container, t("en", "settingsRow.edit"))).toBeDefined();
 
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       const input = nameInput(container);
       expect(input?.value).toBe("Acme");
       expect(button(container, t("en", "common.save"))?.disabled).toBe(true);
@@ -234,7 +234,7 @@ describe("workspace configuration", () => {
     try {
       const { container, win } = page;
       await openConfiguration(win, container);
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       await type(win, nameInput(container), "Temporary");
       await click(win, button(container, t("en", "common.cancel")));
       expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme");
@@ -266,7 +266,7 @@ describe("workspace configuration", () => {
     try {
       const { container, win } = page;
       await openConfiguration(win, container);
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       await type(win, nameInput(container), "Taken Name");
       await submit(win, nameInput(container)?.closest("form") ?? null);
 
@@ -308,7 +308,7 @@ describe("workspace configuration", () => {
     try {
       const { container, win } = page;
       await openConfiguration(win, container);
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       await type(win, nameInput(container), "Atlas");
       await submit(win, nameInput(container)?.closest("form") ?? null);
 
@@ -351,7 +351,7 @@ describe("workspace configuration", () => {
     try {
       const { container, win } = page;
       await openConfiguration(win, container);
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       await type(win, nameInput(container), "Acme Labs");
       await submit(win, nameInput(container)?.closest("form") ?? null);
       expect(nameInput(container)?.disabled).toBe(true);
@@ -501,7 +501,7 @@ describe("workspace configuration", () => {
       const { container, win } = page;
       await openConfiguration(win, container);
       expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Acme");
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       await type(win, nameInput(container), "Acme Draft");
       expect(nameInput(container)?.value).toBe("Acme Draft");
 
@@ -516,7 +516,7 @@ describe("workspace configuration", () => {
         (node) => node.textContent,
       );
       expect(values).toContain("Beta");
-      await click(win, button(container, t("en", "common.edit")));
+      await click(win, button(container, t("en", "settingsRow.edit")));
       await type(win, nameInput(container), "Beta Labs");
       await submit(win, nameInput(container)?.closest("form") ?? null);
 

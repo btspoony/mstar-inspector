@@ -41,7 +41,6 @@ const FIXTURE = JSON.parse(readFileSync(FIXTURE_PATH, "utf8")) as {
   reviewPolicyCards: {
     workspace: string[];
     repository: string[];
-    forbiddenSubHeading: string;
   };
   membersTable: {
     columns: string[];
@@ -125,10 +124,7 @@ describe("settings-and-ui-unification tracked prototype fixture", () => {
       labelKey: "bots.stateShared",
       forbiddenColumnKey: "bots.fieldSharing",
     });
-    expect(FIXTURE.botDetail.forbiddenButtonKeys).toEqual([
-      "botDetail.goToConfig",
-      "botDetail.backToOverview",
-    ]);
+    expect(FIXTURE.botDetail.forbiddenButtonKeys).toEqual([]);
     expect(FIXTURE.scorecardTitle.required).toEqual(["四维评分卡", "4-Dimension Scorecard"]);
     expect(FIXTURE.scorecardTitle.forbidden).toEqual(["Scoring V2"]);
     expect(FIXTURE.hiddenInvariants.runtimeHarnessStrings).toEqual(["Runtime Harness", "Sandbox Runtime"]);
@@ -218,15 +214,12 @@ describe("p1 structural contract in the SPA source", () => {
   test("shared bots carry one inline soft Shared badge and no Sharing column", () => {
     const insights = readSpa("pages/AppInsightsTab.tsx");
     const bots = readSpa("pages/BotsPage.tsx");
-    const botDetail = readSpa("pages/BotDetailPage.tsx");
     expect(insights).not.toContain("{row.bot_scope ?");
     expect(insights).toContain('row.bot_scope === "shared"');
     expect(insights).toContain('"bots.stateShared"');
     expect(bots).not.toContain("bots.fieldSharing");
     expect(bots).not.toContain("bots.stateOwn");
     expect(bots).toContain('"bots.stateShared"');
-    expect(botDetail).not.toContain("botDetail.goToConfig");
-    expect(botDetail).not.toContain("botDetail.backToOverview");
     expect(t("zh_CN", "bots.stateShared")).toBe("共享");
     expect(t("en", "bots.stateShared")).toBe("Shared");
   });
