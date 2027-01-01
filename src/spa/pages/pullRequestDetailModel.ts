@@ -1,7 +1,13 @@
-import { FINDING_SEVERITIES, isFindingSeverity } from "../../contracts/finding-severity";
-import { t, type Locale } from "../../i18n";
+import { FINDING_SEVERITIES, isFindingSeverity, MUST_FIX_SEVERITY } from "../../contracts/finding-severity";
+import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { CATCH_ALL_SEVERITY } from "./data";
-import type { PullRequestCounts, PullRequestFinding } from "./data";
+import type {
+  PullRequestCounts,
+  PullRequestFinding,
+  PullRequestLatestReview,
+  PullRequestReview,
+  PullRequestScoreFactor,
+} from "./data";
 
 /** The three record families the detail face switches between. */
 export type RecordFamily = "findings" | "reviews" | "failures";
@@ -337,3 +343,265 @@ export function copyOutcomeLabel(
 
 /** How long the copy action's outcome stays on the button before it reverts. */
 export const COPY_OUTCOME_MS = 2000;
+
+/** The score floor a PR without its own configured `check_min_score` uses. */
+export const GATE_FLOOR_SCORE = 80;
+
+/** The PR's gate threshold: a configured 0..100 score, else the floor. */
+export function resolveGate(gateMinScore?: number | null): number {
+  return typeof gateMinScore === "number" &&
+    Number.isFinite(gateMinScore) &&
+    gateMinScore >= 0 &&
+    gateMinScore <= 100
+    ? gateMinScore
+    : GATE_FLOOR_SCORE;
+}
+
+/** A score in 0..100 is a fact; anything else is absent rather than clamped. */
+export function validScore(score?: number | null): number | null {
+  return typeof score === "number" && Number.isFinite(score) && score >= 0 && score <= 100
+    ? score
+    : null;
+}
+
+/** Localized verdict label; an empty verdict reads as no verdict, never as ready. */
+export function localizedVerdictLabel(locale: Locale, verdict: string): string {
+  switch (verdict.trim().toLowerCase()) {
+    case "":
+      return t(locale, "pullRequests.noVerdict");
+    case "ship it":
+      return t(locale, "pullRequests.verdictShipIt");
+    case "needs fixes":
+    case "needs-fixes":
+      return t(locale, "pullRequests.verdictNeedsFixes");
+    case "blocked":
+      return t(locale, "pullRequests.verdictBlocked");
+    case "incomplete":
+      return t(locale, "pullRequests.verdictIncomplete");
+    default:
+      return verdict;
+  }
+}
+
+/** The two verdicts whose blocking claim a numeric score may never override. */
+export function isBlockingVerdict(verdict: string): boolean {
+  const normalized = verdict.trim().toLowerCase();
+  return normalized === "blocked" || normalized === "incomplete";
+}
+
+/** P6 override: the numeric score sits at or above the gate while the verdict blocks. */
+export function p6OverrideActive(
+  verdict: string,
+  score: number | null | undefined,
+  gate: number,
+): boolean {
+  const value = validScore(score);
+  return value !== null && value >= gate && isBlockingVerdict(verdict);
+}
+
+const FACTOR_LABEL_KEYS: Record<string, DictionaryKey> = {
+  "must-fix-finding": "pullRequests.factorLabels.mustFixFinding",
+  "should-fix-finding": "pullRequests.factorLabels.shouldFixFinding",
+  "may-fix-finding": "pullRequests.factorLabels.mayFixFinding",
+  "nit-finding": "pullRequests.factorLabels.nitFinding",
+  "revalidation-leftover": "pullRequests.factorLabels.revalidationLeftover",
+  "unmet-ac-unsafe": "pullRequests.factorLabels.unmetAcUnsafe",
+  "unmet-ac-safe": "pullRequests.factorLabels.unmetAcSafe",
+  "unmet-ac-non-code": "pullRequests.factorLabels.unmetAcNonCode",
+  "ci-failing": "pullRequests.factorLabels.ciFailing",
+  "ci-pending": "pullRequests.factorLabels.ciPending",
+  "ci-missing": "pullRequests.factorLabels.ciMissing",
+  "oversized-change": "pullRequests.factorLabels.oversizedChange",
+  "large-change": "pullRequests.factorLabels.largeChange",
+  "test-defect": "pullRequests.factorLabels.testDefect",
+};
+
+const CAP_LABEL_KEYS: Record<string, DictionaryKey> = {
+  "incomplete-verdict": "pullRequests.capLabels.incompleteVerdict",
+  "partial-seat-coverage": "pullRequests.capLabels.partialSeatCoverage",
+  "truncated-scopes": "pullRequests.capLabels.truncatedScopes",
+  "context-incomplete": "pullRequests.capLabels.contextIncomplete",
+  "quick-depth": "pullRequests.capLabels.quickDepth",
+  "high-risk-unverified": "pullRequests.capLabels.highRiskUnverified",
+};
+
+/** One score factor rendered as a short localized line, or null when empty. */
+export function factorShortText(locale: Locale, factor: PullRequestScoreFactor): string | null {
+  if (typeof factor === "string") {
+    const code = factor.trim();
+    if (code === "") return null;
+    const key = FACTOR_LABEL_KEYS[code];
+    return key === undefined ? code : t(locale, key);
+  }
+  if (typeof factor !== "object" || factor === null) return null;
+  const record = factor as Record<string, unknown>;
+  const codeCandidate = [record.code, record.key, record.id, record.type].find(
+    (value): value is string => typeof value === "string" && value.trim() !== "",
+  );
+  const code = codeCandidate?.trim() ?? "";
+  if (code !== "" && FACTOR_LABEL_KEYS[code] !== undefined) return t(locale, FACTOR_LABEL_KEYS[code]!);
+  const textCandidate = [record.label, record.text, record.summary, record.message, record.title].find(
+    (value): value is string => typeof value === "string" && value.trim() !== "",
+  );
+  if (textCandidate !== undefined) return textCandidate.trim();
+  return code === "" ? null : code;
+}
+
+function reviewCapsRaw(review: PullRequestLatestReview): unknown {
+  const direct = parseCapsList(review.caps);
+  if (direct.length > 0) return direct;
+  const tallyRaw = (review as unknown as Record<string, unknown>).tally;
+  let tally: unknown = tallyRaw;
+  if (typeof tallyRaw === "string") {
+    try {
+      tally = JSON.parse(tallyRaw);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof tally === "object" && tally !== null && "caps" in tally) {
+    return (tally as Record<string, unknown>).caps;
+  }
+  return null;
+}
+
+/** Localized sufficiency-cap labels; raw codes pass through unchanged. */
+export function reviewCapsLabels(locale: Locale, review: PullRequestLatestReview): string[] {
+  return parseCapsList(reviewCapsRaw(review)).map((code) =>
+    CAP_LABEL_KEYS[code] === undefined ? code : t(locale, CAP_LABEL_KEYS[code]!),
+  );
+}
+
+/** `tier · pct%` or whichever half exists; null when neither is recorded. */
+export function confidenceLabel(locale: Locale, review: PullRequestLatestReview): string | null {
+  const pct =
+    typeof review.confidence_pct === "number" && Number.isFinite(review.confidence_pct)
+      ? review.confidence_pct
+      : null;
+  const rawTier = typeof review.confidence_tier === "string" ? review.confidence_tier.trim() : "";
+  const normalized = rawTier.toLowerCase();
+  const tier =
+    rawTier === ""
+      ? ""
+      : normalized === "high"
+        ? t(locale, "pullRequests.confidenceTierHigh")
+        : normalized === "mid" || normalized === "medium"
+          ? t(locale, "pullRequests.confidenceTierMid")
+          : normalized === "low"
+            ? t(locale, "pullRequests.confidenceTierLow")
+            : rawTier;
+  if (pct === null && tier === "") return null;
+  if (pct === null) return tier;
+  return tier === "" ? `${pct}%` : `${tier} · ${pct}%`;
+}
+
+/** Low confidence (< 70%) wears the warn tone on the trust strip. */
+export function confidenceIsLow(review: PullRequestLatestReview): boolean {
+  return (
+    typeof review.confidence_pct === "number" &&
+    Number.isFinite(review.confidence_pct) &&
+    review.confidence_pct < 70
+  );
+}
+
+/** Localized calibration state; unknown non-empty values pass through. */
+export function calibrationLabel(locale: Locale, review: PullRequestLatestReview): string | null {
+  if (review.calibration_status === "beta") return t(locale, "pullRequests.calibrationBeta");
+  if (review.calibration_status === "calibrated") return t(locale, "pullRequests.calibrationCalibrated");
+  return typeof review.calibration_status === "string" && review.calibration_status.trim() !== ""
+    ? review.calibration_status
+    : null;
+}
+
+export function scoreBand(score: number, gate: number): { text: string; fill: string } {
+  if (score >= gate) {
+    return { text: "text-(--tone-success-fg)", fill: "bg-(--chart-2)" };
+  }
+  if (score >= 60) {
+    return { text: "text-(--tone-warn-fg)", fill: "bg-(--chart-3)" };
+  }
+  return { text: "text-(--tone-danger-fg)", fill: "bg-(--chart-4)" };
+}
+
+export function dimensionBarClass(score: number, na: boolean, gate: number): string {
+  if (na) return "bg-(--text-faint)";
+  if (score >= gate) return "bg-(--chart-2)";
+  if (score >= 60) return "bg-(--chart-5)";
+  if (score >= 40) return "bg-(--chart-3)";
+  return "bg-(--chart-4)";
+}
+
+/** Resolved findings (addressed/dismissed) live outside the handoff selection. */
+export function isFindingOpen(finding: Pick<PullRequestFinding, "state">): boolean {
+  return finding.state !== "addressed" && finding.state !== "dismissed";
+}
+
+export type RoundConvergenceFinding = {
+  key: string;
+  title: string;
+  severity: string;
+  startRound: number;
+  endRound: number | null;
+  resolved: boolean;
+};
+
+export type RoundConvergence = {
+  rounds: number[];
+  findings: RoundConvergenceFinding[];
+  resolvedCount: number;
+};
+
+function positiveRound(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+    ? Math.floor(value)
+    : null;
+}
+
+/**
+ * Rounds and tracked (must-fix/should-fix) findings for the convergence matrix.
+ * Rounds come from the reviews page and the latest review, widened by every
+ * tracked finding's first/last round so a finding never falls off the grid.
+ */
+export function roundConvergence(
+  reviews: readonly PullRequestReview[],
+  findings: readonly PullRequestFinding[],
+  latestRound?: number | null,
+): RoundConvergence {
+  const trackedFindings = findings.filter(
+    (finding) => finding.severity === MUST_FIX_SEVERITY || finding.severity === "should-fix",
+  );
+  let maxRound = Math.max(1, positiveRound(latestRound) ?? 1);
+  for (const review of reviews) {
+    maxRound = Math.max(maxRound, positiveRound(review.round) ?? 1);
+  }
+  const entries: RoundConvergenceFinding[] = trackedFindings.map((finding, index) => {
+    const resolved = !isFindingOpen(finding);
+    const startRound = positiveRound(finding.review_round) ?? 1;
+    const endRound = resolved
+      ? (positiveRound(finding.last_seen_round) ?? positiveRound(finding.review_round) ?? startRound)
+      : null;
+    maxRound = Math.max(
+      maxRound,
+      startRound,
+      positiveRound(finding.review_round) ?? 1,
+      endRound ?? 1,
+    );
+    return {
+      key: `${finding.finding_id || finding.title}-${index}`,
+      title: finding.title,
+      severity: finding.severity,
+      startRound,
+      endRound,
+      resolved,
+    };
+  });
+  return {
+    rounds: Array.from({ length: maxRound }, (_, index) => index + 1),
+    findings: entries.map((entry) => ({
+      ...entry,
+      endRound: entry.endRound === null ? null : Math.min(entry.endRound, maxRound),
+      startRound: Math.min(entry.startRound, maxRound),
+    })),
+    resolvedCount: entries.filter((entry) => entry.resolved).length,
+  };
+}

@@ -542,7 +542,7 @@ describe("pull request detail (mounted)", () => {
     );
     try {
       const read = () => ({
-        verdict: container.querySelector('[data-slot="verdict-summary"] [data-slot="status-badge"]')?.textContent ?? "",
+        verdict: container.querySelector('[data-slot="decision-brief"] [data-slot="status-badge"]')?.textContent ?? "",
       });
       expect(read().verdict).toBe(t("en", "pullRequests.verdictShipIt"));
 
@@ -2033,7 +2033,7 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
     for (let i = 0; i < 3; i += 1) await act(async () => {});
   }
 
-  test("parses wire rows via parseRecordPage, default-checks every server-provided open finding, and updates live N with 0 disabling", async () => {
+  test("parses wire rows via parseRecordPage, leaves open findings unchecked, and toggles them independently", async () => {
     expect(thirdC).not.toHaveProperty("state");
     expect(thirdC).not.toHaveProperty("status");
     const built = scene({ findings: parsedPage(wireItems, 3) });
@@ -2054,25 +2054,24 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
       expect(boxes.every((box) => box.type === "checkbox")).toBe(true);
       for (const item of selectionRows) {
         expect(boxFor(container, item), `checkbox labelled with ${item.title}`).toBeDefined();
-        expect(boxFor(container, item).checked).toBe(true);
+        expect(boxFor(container, item).checked).toBe(false);
       }
-      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (3)");
+      expect(buttonOf(container).textContent?.trim()).toBe(t("en", "pullRequests.fixPrompt.label"));
       expect(buttonOf(container).disabled).toBe(false);
+      expect(container.querySelector('[data-slot="findings-selection-bar"]')?.textContent).toContain(
+        t("en", "pullRequests.findingsLegend", { unresolved: 3, selectable: 3, resolved: 0 }),
+      );
 
-      await clickBox(win, boxFor(container, openA));
-      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
-      await clickBox(win, boxFor(container, openB));
-      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (1)");
-      await clickBox(win, boxFor(container, thirdC));
-      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (0)");
-      expect(buttonOf(container).disabled).toBe(true);
-
-      // Once unchecked, toggling other rows never auto-rechecks earlier rows.
       await clickBox(win, boxFor(container, openA));
       expect(boxFor(container, openA).checked).toBe(true);
       expect(boxFor(container, openB).checked).toBe(false);
+      await clickBox(win, boxFor(container, openB));
+      expect(boxFor(container, openA).checked).toBe(true);
+      expect(boxFor(container, openB).checked).toBe(true);
       expect(boxFor(container, thirdC).checked).toBe(false);
-      expect(buttonOf(container).disabled).toBe(false);
+      await clickBox(win, boxFor(container, openA));
+      expect(boxFor(container, openA).checked).toBe(false);
+      expect(boxFor(container, openB).checked).toBe(true);
     } finally {
       await unmount();
     }
@@ -2124,22 +2123,19 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
       }) as typeof fetch,
     });
     try {
-      // Total is 4 across pages: unchecking page-1 openB leaves 3 selected.
-      await clickBox(view.win, boxFor(view.container, openB));
-      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (3)");
+      // Explicit selections survive page switches by stable key.
+      await clickBox(view.win, boxFor(view.container, openA));
+      await clickBox(view.win, boxFor(view.container, thirdC));
 
       const nextBtn = view.container.querySelector('[data-slot="test-next-page"]')!;
       await press(view.win, nextBtn);
       expect(boxesOf(view.container)).toHaveLength(1);
-      expect(boxFor(view.container, pageTwoItem).checked).toBe(true);
-      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (3)");
-
+      expect(boxFor(view.container, pageTwoItem).checked).toBe(false);
+      await clickBox(view.win, boxFor(view.container, pageTwoItem));
       await clickBox(view.win, boxFor(view.container, pageTwoItem));
       expect(boxFor(view.container, pageTwoItem).checked).toBe(false);
-      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
 
       await press(view.win, nextBtn);
-      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
       expect(boxFor(view.container, openA).checked).toBe(true);
       expect(boxFor(view.container, openB).checked).toBe(false);
       expect(boxFor(view.container, thirdC).checked).toBe(true);
@@ -2223,17 +2219,19 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
       }) as typeof fetch,
     });
     try {
-      // Severity filter shows total=12 nits, but unfiltered PR total is 25.
+      // Severity filter shows total=12 nits, but the PR still has findings.
       expect(view.container.querySelector('[data-slot="copy-fix-prompt"]')).not.toBeNull();
-      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (25)");
-      await clickBox(view.win, boxFor(view.container, untagged));
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt");
       expect(boxFor(view.container, untagged).checked).toBe(false);
-      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (24)");
+      expect(boxFor(view.container, otherA).checked).toBe(false);
+      await clickBox(view.win, boxFor(view.container, untagged));
+      await clickBox(view.win, boxFor(view.container, otherA));
+      expect(boxFor(view.container, untagged).checked).toBe(true);
 
       await press(view.win, view.container.querySelector('[data-slot="test-next-page"]'));
-      expect(boxFor(view.container, untagged).checked).toBe(false);
-      expect(boxFor(view.container, otherB).checked).toBe(true);
-      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (24)");
+      expect(boxFor(view.container, untagged).checked).toBe(true);
+      expect(boxFor(view.container, otherB).checked).toBe(false);
+      await clickBox(view.win, boxFor(view.container, otherB));
 
       await press(view.win, buttonOf(view.container));
       for (let i = 0; i < 6; i += 1) await act(async () => {});
@@ -2246,15 +2244,16 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
           number: detail.pull_request.number,
           headSha: detail.pull_request.head_sha,
         },
-        findings: [hiddenMust, otherA, otherB],
+        findings: [untagged, otherA, otherB],
         scope: "all",
         includeNit: true,
         format: "markdown",
       });
       expect(textarea?.value).toBe(expected ?? "");
-      expect(textarea?.value).not.toContain(untagged.title);
+      expect(textarea?.value).toContain(untagged.title);
       expect(textarea?.value).toContain(otherA.title);
       expect(textarea?.value).toContain(otherB.title);
+      expect(textarea?.value).not.toContain(hiddenMust.title);
     } finally {
       await view.unmount();
     }
@@ -2297,14 +2296,16 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
       const nitBox = container.querySelector<HTMLInputElement>(
         '[data-severity="nit"] [data-slot="finding-select"]',
       );
+      expect(mayBox?.checked).toBe(false);
+      expect(nitBox?.checked).toBe(false);
+
+      await clickBox(win, mayBox!);
+      await clickBox(win, nitBox!);
       expect(mayBox?.checked).toBe(true);
       expect(nitBox?.checked).toBe(true);
-      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
-
       await clickBox(win, mayBox!);
       expect(mayBox?.checked).toBe(false);
       expect(nitBox?.checked).toBe(true);
-      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (1)");
 
       await press(win, buttonOf(container));
       for (let i = 0; i < 6; i += 1) await act(async () => {});
@@ -2331,7 +2332,7 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
     }
   });
 
-  test("Findings toolbar Select all / Clear update M / K and Copy Fix Prompt (N) live", async () => {
+  test("Findings toolbar legend and Select all / Clear toggle every open finding", async () => {
     const { container, win, unmount } = await mountView(
       createElement(PullRequestDetailView, {
         locale: "en",
@@ -2344,21 +2345,24 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
     try {
       const bar = () => container.querySelector<HTMLElement>('[data-slot="findings-selection-bar"]')!;
       const copy = () => container.querySelector<HTMLButtonElement>('[data-slot="copy-fix-prompt"]')!;
-      expect(bar().textContent).toContain("3 / 3 selected");
-      expect(copy().textContent).toContain("Copy Fix Prompt (3)");
-
-      await press(win, bar().querySelector('[data-slot="findings-clear"]'));
-      expect(bar().textContent).toContain("0 / 3 selected");
-      expect(copy().textContent).toContain("Copy Fix Prompt (0)");
-      expect(copy().disabled).toBe(true);
+      expect(bar().textContent).toContain(
+        t("en", "pullRequests.findingsLegend", { unresolved: 3, selectable: 2, resolved: 0 }),
+      );
+      expect(copy().textContent?.trim()).toBe(t("en", "pullRequests.fixPrompt.label"));
       expect(
         [...container.querySelectorAll<HTMLInputElement>('[data-slot="finding-select"]')].every((box) => !box.checked),
       ).toBe(true);
 
       await press(win, bar().querySelector('[data-slot="findings-select-all"]'));
-      expect(bar().textContent).toContain("3 / 3 selected");
-      expect(copy().textContent).toContain("Copy Fix Prompt (3)");
-      expect(copy().disabled).toBe(false);
+      expect(
+        [...container.querySelectorAll<HTMLInputElement>('[data-slot="finding-select"]')].every((box) => box.checked),
+      ).toBe(true);
+      expect(copy().textContent?.trim()).toBe(t("en", "pullRequests.fixPrompt.label"));
+
+      await press(win, bar().querySelector('[data-slot="findings-clear"]'));
+      expect(
+        [...container.querySelectorAll<HTMLInputElement>('[data-slot="finding-select"]')].every((box) => !box.checked),
+      ).toBe(true);
     } finally {
       await unmount();
     }

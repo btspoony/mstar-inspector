@@ -24,9 +24,11 @@ import { cachedApiJson, invalidateApiPrefix } from "../query-cache";
 import { readBoot, type SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
+import { DecisionBrief } from "../components/DecisionBrief";
 import { FixPromptDrawer } from "../components/FixPromptDrawer";
 import { LongListPagination } from "../components/LongListPagination";
-import { ScoreGateBar } from "../components/ScoreGateBar";
+import { RoundConvergenceMatrix } from "../components/RoundConvergenceMatrix";
+import { ScoreEvidenceStrip } from "../components/ScoreEvidenceStrip";
 import { ErrorState } from "../components/state/ErrorState";
 import { useOptionalWorkspaceBilling } from "../workspace-billing";
 import { PageNotice, type NoticeKind } from "./PageNotice";
@@ -66,6 +68,7 @@ import {
   copyOutcomeLabel,
   defaultFamily,
   formatReviewDuration,
+  isFindingOpen,
   recordId,
   reviewAttribution,
   reviewClassCounts,
@@ -1116,33 +1119,29 @@ export function PullRequestDetailView({
   const [family, setFamily] = useState<RecordFamily>(() => defaultFamily(counts));
   const [openFindings, setOpenFindings] = useState<Readonly<Record<string, boolean>>>({});
   const [selectionOverrides, setSelectionOverrides] = useState<Readonly<Record<string, boolean>>>({});
+  const [fixDrawerAutoSelect, setFixDrawerAutoSelect] = useState(false);
   const baseId = useId();
   const findingsPage = records.findings.page;
   const findingsItems = findingsPage?.items;
-  // Open findings default to selected unless the user explicitly toggled them;
-  // accumulated by key so selections survive pagination and severity filters.
+  // Open findings start unchecked: selected = overrides[key] === true, kept by
+  // stable key so selections survive pagination and severity filters.
   const seenFindingsRef = useRef(new Map<string, PullRequestFinding>());
   useMemo(() => {
     (findingsItems ?? []).forEach((finding) => {
-      if (finding.state === "addressed" || finding.state === "dismissed") return;
+      if (!isFindingOpen(finding)) return;
       seenFindingsRef.current.set(findingSelectKey(finding), finding);
     });
   }, [findingsItems]);
   const selectedFindings = useMemo(
     () =>
       [...seenFindingsRef.current].flatMap(([key, finding]) =>
-        selectionOverrides[key] === false || finding.state === "addressed" || finding.state === "dismissed"
-          ? []
-          : [finding],
+        selectionOverrides[key] === true && isFindingOpen(finding) ? [finding] : [],
       ),
     [selectionOverrides, findingsItems],
   );
-  const unselectedCount = Object.values(selectionOverrides).filter((value) => value === false).length;
-  const fixPromptCount = Math.max(0, counts.findings - unselectedCount);
   const reviewsPage = records.reviews.page;
   const failuresPage = records.failures.page;
   const pendingSettlements = records.failures.pending ?? [];
-  const groups = severityGroups(locale, findingsPage?.items ?? []);
   const activeSeverity = records.findings.severity;
   const severityOption = SEVERITY_FILTER_OPTIONS.find((option) => option.key === activeSeverity);
   const emptyFindingsCopy =
@@ -1184,20 +1183,201 @@ export function PullRequestDetailView({
   const authorLogin =
     typeof pr.author_login === "string" && pr.author_login.trim() !== "" ? pr.author_login.trim() : null;
   const allPageFindings = findingsPage?.items ?? [];
-  const selectablePageFindings = allPageFindings.filter(
-    (finding) => finding.state !== "addressed" && finding.state !== "dismissed",
-  );
-  const pageSelectedCount = selectablePageFindings.filter(
-    (finding) => selectionOverrides[findingSelectKey(finding)] ?? true,
+  const openPageFindings = allPageFindings.filter(isFindingOpen);
+  const resolvedPageFindings = allPageFindings.filter((finding) => !isFindingOpen(finding));
+  const fixablePageCount = openPageFindings.filter(
+    (finding) => finding.severity === MUST_FIX_SEVERITY || finding.severity === "should-fix",
   ).length;
+  const groups = severityGroups(locale, openPageFindings);
   const applyPageSelection = (nextSelected: boolean): void => {
     setSelectionOverrides((previous) => {
       const next = { ...previous };
-      for (const item of selectablePageFindings) {
+      for (const item of openPageFindings) {
         next[findingSelectKey(item)] = nextSelected;
       }
       return next;
     });
+  };
+  const openFixPrompt = (): void => {
+    const selectedCount = selectedFindings.length;
+    if (selectedCount === 0) {
+      // Handoff with nothing checked: auto-select every visited open finding,
+      // and let the drawer gather all open findings across every page.
+      const next: Record<string, boolean> = {};
+      for (const [key, finding] of seenFindingsRef.current) {
+        if (isFindingOpen(finding)) next[key] = true;
+      }
+      setSelectionOverrides((previous) => ({ ...previous, ...next }));
+    }
+    setFixDrawerAutoSelect(selectedCount === 0);
+    setFixDrawerOpen(true);
+  };
+  const renderFindingRow = (
+    finding: PullRequestFinding,
+    findingKey: string,
+    position: number,
+    resolved: boolean,
+    group: { tone: SeverityTone; label: string } | null,
+  ) => {
+    const selectKey = findingSelectKey(finding);
+    const selected = !resolved && selectionOverrides[selectKey] === true;
+    const open =
+      openFindings[findingKey] ?? (!resolved && finding.severity === MUST_FIX_SEVERITY);
+    const location =
+      finding.file_path === ""
+        ? ""
+        : `${finding.file_path}${finding.line === null ? "" : `:${finding.line}`}`;
+    const id = recordId(baseId, findingKey);
+    const rowFeedback =
+      finding.review_finding_id !== undefined && finding.review_finding_id !== ""
+        ? feedback?.find((item) => item.reviewFindingId === finding.review_finding_id)
+        : undefined;
+    const ratedLabel =
+      rowFeedback?.signal === undefined
+        ? rowFeedback?.promotedAt != null
+          ? t(locale, "pullRequests.feedback.promoted")
+          : null
+        : (() => {
+            const option = FEEDBACK_SIGNAL_OPTIONS.find(
+              (item) => item.signal === rowFeedback.signal,
+            );
+            return option === undefined ? null : t(locale, option.labelKey);
+          })();
+    const resolvedLabel = (() => {
+      const resolvedRound = finding.last_seen_round ?? finding.review_round;
+      return resolvedRound === null
+        ? t(locale, "pullRequests.resolvedNoRound")
+        : t(locale, "pullRequests.resolvedInRound", { round: resolvedRound });
+    })();
+    return (
+      <li
+        key={findingKey}
+        data-slot="finding"
+        data-severity={finding.severity}
+        data-resolved={resolved ? "true" : undefined}
+        className={cn(
+          "overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)",
+          selected && "border-(--tone-accent-border)",
+        )}
+      >
+        <div data-slot="finding-header" className="flex items-start gap-2.5 px-3.5 py-3">
+          {resolved ? null : (
+            <input
+              type="checkbox"
+              data-slot="finding-select"
+              checked={selected}
+              aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
+              className="mt-0.5 size-3.5 shrink-0 accent-(--tone-accent-fg)"
+              onChange={() =>
+                setSelectionOverrides((previous) => ({
+                  ...previous,
+                  [selectKey]: !(previous[selectKey] === true),
+                }))
+              }
+            />
+          )}
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <span
+              data-slot="finding-title"
+              className="break-words text-sm font-medium text-(--text-primary)"
+            >
+              {finding.title}
+            </span>
+            <div data-slot="finding-meta" className="flex flex-wrap items-center gap-1.5">
+              <span
+                data-slot="finding-severity"
+                className={
+                  resolved
+                    ? RESOLVED_PILL
+                    : SEVERITY_PILL[(group?.tone ?? "neutral") as SeverityTone]
+                }
+              >
+                {resolved ? resolvedLabel : (group?.label ?? finding.severity)}
+              </span>
+              {location === "" ? null : (
+                <span
+                  data-slot="finding-location"
+                  className="max-w-full rounded border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs whitespace-normal break-all text-(--text-secondary)"
+                  title={location}
+                >
+                  {location}
+                </span>
+              )}
+              {!open && ratedLabel !== null ? (
+                <span data-slot="finding-rated-badge">
+                  <StatusBadge tone="accent" strength="quiet">
+                    {ratedLabel}
+                  </StatusBadge>
+                </span>
+              ) : null}
+            </div>
+            <div data-slot="finding-actions" className="mt-0.5 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="self-start text-xs font-medium text-(--tone-accent-fg) hover:underline"
+                aria-expanded={open}
+                aria-controls={id}
+                aria-label={`${t(locale, open ? "pullRequests.hideDetails" : "pullRequests.showWhyFix")} — ${finding.title === "" ? `#${position + 1}` : `${finding.title} · #${position + 1}`}`}
+                onClick={() => setOpenFindings((previous) => ({ ...previous, [findingKey]: !open }))}
+              >
+                {t(locale, open ? "pullRequests.hideDetails" : "pullRequests.showWhyFix")}
+              </button>
+              {finding.review_round === null ? null : (
+                <span data-slot="finding-round" className={cn(ROUND_CHIP, "ml-auto")}>
+                  {t(locale, "pullRequests.reviewRound", { round: finding.review_round })}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+        <div
+          id={id}
+          data-slot="finding-detail"
+          hidden={!open}
+          className={cn(
+            "flex-col gap-3 border-t border-(--border-subtle) bg-(--surface-recessed) px-3.5 pt-3 pb-3.5 sm:pl-10",
+            open ? "flex" : "hidden",
+          )}
+        >
+          {resolved &&
+          finding.resolution_summary != null &&
+          finding.resolution_summary !== "" ? (
+            <div data-slot="finding-resolution" className="text-xs text-(--text-secondary)">
+              <FindingRichText text={finding.resolution_summary} />
+            </div>
+          ) : null}
+          {finding.body === "" ? null : (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-semibold tracking-wide text-(--text-faint) uppercase">
+                {t(locale, "pullRequests.whyLabel")}
+              </span>
+              <FindingRichText text={finding.body} />
+            </div>
+          )}
+          {finding.fix === undefined || finding.fix === "" ? null : (
+            <div data-slot="finding-fix" className="flex flex-col gap-1.5">
+              <span className="text-xs font-semibold tracking-wide text-(--text-faint) uppercase">
+                {t(locale, "pullRequests.fixLabel")}
+              </span>
+              <FindingRichText text={finding.fix} />
+            </div>
+          )}
+          {finding.review_finding_id === undefined || finding.review_finding_id === "" ? null : (
+            <FindingFeedbackControls
+              locale={locale}
+              reviewFindingId={finding.review_finding_id}
+              filePath={finding.file_path}
+              feedback={rowFeedback}
+              busy={feedbackBusy?.[finding.review_finding_id] === true}
+              canManage={rescueCanManage}
+              readScope={scope}
+              onToggle={onToggleFeedback}
+              onPromote={onPromoteFeedback}
+            />
+          )}
+        </div>
+      </li>
+    );
   };
   return (
     <div className="flex flex-col">
@@ -1249,30 +1429,26 @@ export function PullRequestDetailView({
             <ReviewingBadge locale={locale} reviewing={pr.reviewing} />
           </div>
         </div>
-        <div data-slot="pr-detail-actionbar" className="flex flex-wrap items-center gap-2">
-          {actionSlot}
-          {counts.findings > 0 ? (
-            <Button
-              data-slot="copy-fix-prompt"
-              type="button"
-              variant="default"
-              size="sm"
-              className="shrink-0"
-              disabled={fixPromptCount === 0}
-              aria-label={t(locale, "pullRequests.fixPrompt.label")}
-              onClick={() => setFixDrawerOpen(true)}
-            >
-              <Copy aria-hidden="true" />
-              {t(locale, "pullRequests.fixPrompt.labelWithCount", { count: fixPromptCount })}
-            </Button>
-          ) : null}
-        </div>
       </header>
       {bannerSlot === undefined ? null : (
         <div data-slot="pr-rerun-banner-slot">{bannerSlot}</div>
       )}
-      <div data-slot="score-gate-region" className="mt-4 mb-4">
-        <ScoreGateBar
+      <div data-slot="detail-brief-stack" className="mt-4 mb-4 flex flex-col gap-3">
+        <DecisionBrief
+          locale={locale}
+          review={latestReview}
+          counts={counts}
+          gateMinScore={pr.check_min_score ?? undefined}
+          actionSlot={actionSlot}
+          onCopyFixPrompt={openFixPrompt}
+        />
+        <RoundConvergenceMatrix
+          locale={locale}
+          reviews={reviewsPage?.items ?? []}
+          findings={findingsItems ?? []}
+          latestRound={latestReview?.round}
+        />
+        <ScoreEvidenceStrip
           locale={locale}
           review={latestReview}
           gateMinScore={pr.check_min_score ?? undefined}
@@ -1334,30 +1510,35 @@ export function PullRequestDetailView({
           </TabsTrigger>
         </TabsList>
           <div className="flex flex-wrap items-center gap-3 pb-1.5">
-          {family === "findings" && selectablePageFindings.length > 0 ? (
+          {family === "findings" && allPageFindings.length > 0 ? (
             <div data-slot="findings-selection-bar" className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="tabular-nums text-(--text-muted)">
-                {t(locale, "pullRequests.selectedRatio", {
-                  selected: pageSelectedCount,
-                  total: selectablePageFindings.length,
+              <span data-slot="findings-legend" className="tabular-nums text-(--text-muted)">
+                {t(locale, "pullRequests.findingsLegend", {
+                  unresolved: openPageFindings.length,
+                  selectable: fixablePageCount,
+                  resolved: resolvedPageFindings.length,
                 })}
               </span>
-              <button
-                type="button"
-                data-slot="findings-select-all"
-                onClick={() => applyPageSelection(true)}
-                className="font-medium text-(--tone-accent-fg) hover:underline"
-              >
-                {t(locale, "pullRequests.selectionSelectAll")}
-              </button>
-              <button
-                type="button"
-                data-slot="findings-clear"
-                onClick={() => applyPageSelection(false)}
-                className="text-(--text-muted) hover:text-(--text-primary)"
-              >
-                {t(locale, "pullRequests.selectionClear")}
-              </button>
+              {openPageFindings.length > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    data-slot="findings-select-all"
+                    onClick={() => applyPageSelection(true)}
+                    className="font-medium text-(--tone-accent-fg) hover:underline"
+                  >
+                    {t(locale, "pullRequests.selectionSelectAll")}
+                  </button>
+                  <button
+                    type="button"
+                    data-slot="findings-clear"
+                    onClick={() => applyPageSelection(false)}
+                    className="text-(--text-muted) hover:text-(--text-primary)"
+                  >
+                    {t(locale, "pullRequests.selectionClear")}
+                  </button>
+                </>
+              ) : null}
             </div>
           ) : null}
           {family === "findings" && counts.findings > 0 ? (
@@ -1403,182 +1584,52 @@ export function PullRequestDetailView({
                 renderItem={() => (
                   <div className="flex flex-col gap-4">
                     {groups.map((group) => (
-                    <section
-                      key={group.key}
-                      data-slot="severity-group"
-                      data-severity={group.key}
-                      className="flex flex-col gap-2"
-                    >
-                      <h3 className="flex items-baseline gap-2 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint)">
-                        <span>{group.label}</span>
-                        <span className="tabular-nums text-(--text-muted)">
-                          {t(locale, "pullRequests.groupPageCount", { count: group.items.length })}
-                        </span>
-                        <span aria-hidden="true" className="h-px flex-1 self-center bg-(--border-subtle)" />
-                      </h3>
-                      <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
-                        {group.items.map(({ finding, index }, position) => {
-                          const findingKey = `${finding.finding_id || "finding"}-${index}`;
-                          const selectKey = findingSelectKey(finding);
-                          const resolved = finding.state === "addressed" || finding.state === "dismissed";
-                          const selected = !resolved && (selectionOverrides[selectKey] ?? true);
-                          const open = openFindings[findingKey] ?? finding.severity === MUST_FIX_SEVERITY;
-                          const location =
-                            finding.file_path === ""
-                              ? ""
-                              : `${finding.file_path}${finding.line === null ? "" : `:${finding.line}`}`;
-                          const id = recordId(baseId, findingKey);
-                          const rowFeedback =
-                            finding.review_finding_id !== undefined && finding.review_finding_id !== ""
-                              ? feedback?.find((item) => item.reviewFindingId === finding.review_finding_id)
-                              : undefined;
-                          const ratedLabel =
-                            rowFeedback?.signal === undefined
-                              ? rowFeedback?.promotedAt != null
-                                ? t(locale, "pullRequests.feedback.promoted")
-                                : null
-                              : (() => {
-                                  const option = FEEDBACK_SIGNAL_OPTIONS.find(
-                                    (item) => item.signal === rowFeedback.signal,
-                                  );
-                                  return option === undefined ? null : t(locale, option.labelKey);
-                                })();
-                          return (
-                            <li
-                              key={findingKey}
-                              data-slot="finding"
-                              data-severity={finding.severity}
-                              data-resolved={resolved ? "true" : undefined}
-                              className={cn(
-                                "overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)",
-                                selected && "border-(--tone-accent-border)",
-                              )}
-                            >
-                              <div data-slot="finding-header" className="flex items-start gap-2.5 px-3.5 py-3">
-                                <input
-                                  type="checkbox"
-                                  data-slot="finding-select"
-                                  checked={selected}
-                                  disabled={resolved}
-                                  aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
-                                  className="mt-0.5 size-3.5 shrink-0 accent-(--tone-accent-fg)"
-                                  onChange={() => {
-                                    if (resolved) return;
-                                    setSelectionOverrides((previous) => ({
-                                      ...previous,
-                                      [selectKey]: !(previous[selectKey] ?? true),
-                                    }));
-                                  }}
-                                />
-                                <div className="flex min-w-0 flex-1 flex-col">
-                                  <div data-slot="finding-meta" className="mb-1 flex flex-wrap items-center gap-1.5">
-                                    <span
-                                      data-slot="finding-severity"
-                                      className={resolved ? RESOLVED_PILL : SEVERITY_PILL[group.tone]}
-                                    >
-                                      {resolved
-                                        ? (() => {
-                                            const resolvedRound = finding.last_seen_round ?? finding.review_round;
-                                            return resolvedRound === null
-                                              ? t(locale, "pullRequests.resolvedNoRound")
-                                              : t(locale, "pullRequests.resolvedInRound", {
-                                                  round: resolvedRound,
-                                                });
-                                          })()
-                                        : group.label}
-                                    </span>
-                                    {location === "" ? null : (
-                                      <span
-                                        data-slot="finding-location"
-                                        className="max-w-full whitespace-normal break-all rounded border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs text-(--text-secondary)"
-                                        title={location}
-                                      >
-                                        {location}
-                                      </span>
-                                    )}
-                                    {!open && ratedLabel !== null ? (
-                                      <span data-slot="finding-rated-badge">
-                                        <StatusBadge tone="accent" strength="quiet">{ratedLabel}</StatusBadge>
-                                      </span>
-                                    ) : null}
-                                  </div>
-                                  <span
-                                    data-slot="finding-title"
-                                    className="break-words text-sm font-medium text-(--text-primary)"
-                                  >
-                                    {finding.title}
-                                  </span>
-                                  <div data-slot="finding-actions" className="mt-1 flex flex-wrap items-center gap-2">
-                                    <button
-                                      type="button"
-                                      className="self-start text-xs font-medium text-(--tone-accent-fg) hover:underline"
-                                      aria-expanded={open}
-                                      aria-controls={id}
-                                      aria-label={`${t(locale, open ? "pullRequests.hideDetails" : "pullRequests.showWhyFix")} — ${finding.title === "" ? `#${position + 1}` : `${finding.title} · #${position + 1}`}`}
-                                      onClick={() =>
-                                        setOpenFindings((previous) => ({ ...previous, [findingKey]: !open }))
-                                      }
-                                    >
-                                      {t(locale, open ? "pullRequests.hideDetails" : "pullRequests.showWhyFix")}
-                                    </button>
-                                    {finding.review_round === null ? null : (
-                                      <span data-slot="finding-round" className={cn(ROUND_CHIP, "ml-auto")}>
-                                        {t(locale, "pullRequests.reviewRound", { round: finding.review_round })}
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
-                              <div
-                                id={id}
-                                data-slot="finding-detail"
-                                hidden={!open}
-                                className={cn(
-                                  "flex-col gap-3 border-t border-(--border-subtle) bg-(--surface-recessed) px-3.5 pt-3 pb-3.5 sm:pl-10",
-                                  open ? "flex" : "hidden",
-                                )}
-                              >
-                                {resolved && finding.resolution_summary != null && finding.resolution_summary !== "" ? (
-                                  <div data-slot="finding-resolution" className="text-xs text-(--text-secondary)">
-                                    <FindingRichText text={finding.resolution_summary} />
-                                  </div>
-                                ) : null}
-                                {finding.body === "" ? null : (
-                                  <div className="flex flex-col gap-1.5">
-                                    <span className="text-xs font-semibold tracking-wide text-(--text-faint) uppercase">
-                                      {t(locale, "pullRequests.whyLabel")}
-                                    </span>
-                                    <FindingRichText text={finding.body} />
-                                  </div>
-                                )}
-                                {finding.fix === undefined || finding.fix === "" ? null : (
-                                  <div data-slot="finding-fix" className="flex flex-col gap-1.5">
-                                    <span className="text-xs font-semibold tracking-wide text-(--text-faint) uppercase">
-                                      {t(locale, "pullRequests.fixLabel")}
-                                    </span>
-                                    <FindingRichText text={finding.fix} />
-                                  </div>
-                                )}
-                                {finding.review_finding_id === undefined || finding.review_finding_id === "" ? null : (
-                                  <FindingFeedbackControls
-                                    locale={locale}
-                                    reviewFindingId={finding.review_finding_id}
-                                    filePath={finding.file_path}
-                                    feedback={rowFeedback}
-                                    busy={feedbackBusy?.[finding.review_finding_id] === true}
-                                    canManage={rescueCanManage}
-                                    readScope={scope}
-                                    onToggle={onToggleFeedback}
-                                    onPromote={onPromoteFeedback}
-                                  />
-                                )}
-                              </div>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </section>
-                  ))}
+                      <section
+                        key={group.key}
+                        data-slot="severity-group"
+                        data-severity={group.key}
+                        className="flex flex-col gap-2"
+                      >
+                        <h3 className="flex items-baseline gap-2 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint)">
+                          <span>{group.label}</span>
+                          <span className="tabular-nums text-(--text-muted)">
+                            {t(locale, "pullRequests.groupPageCount", { count: group.items.length })}
+                          </span>
+                          <span aria-hidden="true" className="h-px flex-1 self-center bg-(--border-subtle)" />
+                        </h3>
+                        <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
+                          {group.items.map(({ finding, index }, position) =>
+                            renderFindingRow(
+                              finding,
+                              `${finding.finding_id || "finding"}-${index}`,
+                              position,
+                              false,
+                              group,
+                            ),
+                          )}
+                        </ul>
+                      </section>
+                    ))}
+                    {resolvedPageFindings.length === 0 ? null : (
+                      <details data-slot="resolved-findings" className="flex flex-col gap-2">
+                        <summary className="flex cursor-pointer items-center gap-2 text-xs font-medium text-(--text-muted)">
+                          {t(locale, "pullRequests.resolvedGroup", {
+                            count: resolvedPageFindings.length,
+                          })}
+                        </summary>
+                        <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
+                          {resolvedPageFindings.map((finding, index) =>
+                            renderFindingRow(
+                              finding,
+                              `resolved-${finding.finding_id || "finding"}-${index}`,
+                              index,
+                              true,
+                              null,
+                            ),
+                          )}
+                        </ul>
+                      </details>
+                    )}
                   </div>
                 )}
                 loading={records.findings.status === "loading"}
@@ -2142,8 +2193,13 @@ export function PullRequestDetailView({
         locale={locale}
         pr={{ owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha }}
         scope={scope}
-        selectedFindings={findingsPage !== null ? selectedFindings : undefined}
-        selectionOverrides={findingsPage !== null ? selectionOverrides : undefined}
+        selectedFindings={
+          findingsPage !== null && !fixDrawerAutoSelect ? selectedFindings : undefined
+        }
+        selectionOverrides={
+          findingsPage !== null && !fixDrawerAutoSelect ? selectionOverrides : undefined
+        }
+        autoSelectOpen={fixDrawerAutoSelect}
       />
     </div>
   );

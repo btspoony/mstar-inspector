@@ -4,7 +4,7 @@ import type { Window } from "happy-dom";
 import { t } from "../../src/i18n";
 import { FixPromptDrawer } from "../../src/spa/components/FixPromptDrawer";
 import type { PullRequestFinding } from "../../src/spa/pages/data";
-import { buildPrFixPrompt } from "../../src/spa/pages/pr-fix-prompt";
+import { buildPrFixPrompt, findingSelectKey } from "../../src/spa/pages/pr-fix-prompt";
 import { PullRequestDetailView } from "../../src/spa/pages/PullRequestDetail";
 import {
   jsonResponse,
@@ -546,23 +546,27 @@ describe("FixPromptDrawer contract", () => {
     }
   });
 
-  test("selectionOverrides fetches all pages and filters by override keys with default selected", async () => {
+  test("selectionOverrides fetches all pages and selects only override-true open findings", async () => {
     const items = Array.from({ length: 60 }, (_, i) =>
       findingRow({
         finding_id: i === 56 ? "" : `f-${i}`,
         severity: i === 58 ? "nit" : "must-fix",
         title: `Override finding ${String(i).padStart(2, "0")}`,
+        ...(i === 59 ? { state: "addressed" as const } : {}),
       }),
     );
+    const selected = items.filter((_, index) => index === 0 || index === 2 || index === 58);
+    const selectionOverrides = Object.fromEntries(
+      [...selected, items[59]!].map((finding) => [findingSelectKey(finding), true]),
+    );
     const urls: URL[] = [];
-    const selectionOverrides = { "f-1": false, "f-55": false, "finding-src/a.ts:12:Override finding 56:must-fix:1": false };
     const { win, unmount } = await mountView(
       createElement(FixPromptDrawer, {
         open: true,
         onOpenChange: () => {},
         locale: "en",
         pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
-        selectedFindings: [items[0]!],
+        selectedFindings: selected,
         selectionOverrides,
       }),
       { fetch: findingsFetch(items, urls) },
@@ -574,19 +578,18 @@ describe("FixPromptDrawer contract", () => {
         expect(url.searchParams.get("limit")).toBe("50");
         expect(url.searchParams.has("severity")).toBe(false);
       }
-      const expectedFindings = items.filter((_, index) => index !== 1 && index !== 55 && index !== 56);
       const expected = buildPrFixPrompt({
         pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
-        findings: expectedFindings,
+        findings: selected,
         scope: "all",
         includeNit: true,
         format: "markdown",
       });
       expect(textareaOf(win)?.value).toBe(expected ?? "");
+      expect(textareaOf(win)?.value).toContain(items[0]!.title);
       expect(textareaOf(win)?.value).toContain(items[58]!.title);
       expect(textareaOf(win)?.value).not.toContain("Override finding 01");
-      expect(textareaOf(win)?.value).not.toContain("Override finding 55");
-      expect(textareaOf(win)?.value).not.toContain("Override finding 56");
+      expect(textareaOf(win)?.value).not.toContain("Override finding 59");
     } finally {
       await unmount();
     }

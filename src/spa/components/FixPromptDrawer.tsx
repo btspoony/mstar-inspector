@@ -27,7 +27,7 @@ import {
   type PrFixPromptFormat,
   type PrFixPromptScope,
 } from "../pages/pr-fix-prompt";
-import { COPY_OUTCOME_MS } from "../pages/pullRequestDetailModel";
+import { COPY_OUTCOME_MS, isFindingOpen } from "../pages/pullRequestDetailModel";
 import { apiBase } from "../workspace-base";
 
 const WORKSPACE_SCOPE: ReadScope = { kind: "workspace" };
@@ -43,6 +43,8 @@ export type FixPromptDrawerProps = {
   scope?: ReadScope;
   selectedFindings?: readonly PullRequestFinding[];
   selectionOverrides?: Readonly<Record<string, boolean>>;
+  /** Handoff with zero selected findings: every open finding on all pages joins the prompt. */
+  autoSelectOpen?: boolean;
 };
 
 type CopyOutcome = "copied" | "failed" | "selected";
@@ -99,6 +101,7 @@ export function FixPromptDrawer({
   scope,
   selectedFindings,
   selectionOverrides,
+  autoSelectOpen = false,
 }: FixPromptDrawerProps) {
   const effectiveScope = scope ?? WORKSPACE_SCOPE;
   const scopeKey = readScopeKey(effectiveScope);
@@ -125,7 +128,7 @@ export function FixPromptDrawer({
 
   useEffect(() => {
     if (!open) return;
-    if (selectedFindings !== undefined && selectionOverrides === undefined) {
+    if (!autoSelectOpen && selectedFindings !== undefined && selectionOverrides === undefined) {
       setFindings(selectedFindings);
       setStatus("ready");
       setCopyOutcome(null);
@@ -160,9 +163,15 @@ export function FixPromptDrawer({
         }
         if (cancelled || !mountedRef.current) return;
         setFindings(
-          selectionOverrides === undefined
-            ? all
-            : all.filter((finding) => selectionOverrides[findingSelectKey(finding)] ?? true),
+          autoSelectOpen
+            ? all.filter(isFindingOpen)
+            : selectionOverrides === undefined
+              ? all
+              : all.filter(
+                  (finding) =>
+                    isFindingOpen(finding) &&
+                    selectionOverrides[findingSelectKey(finding)] === true,
+                ),
         );
         setStatus("ready");
       } catch {
@@ -173,10 +182,21 @@ export function FixPromptDrawer({
     return () => {
       cancelled = true;
     };
-  }, [open, retryNonce, pr.owner, pr.repo, pr.number, scopeKey, selectedFindings, selectionOverrides]);
+  }, [
+    open,
+    retryNonce,
+    pr.owner,
+    pr.repo,
+    pr.number,
+    scopeKey,
+    selectedFindings,
+    selectionOverrides,
+    autoSelectOpen,
+  ]);
 
   const includeNit =
-    (selectedFindings !== undefined || selectionOverrides !== undefined) && fixScope === "all";
+    (autoSelectOpen || selectedFindings !== undefined || selectionOverrides !== undefined) &&
+    fixScope === "all";
   const prompt = useMemo(
     () =>
       status === "ready"
