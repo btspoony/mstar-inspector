@@ -375,6 +375,7 @@ function FindingFeedbackPromotePanel({
           <Input
             value={value}
             data-slot="finding-feedback-promote-value"
+            className="mobile:min-h-11"
             onChange={(event) => setValue(event.target.value)}
           />
         )}
@@ -441,6 +442,7 @@ function FindingFeedbackControls({
               type="button"
               variant={active ? "outline" : "ghost"}
               size="xs"
+              className="mobile:min-h-11 mobile:min-w-11"
               data-slot="finding-feedback-signal"
               data-signal={option.signal}
               aria-pressed={active}
@@ -463,7 +465,7 @@ function FindingFeedbackControls({
             type="button"
             variant="outline"
             size="xs"
-            className="ml-1"
+            className="ml-1 mobile:min-h-11 mobile:min-w-11"
             data-slot="finding-feedback-promote"
             aria-expanded={panelOpen}
             onClick={() => setPanelOpen((open) => !open)}
@@ -965,7 +967,7 @@ export function PullRequestDetail({
       <button
         type="button"
         onClick={onBack}
-        className="inline-flex items-center gap-1.5 self-start text-xs text-(--text-muted) hover:text-(--text-primary)"
+        className="inline-flex items-center gap-1.5 self-start text-xs text-(--text-muted) hover:text-(--text-primary) mobile:min-h-11"
       >
         <ArrowLeft aria-hidden="true" className="size-3.5" />
         {t(locale, "pullRequests.backToList")}
@@ -1267,7 +1269,7 @@ export function PullRequestDetailView({
               data-slot="finding-select"
               checked={selected}
               aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
-              className="mt-0.5 size-3.5 shrink-0 accent-(--tone-accent-fg)"
+              className="mt-0.5 size-3.5 shrink-0 accent-(--tone-accent-fg) mobile:min-h-11 mobile:min-w-11"
               onChange={() =>
                 setSelectionOverrides((previous) => ({
                   ...previous,
@@ -1314,7 +1316,7 @@ export function PullRequestDetailView({
             <div data-slot="finding-actions" className="mt-0.5 flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                className="self-start text-xs font-medium text-(--tone-accent-fg) hover:underline"
+                className="self-start text-xs font-medium text-(--tone-accent-fg) hover:underline mobile:inline-flex mobile:min-h-11 mobile:min-w-11 mobile:items-center"
                 aria-expanded={open}
                 aria-controls={id}
                 aria-label={`${t(locale, open ? "pullRequests.hideDetails" : "pullRequests.showWhyFix")} — ${finding.title === "" ? `#${position + 1}` : `${finding.title} · #${position + 1}`}`}
@@ -1398,7 +1400,7 @@ export function PullRequestDetailView({
                 repo: pr.repo,
                 number: pr.number,
               })}
-              className="inline-flex items-center gap-1 font-mono text-xs text-(--text-secondary) tabular-nums underline-offset-2 hover:underline"
+              className="inline-flex items-center gap-1 font-mono text-xs text-(--text-secondary) tabular-nums underline-offset-2 hover:underline mobile:min-h-11"
             >
               {pr.owner}/{pr.repo}
               <ExternalLink aria-hidden="true" className="size-3" />
@@ -1525,7 +1527,7 @@ export function PullRequestDetailView({
                     type="button"
                     data-slot="findings-select-all"
                     onClick={() => applyPageSelection(true)}
-                    className="font-medium text-(--tone-accent-fg) hover:underline"
+                    className="font-medium text-(--tone-accent-fg) hover:underline mobile:inline-flex mobile:min-h-11 mobile:min-w-11 mobile:items-center"
                   >
                     {t(locale, "pullRequests.selectionSelectAll")}
                   </button>
@@ -1533,7 +1535,7 @@ export function PullRequestDetailView({
                     type="button"
                     data-slot="findings-clear"
                     onClick={() => applyPageSelection(false)}
-                    className="text-(--text-muted) hover:text-(--text-primary)"
+                    className="text-(--text-muted) hover:text-(--text-primary) mobile:inline-flex mobile:min-h-11 mobile:min-w-11 mobile:items-center"
                   >
                     {t(locale, "pullRequests.selectionClear")}
                   </button>
@@ -1612,7 +1614,7 @@ export function PullRequestDetailView({
                     ))}
                     {resolvedPageFindings.length === 0 ? null : (
                       <details data-slot="resolved-findings" className="flex flex-col gap-2">
-                        <summary className="flex cursor-pointer items-center gap-2 text-xs font-medium text-(--text-muted)">
+                        <summary className="flex cursor-pointer items-center gap-2 text-xs font-medium text-(--text-muted) mobile:min-h-11">
                           {t(locale, "pullRequests.resolvedGroup", {
                             count: resolvedPageFindings.length,
                           })}
@@ -1736,7 +1738,7 @@ export function PullRequestDetailView({
                                     aria-label={t(locale, "pullRequests.openCommitOnGithub", {
                                       sha: review.head_sha.slice(0, 7),
                                     })}
-                                    className="inline-flex items-center gap-1 font-mono text-(--text-muted) underline-offset-2 hover:underline"
+                                    className="inline-flex items-center gap-1 font-mono text-(--text-muted) underline-offset-2 hover:underline mobile:min-h-11"
                                   >
                                     {review.head_sha.slice(0, 7)}
                                     <ExternalLink aria-hidden="true" className="size-3" />
@@ -1933,7 +1935,7 @@ export function PullRequestDetailView({
                               type="button"
                               variant="ghost"
                               size="xs"
-                              className="ml-auto shrink-0 text-(--text-secondary)"
+                              className="ml-auto shrink-0 text-(--text-secondary) mobile:min-h-11"
                               onClick={writeSettlement}
                             >
                               <Copy aria-hidden="true" />
@@ -2069,7 +2071,7 @@ export function PullRequestDetailView({
                           ) : null}
                           {lines.length > 1 || failure.message !== null ? (
                             <details>
-                              <summary className="cursor-pointer text-(length:--typo-label-12-size) text-(--text-secondary)">
+                              <summary className="cursor-pointer text-(length:--typo-label-12-size) text-(--text-secondary) mobile:min-h-11 mobile:min-w-11">
                                 {t(locale, "pullRequests.failureRemainingOutput")}
                               </summary>
                               <pre className="mt-2 max-h-64 overflow-auto whitespace-pre rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-inset) p-2.5 font-mono text-(length:--typo-label-12-size) leading-relaxed text-(--text-secondary)">
@@ -2083,7 +2085,7 @@ export function PullRequestDetailView({
                               type="button"
                               variant="ghost"
                               size="xs"
-                              className="self-start text-(--text-secondary)"
+                              className="self-start text-(--text-secondary) mobile:min-h-11"
                               onClick={() => {
                                 const clipboard: Clipboard | undefined =
                                   typeof navigator === "undefined" ? undefined : navigator.clipboard;

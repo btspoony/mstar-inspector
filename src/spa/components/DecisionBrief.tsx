@@ -83,7 +83,7 @@ export function DecisionBrief({
               type="button"
               variant="outline"
               size="sm"
-              className="shrink-0"
+              className="shrink-0 mobile:min-h-11"
               aria-label={t(locale, "pullRequests.fixPrompt.label")}
               title={t(locale, "pullRequests.fixPrompt.labelWithCount", { count: counts.findings })}
               onClick={onCopyFixPrompt}

@@ -79,7 +79,7 @@ function SegControl<T extends string>({
             aria-pressed={active}
             onClick={() => onChange(option.value)}
             className={cn(
-              "border-r border-(--border-subtle) px-2.5 py-1.5 text-xs whitespace-nowrap transition-colors last:border-r-0",
+              "border-r border-(--border-subtle) px-2.5 py-1.5 text-xs whitespace-nowrap transition-colors last:border-r-0 mobile:min-h-11 mobile:min-w-11",
               active
                 ? "bg-(--surface-raised) font-medium text-(--text-primary)"
                 : "text-(--text-muted) hover:text-(--text-primary)",

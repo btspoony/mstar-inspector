@@ -363,7 +363,7 @@ export function PrQueueStream({
               allLabel={t(locale, "pullRequests.filterRepoAll")}
               ariaLabel={t(locale, "pullRequests.filterRepo")}
               placeholder={t(locale, "pullRequests.filterRepoAll")}
-              className="orbit-picker w-40 min-w-0 shrink-0 rounded-full [&>[data-slot=searchable-combobox-trigger]]:rounded-full md:w-52"
+              className="orbit-picker w-40 min-w-0 shrink-0 rounded-full [&>[data-slot=searchable-combobox-trigger]]:rounded-full mobile:w-44 md:w-52"
             />
           )}
           {onRefresh === undefined ? null : (
@@ -523,7 +523,7 @@ export function PrQueueStream({
                                 event.stopPropagation();
                                 onOpen(row);
                               }}
-                              className="min-w-0 break-words text-left text-sm font-medium text-(--text-primary) hover:underline"
+                              className="min-w-0 break-words text-left text-sm font-medium text-(--text-primary) hover:underline mobile:line-clamp-2"
                             >
                               {row.title}
                             </button>
