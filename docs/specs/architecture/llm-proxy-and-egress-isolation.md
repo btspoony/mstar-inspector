@@ -18,6 +18,8 @@ The zero-key LLM proxy path for review sandboxes: the runtime switch and policy 
 
 When the switch is on, the prepare phase skips the upfront `usage-attempt` Credit reservation and builds a frozen multi-bot fallback plan (`buildFallbackPlan`, revalidated by `revalidateFallbackPlanDigest` at launch); when off (or its read degrades to the default), reviews keep the direct provider-key path unchanged. The review container never receives a provider key through this path: `src/pipeline/review-attempt.ts` passes the proxy host (`LLM_PROXY_HOST` = `llm-proxy.internal`) and the Cloudflare CA bundle path (`LLM_PROXY_CA_CERT_PATH`) into the runner environment (`NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`, `SSL_CERT_FILE`).
 
+Legacy builtin lanes are refused closed in proxy mode rather than forwarded: `legacyLaneSkipReason` / `legacyProviderSkipReason` (`src/pipeline/review-attempt.ts`) classify a legacy provider by its catalog entry and declared lanes into the named `LegacyLaneSkipReason` vocabulary (`missing_catalog_entry`, `unsupported_api`, `invalid_base_url`, `credential_envelope_auth`). `azure` (no `baseUrl`), `cloudflare-ai-gateway` (templated base URL with `<account>`/`<gateway>` placeholders) and `github-copilot` (credential-envelope auth) therefore do not ride the proxy: their lanes are skipped in capability construction and fallback planning, and a default chain or role override that names one fails closed with `proxySupportRefusal` / `ConfigUnresolvedError` naming the provider and refusal reason (`assertCapabilityChainSupported`).
+
 ### Capability token and frozen declaration
 
 `packages/shared/src/capability-token.ts` defines the opaque token and the frozen authorization record:

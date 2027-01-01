@@ -145,7 +145,8 @@ Query contract:
 - `priorFindingsSnapshotField(findings, secretValues)` scrubs free text before
   serialization: `title`, `filePath`, `category`, and `feedbackNote` each run
   through `redactSecrets` then `redactExactSecrets`. Redacted `title` and
-  `feedbackNote` are re-capped at their wire limits on code-point boundaries.
+  `feedbackNote` are re-capped at their wire limits by `capUtf16`, a UTF-16
+  code-unit cap that never splits a surrogate pair (`src/pipeline/review-attempt.ts`).
   `preparePhase` passes the sandbox token plus `progress.secretValues` as the
   exact-secret list.
 - When the list is `undefined` or empty, the field is omitted entirely so the

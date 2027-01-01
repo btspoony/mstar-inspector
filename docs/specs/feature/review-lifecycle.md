@@ -161,7 +161,7 @@ CREATE INDEX idx_thread_recovery ON review_threads(resolution_state,next_attempt
 
 `migrations/0179_review_publications_active_unique.sql` rebuilds `review_publications` through a lightweight `review_publications_staging` table (no PK, FK, or CHECK constraints) and creates five temporary child foreign-key indexes covering the child FK columns onto `review_publications` that lack a non-partial leading index, dropping them after the copy-back. Because D1 runs a migration file inside one transaction where `PRAGMA foreign_keys = OFF` is inert, indexing those columns keeps the `DROP TABLE` and copy-back child foreign-key checks from scanning whole child tables; existing covering indexes (such as `idx_thread_publication` and the trigger-actions UNIQUE) stay in place, and the final table constraints and indexes are unchanged.
 
-`original_json` is the **original published finding**, not the latest title: body, original file/line range, title, class, category and fingerprint hint after the existing redaction/clamp. Recurrence does not overwrite it. Round assessments hold full validated evidence and the verified HEAD/discussion snapshot. Thread `id` is the preallocated association UUID in the journal; missing remote IDs denote a known intended association, not authority inferred from a marker. `verified_json` is non-null only for an accepted addressed assessment and contains §7.3 evidence plus §7.5 fences.
+`original_json` is the **original published finding**, not the latest title: body, original file/line range, title, class, category and fingerprint hint after the existing redaction/clamp, plus the optional original `fix` text when one was published (`StoredOriginalFinding`, omitted when absent). Recurrence does not overwrite it. Round assessments hold full validated evidence and the verified HEAD/discussion snapshot. Thread `id` is the preallocated association UUID in the journal; missing remote IDs denote a known intended association, not authority inferred from a marker. `verified_json` is non-null only for an accepted addressed assessment and contains §7.3 evidence plus §7.5 fences.
 
 **Visibility:** the private journal is readable only by the consumer, M8 recovery and M7 publication-proof/conclusion reads. It is never joined by a reviewer-visible result API, even after apply. `listPublicationRecovery` belongs to M8 only; `readPublicationProof` may be used by consumer and M7. Result readers continue to query explicit public-result tables. This is verified with consumer-visible behavior, not a brittle source-text/exact-caller-count test. No inference that `applied_ms IS NULL` implies zero result rows: `store.put` may already have committed before a later lifecycle batch fails. Every such row still has confirmed publication proof.
 
@@ -438,9 +438,10 @@ export type PublicationProof = {
   kind: 'review' | 'degraded'; round: number; commentId: number;
   bodySha256: string; confirmedMs: number;
 };
+export type StoredOriginalFinding = OriginalFinding & { fix?: string | null };
 export type LifecycleRound = {
   selectedRowIds: string[]; assessments: Assessment[];
-  seen: { rowId: string; findingId: string; original: OriginalFinding }[];
+  seen: { rowId: string; findingId: string; original: StoredOriginalFinding }[];
   resolutions: { associationId: string; verified: VerifiedResolution }[];
   coverage: { totalOpen: number; selected: number; assessed: number; omitted: number; capped: number; contextCoverage: Coverage };
 };

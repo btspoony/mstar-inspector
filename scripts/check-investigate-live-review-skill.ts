@@ -10,8 +10,8 @@
  * `--self-test` (always on) mutates the input to prove each check can fail.
  * Nothing in this file calls GitHub or Cloudflare.
  */
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 type Environment = "staging" | "production";
 
@@ -1425,10 +1425,45 @@ function fail(report: string[]): never {
   process.exit(1);
 }
 
+/**
+ * The shipped procedure is SKILL.md plus every reference file it names under
+ * `references/`, concatenated in a fixed order with SKILL.md first so
+ * `doc.gate-order` still sees G1 before the first bash block. Every referenced
+ * file must exist and every file on disk must be referenced.
+ */
+function readSkillDoc(root: string, skillRelPath: string): string {
+  const skillDir = dirname(skillRelPath);
+  const skillText = readFileSync(join(root, skillRelPath), "utf8");
+  const referenced = [
+    ...new Set([...skillText.matchAll(/references\/[A-Za-z0-9._-]+\.md/g)].map((match) => match[0])),
+  ].sort();
+  if (referenced.length === 0) {
+    throw new Error(`skill ${skillRelPath} names no references/*.md file`);
+  }
+  const refDir = join(root, skillDir, "references");
+  const onDisk = existsSync(refDir)
+    ? readdirSync(refDir)
+        .filter((name) => name.endsWith(".md"))
+        .map((name) => `references/${name}`)
+        .sort()
+    : [];
+  for (const rel of referenced) {
+    if (!onDisk.includes(rel)) throw new Error(`skill ${skillRelPath} references missing ${rel}`);
+  }
+  for (const rel of onDisk) {
+    if (!referenced.includes(rel)) throw new Error(`skill ${skillRelPath} has unreferenced ${rel}`);
+  }
+  const parts = [
+    skillText,
+    ...referenced.map((rel) => readFileSync(join(root, skillDir, rel), "utf8")),
+  ];
+  return parts.map((part) => part.replace(/\s+$/, "")).join("\n\n");
+}
+
 export async function main(root: string): Promise<void> {
   const fixturePath = join(root, ".agents/skills/investigate-live-review/fixtures/pressure-cases.json");
   const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as Fixture;
-  const doc = readDoc(readFileSync(join(root, fixture.skill), "utf8"));
+  const doc = readDoc(readSkillDoc(root, fixture.skill));
 
   const lines: string[] = [];
   const failures: string[] = [];
