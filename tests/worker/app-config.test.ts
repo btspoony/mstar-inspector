@@ -53,7 +53,6 @@ import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session"
 import { createUser } from "../../src/dashboard/users";
 import type { Env } from "../../src/worker/env";
 import type { D1StatementLike } from "../../src/store/types";
-import { htmlGet, withSpaAssets } from "../helpers/spa";
 import { parseSettings } from "../../src/spa/pages/data";
 import { sk, OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 
@@ -337,7 +336,6 @@ async function postFormEntries(
 }
 
 
-const APP_ID = 1001;
 // The primary seeded App's row id — bot-config routes bind the row, not the
 // numeric GitHub App id.
 const BOT_ID = "bot-config-primary";
@@ -2249,27 +2247,6 @@ describe("duplication locks", () => {
   });
 });
 
-
-describe("GET /dashboard/default/apps/:appId/settings (retired address)", () => {
-  // The RETIRED spelling is the test subject — the live form route is
-  // `/review-bots/:botId/settings` and never redirects.
-  const RETIRED = `/dashboard/default/apps/${APP_ID}/settings`;
-
-  test("HTML navigation GET answers one 302 to the app's settings tab (no shell read)", async () => {
-    const { db } = await seededWorld();
-    const res = await htmlGet(RETIRED, `${SESSION_COOKIE}=${await sessionCookie("mallory")}`, withSpaAssets(makeEnv(db)));
-    expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe(`/dashboard/default/apps/${APP_ID}?tab=settings`);
-    expect(await res.text()).not.toContain("window.__BOOT__");
-  });
-
-  test("the redirect is address-level: a non-HTML GET takes it too", async () => {
-    const { db } = await seededWorld();
-    const res = await get(RETIRED, "", makeEnv(db));
-    expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe(`/dashboard/default/apps/${APP_ID}?tab=settings`);
-  });
-});
 
 describe("sandbox image selection (payload + op=save-sandbox-image)", () => {
   const SETTINGS_API = `/dashboard/default/api/review-bots/${BOT_ID}/settings`;

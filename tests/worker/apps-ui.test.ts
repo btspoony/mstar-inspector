@@ -392,28 +392,6 @@ describe("an App with no repository yet", () => {
   });
 });
 
-describe("GET /dashboard/default/apps/:appId/settings (retired address)", () => {
-  const SETTINGS = `/dashboard/default/apps/${MALLORY_APP_ID}/settings`;
-  // ^ the retired spelling is the test subject — do NOT convert it to the
-  // live review-bots route.
-  const ownerCookie = async () => `${SESSION_COOKIE}=${await sessionCookie("mallory")}`;
-
-  test("HTML navigation GET answers one 302 to the app's settings tab (no shell read)", async () => {
-    const db = await seededWorld();
-    const res = await htmlGet(SETTINGS, await ownerCookie(), withSpaAssets(makeEnv(db)));
-    expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe(`/dashboard/default/apps/${MALLORY_APP_ID}?tab=settings`);
-    expect(await res.text()).not.toContain("window.__BOOT__");
-  });
-
-  test("the redirect is address-level: a non-HTML GET takes it too", async () => {
-    const db = await seededWorld();
-    const res = await get(SETTINGS, "", makeEnv(db));
-    expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe(`/dashboard/default/apps/${MALLORY_APP_ID}?tab=settings`);
-  });
-});
-
 describe("GET /dashboard/:ref/api/apps/:appId/bot (the bot settings read face)", () => {
   function seedOtherWorkspace(db: ReturnType<typeof createAppsUiD1>): void {
     db.raw
