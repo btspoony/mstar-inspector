@@ -4617,7 +4617,9 @@ describe("createReviewConsumer", () => {
       findIncrementBase: async () => PRIOR_SHA,
     });
 
-    await consumer(h.makeBatch(makePayload()));
+    await withFrozenClock(async () => {
+      await consumer(h.makeBatch(makePayload()));
+    });
 
     const postRunnerCmds = new Set<string>([
       readRecheckCommand(RECHECK_OUTPUT_PATH),
