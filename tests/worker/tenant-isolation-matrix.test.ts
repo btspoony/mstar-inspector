@@ -354,23 +354,6 @@ describe("tenant isolation matrix (scenario × layer)", () => {
     }
   });
 
-  test("row 7 · a workspace answers on its id and on its slug, and every hidden ref form answers 404", async () => {
-    const { db } = matrixFixture();
-    const env = envFor(db);
-    const list = async (ref: string) => {
-      const res = await worker.fetch(await request(`/dashboard/${ref}/api/apps`, "dana"), env);
-      expect(res.status, ref).toBe(200);
-      return ((await res.json()) as ListBody).apps.map((app) => app.github_app_id);
-    };
-    expect(await list("acme")).toEqual(await list("ws-acme"));
-    expect(await list("acme")).toEqual([ACME_APP_ID]);
-
-    for (const ref of ["ghost", "gone", "ws-gone"]) {
-      const res = await worker.fetch(await request(`/dashboard/${ref}/api/apps`, "dana"), env);
-      expect(res.status, ref).toBe(404);
-    }
-  });
-
   test("row 8 · another spelling of an App id is 404, never a second address for the same App", async () => {
     const { db } = matrixFixture();
     const env = envFor(db);

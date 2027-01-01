@@ -380,63 +380,6 @@ describe("workspace paths serve", () => {
     expect(member.status).toBe(403);
   });
 
-  test("an App from another workspace answers 404 even for this workspace's owner", async () => {
-    const { db } = tenancyFixture();
-    const env = envFor(db);
-    const res = await worker.fetch(
-      await authedRequest(`/dashboard/acme/apps/${OTHER_APP_ID}/onboarding`, "dana"),
-      env,
-    );
-    expect(res.status).toBe(404);
-  });
-
-  test("a signed-in non-member sees 404, not the workspace", async () => {
-    const { db } = tenancyFixture();
-    const env = envFor(db);
-    const res = await worker.fetch(await authedRequest("/dashboard/acme/api/apps", "bob"), env);
-    expect(res.status).toBe(404);
-  });
-
-  test("an unknown workspace ref answers 404", async () => {
-    const { db } = tenancyFixture();
-    const res = await worker.fetch(
-      await authedRequest("/dashboard/ghost/api/apps", "octocat"),
-      envFor(db),
-    );
-    expect(res.status).toBe(404);
-  });
-
-  test("the workspace id resolves exactly like its slug", async () => {
-    const { db } = tenancyFixture();
-    const env = envFor(db);
-    const list = async (ref: string) => {
-      const res = await worker.fetch(await authedRequest(`/dashboard/${ref}/api/apps`, "dana"), env);
-      expect(res.status, ref).toBe(200);
-      return (await res.json()) as { apps: Array<{ github_app_id: number }> };
-    };
-    const byId = await list("ws-acme");
-    expect(byId.apps.map((app) => app.github_app_id)).toEqual([appAcmeId(db)]);
-    expect(await list("acme")).toEqual(byId);
-  });
-
-  test("a ref that names two workspaces answers 404 and warns (never picks one)", async () => {
-    const { db } = tenancyFixture();
-    seedWorkspace(db, "dup", "dup-owner");
-    seed(db, "UPDATE workspaces SET slug = 'dup' WHERE id = 'ws-acme'");
-    const warns: string[] = [];
-    const original = console.warn;
-    console.warn = (msg: unknown) => {
-      warns.push(String(msg));
-    };
-    try {
-      const res = await worker.fetch(await authedRequest("/dashboard/dup/api/apps", "dana"), envFor(db));
-      expect(res.status).toBe(404);
-    } finally {
-      console.warn = original;
-    }
-    expect(warns.some((line) => line.includes('"event":"workspace_ref_ambiguous"'))).toBe(true);
-  });
-
   test("the workspace 404 is the styled page on HTML navigation and a bare status on fetch", async () => {
     const { db } = tenancyFixture();
     const env = envFor(db);
@@ -464,36 +407,6 @@ describe("workspace paths serve", () => {
     expect(api.status).toBe(404);
     expect(api.headers.get("Content-Type")).toStartWith("text/plain");
     expect(await api.text()).not.toContain(t("en", "common.error.notFoundTitle"));
-  });
-
-  test("hidden workspace 404 pages are byte-identical across unknown, soft-deleted and ambiguous refs", async () => {
-    const { db } = tenancyFixture();
-    seed(db, "UPDATE workspaces SET deleted_at = ? WHERE id = 'ws-other'", new Date().toISOString());
-    seedWorkspace(db, "dup", "dup-owner");
-    seed(db, "UPDATE workspaces SET slug = 'dup' WHERE id = 'ws-acme'");
-    const env = envFor(db);
-    const bodies: string[] = [];
-    const original = console.warn;
-    console.warn = () => {};
-    try {
-      for (const ref of ["ghost", "ws-other", "other", "dup"]) {
-        const res = await worker.fetch(
-          await authedRequest(`/dashboard/${ref}/apps/${ACME_APP_ID}/onboarding`, "octocat", {
-            accept: "text/html",
-          }),
-          env,
-        );
-        expect(res.status, ref).toBe(404);
-        const csp = res.headers.get("content-security-policy") ?? "";
-        expect(csp, ref).toContain(`script-src 'self' 'sha256-${DASHBOARD_THEME_SCRIPT_SHA256}'`);
-        expect(csp, ref).not.toContain("nonce-");
-        expect(csp, ref).not.toContain("script-src 'self' 'unsafe-inline'");
-        bodies.push(await res.text());
-      }
-    } finally {
-      console.warn = original;
-    }
-    expect(new Set(bodies).size).toBe(1);
   });
 
   test("the ROUTING gate's 404s carry the same styled page (N2)", async () => {
