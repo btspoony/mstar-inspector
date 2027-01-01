@@ -1766,8 +1766,6 @@ describe("report sections (mstar.report/v1 side document)", () => {
 });
 
 describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
-  const fenceLines = (text: string): string[] => text.split("\n").filter((line) => /^ {0,3}`{3,}/.test(line));
-
   const output: ReviewOutput = {
     schema: "mstar.review/v1",
     verdict: "blocked",
