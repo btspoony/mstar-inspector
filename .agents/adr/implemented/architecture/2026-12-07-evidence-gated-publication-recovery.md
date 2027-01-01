@@ -2,9 +2,10 @@
 
 Status: implemented — migrations `0148`–`0151` (publication evidence/action/trigger audit, owed-Check debt, M7 lane rotation, pre-send send authority) ship with the three-valued publication evidence, the fenced recovery action, complete-absence certification, the conditional stored-payload republish, explicit-trigger re-arm, owed-Check debt, and minimum-budget lane rotation, each covered by the cases cited below
 Spec: docs/specs/feature/review-lifecycle.md § 7.7a Publication evidence, bounded action and the conditional republish
-Decision source: the staging incident of 2026-12-07 — publication `b6d7bc7f-2134-4e28-bfea-fcd66e94991a` on `btspoony/mstar-factory#32` failed with `PhaseTransientError: error code: 502`, and five later passes could only adopt or park the paid result
 
 ## Problem
+
+**Decision source.** The staging incident of 2026-12-07 — publication `b6d7bc7f-2134-4e28-bfea-fcd66e94991a` on `btspoony/mstar-factory#32` failed with `PhaseTransientError: error code: 502`, and five later passes could only adopt or park the paid result.
 
 A paid review completes and persists its full publication payload while the GitHub publish call fails ambiguously. Discovery adopts an exact existing publication, but it cannot safely republish after authoritative absence, and a same-head retrigger is acknowledged without visible progress. Treating every ambiguous send as permanently non-retryable prevents duplicates but leaves the user without the result they paid for. Treating an empty or failed discovery as proof of absence creates the opposite failure: duplicate comments, and a repeated paid review if the normal review path restarts.
 

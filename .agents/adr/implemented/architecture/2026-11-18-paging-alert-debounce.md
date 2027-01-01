@@ -1,7 +1,6 @@
 # ADR: De-bounce the sweep's alerts on an audit window, not a latch row
 
-Status: implemented — the paging lane shipped in `807f9499` and the maintenance lane in
-`a2563f3f`; both replaced an earlier single-row latch that never converged under review.
+Status: implemented — the paging lane shipped in `807f9499` and the maintenance lane in `a2563f3f`; both replaced an earlier single-row latch that never converged under review.
 Spec: docs/specs/architecture/operator-admin-surface.md § 4. Platform audit
 
 ## Problem

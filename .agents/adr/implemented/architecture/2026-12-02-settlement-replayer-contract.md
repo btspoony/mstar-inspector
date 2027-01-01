@@ -1,9 +1,10 @@
 # ADR: Bound the settlement replayer with an effect allowlist, Check proof and a named dead letter
 Status: implemented — migrations `0132_settlement_dead_letter.sql` and `0133_settlement_abandonment.sql`, `deadLetterSettlement`, the launch-less lane and the in-statement Check proof ship with the cases cited below
 Spec: docs/specs/architecture/review-budget.md § Deployment gate — the review route
-Decision source: the shipped behavior recorded below, under the spec's § Deployment gate — the review route, "What replays an incomplete settlement"; the original defect report I-000665
 
 ## Problem
+
+**Decision source.** The shipped behavior recorded below, under the spec's § Deployment gate — the review route, "What replays an incomplete settlement".
 
 The route's recovery pass (`reconcileReviewRoute`, the incomplete-settlement lane) is the third and last owner of a settlement that outlived both the step retry and a resumed instance. It had no stated bounds, so three defects shared one cause — the pass decided from a proxy instead of a proof:
 

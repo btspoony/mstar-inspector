@@ -2,6 +2,7 @@
 
 Status: implemented — shipped on `feat/app-bot-ui-ia` (HEAD `e1c5173f`), 1370 SPA/i18n + 158 worker/store tests green; PM acceptance recorded
 Spec: docs/specs/feature/app-detail-visibility.md § Information architecture
+Supersedes: 2026-11-25-github-app-review-bot-split.md — the UI section only; the App/bot split stands
 
 ## Problem
 
@@ -50,6 +51,8 @@ The page header carries the display name, creator, status and the metric band. T
 - 配置 never repeats 能力摘要 or 挂载于; the metric band stays as its only context. Read-only facts have one home, so the two tabs cannot drift.
 - The App detail keeps only the mount: each chain row links to the bot's detail and states that bot's default model chain, runtime and multiplier. The App detail header carries no bot-settings action, and the creator face carries no chain.
 - The chain has one control surface per face. Move, remove and add live on the table row itself; no second copy of the chain renders beside it. The section header carries 添加机器人, matching the action placement other surfaces use.
+
+**Runtime display retired.** Rendering a bot's `runtime` on the installed chain row and the other user-facing Bot surfaces was retired after this decision: `InstalledChainSection` (`src/spa/pages/AppDetailPage.tsx`) omits runtime from each chain row, and no user-facing Bot surface renders a sandbox-runtime label (see `docs/specs/feature/bot-scope-and-claiming.md` § Shared-Bot eligibility, 1-Paste Quick Setup and live estimates).
 
 ### Units: Credits outside, RP never
 

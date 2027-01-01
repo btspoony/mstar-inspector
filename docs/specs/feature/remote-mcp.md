@@ -34,10 +34,10 @@ Every `POST /mcp` request with a well-formed Bearer header re-authenticates from
 3. Compute the SHA-256 hex digest of the presented token and look up `workspace_mcp_tokens` by unique `token_hash` (indexed O(1) lookup).
 4. Require a row to exist, `revoked_at` to be `NULL`, and the owning workspace's `deleted_at` to be `NULL`; otherwise reject.
 5. Decrypt `secret_enc` with `createSecretbox(DASHBOARD_ENCRYPTION_KEY)` under the row-bound additional authenticated data (AAD) `workspace_mcp_tokens.secret_enc:<id>`. Any decryption failure or mismatch between decrypted plaintext and presented token (checked with a constant-time byte comparison) → reject. Moving ciphertext to another row fails AAD verification.
-6. Require the token's `scopes_json` array to include `"read"`; otherwise reject.
+6. Parse and normalize the token's `scopes_json` array to the known scopes (`mcp:read` / `mcp:write`; a legacy stored `["read"]` normalizes to read-only `mcp:read`); an empty, malformed or unknown-scope array rejects the token.
 7. After the Plan entitlement gate passes (below), best-effort update `last_used_at` when it is unset or at least 60 seconds old (`LAST_USED_THROTTLE_MS = 60_000`); a failed touch write never fails authentication. Rejected `403` requests do not update `last_used_at`.
 
-On success, the authenticated context carries `workspaceId` (from the token row), `tokenId`, and `scopes` (all minted tokens have `scopes: ["read"]`).
+On success, the authenticated context carries `workspaceId` (from the token row), `tokenId`, and `scopes` (the normalized `mcp:read` / `mcp:write` array; manually minted tokens default to `["mcp:read"]`, while OAuth-issued tokens carry the approved request scope array, which defaults to `mcp:read mcp:write`).
 
 ### Storage and schema
 
@@ -51,7 +51,7 @@ Migration `0181_workspace_mcp_tokens.sql` creates `workspace_mcp_tokens` with a 
 | `secret_enc` | AES-256-GCM secretbox envelope under AAD `workspace_mcp_tokens.secret_enc:<id>` |
 | `token_hash` | SHA-256 hex of the plaintext secret; `UNIQUE` |
 | `fingerprint` | Metadata display fingerprint `sha256:<first 12 hex chars of SHA-256>` |
-| `scopes_json` | JSON array of scopes; always `["read"]` |
+| `scopes_json` | JSON array of normalized scopes (`mcp:read` and/or `mcp:write`); manually minted tokens default to `["mcp:read"]`, OAuth-issued tokens carry the approved request scope array (default `mcp:read mcp:write`), and a legacy stored `["read"]` normalizes to `mcp:read` |
 | `created_by`, `created_at` | Creator GitHub login and ISO creation timestamp |
 | `last_used_at` | Last successful authentication timestamp (throttled updates), or `NULL` |
 | `revoked_at`, `revoked_by` | Revocation timestamp and revoker GitHub login when revoked, else `NULL` |
@@ -62,7 +62,7 @@ Index `workspace_mcp_tokens_active` on `(workspace_id, revoked_at, created_at)` 
 
 - **Active cap:** at most **10** simultaneously active tokens per workspace (`MAX_ACTIVE_MCP_TOKENS_PER_WORKSPACE = 10`). Minting uses a conditional `INSERT ... SELECT ... WHERE (SELECT COUNT(*) FROM workspace_mcp_tokens WHERE workspace_id = ? AND revoked_at IS NULL) < 10`, so concurrent mints cannot exceed the cap. An 11th active token fails with `limit_reached` (HTTP `409` from the settings API). Revoked tokens do not count toward the cap.
 - **Plaintext shown once:** the plaintext secret is returned only in the successful mint response and the one-time UI reveal. It is never written to logs or stored unencrypted, and subsequent list/read responses never include `secret`, `secret_enc`, or `token_hash`.
-- **Metadata listing:** up to 100 rows (`WORKSPACE_MCP_TOKEN_LIST_LIMIT`), active rows first then newest first (`(revoked_at IS NOT NULL) ASC, created_at DESC, rowid DESC`). Each row has only `id`, `label`, `fingerprint`, `scopesJson` (JSON string, e.g. `"[\"read\"]"`), `createdBy`, `createdAt`, `lastUsedAt`, `revokedAt`, `revokedBy`.
+- **Metadata listing:** up to 100 rows (`WORKSPACE_MCP_TOKEN_LIST_LIMIT`), active rows first then newest first (`(revoked_at IS NOT NULL) ASC, created_at DESC, rowid DESC`). Each row has only `id`, `label`, `fingerprint`, `scopesJson` (JSON string, e.g. `"[\"mcp:read\"]"`), `createdBy`, `createdAt`, `lastUsedAt`, `revokedAt`, `revokedBy`.
 - **Immediate revocation:** revocation sets `revoked_at` and `revoked_by` only on an active row matching both `id` and `workspace_id`. Because `/mcp` authenticates on every request and rejects `revoked_at IS NOT NULL`, a revoked token's very next `/mcp` call returns HTTP `401`. Missing, already-revoked, and foreign-workspace token IDs are indistinguishable and return `not_found` (HTTP `404` from the settings API).
 - **Workspace deletion:** deleting a workspace invalidates its MCP tokens immediately. Authentication rejects any token whose workspace has `deleted_at` set, and workspace retirement revokes every active token row (`revoked_at` stamped, `revoked_by = 'system:workspace-retired'`).
 
@@ -178,7 +178,7 @@ Accepts `application/x-www-form-urlencoded` or a JSON object (string values only
 
 Code consumption is atomic and single-use: `consumeMcpOAuthCode` looks up `sha256Hex(code)`, rejects the invalid conditions above (leaving the row unused for pre-update failures), compares the computed S256 challenge `BASE64URL(SHA-256(ASCII(code_verifier)))` to the stored `code_challenge` with a constant-time comparison, and only then runs `UPDATE mcp_oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?`; a `changes !== 1` result (replay or concurrent exchange) returns `invalid_grant`. The code is consumed before the workspace/plan re-check, so a downgraded exchange returns `403 access_denied` and the code cannot be replayed.
 
-On success the token is minted through `mintWorkspaceMcpToken` with `createdBy` equal to the approving user's login, `now`, and `masterKey: DASHBOARD_ENCRYPTION_KEY`. The `label` is `OAuth: <clientName>` when that fits within 64 characters; longer client names keep the `OAuth: ` prefix, truncate the name to fit, and append a `#<last 4 of client_id>` suffix so the total stays at most 64 characters and distinct clients receive distinct labels (`MCP Client` fallback if the client row is missing). The minted row is an ordinary `workspace_mcp_tokens` row with `scopes_json = ["read"]`; the `scope` field echoed in the OAuth response is the granted request scope string.
+On success the token is minted through `mintWorkspaceMcpToken` with `createdBy` equal to the approving user's login, `now`, and `masterKey: DASHBOARD_ENCRYPTION_KEY`. The `label` is `OAuth: <clientName>` when that fits within 64 characters; longer client names keep the `OAuth: ` prefix, truncate the name to fit, and append a `#<last 4 of client_id>` suffix so the total stays at most 64 characters and distinct clients receive distinct labels (`MCP Client` fallback if the client row is missing). The minted row is an ordinary `workspace_mcp_tokens` row whose `scopes_json` is the approved request scope array (e.g. `["mcp:read"]` or `["mcp:read","mcp:write"]`); the `scope` field echoed in the OAuth response is the granted request scope string.
 
 ### OAuth storage schema
 

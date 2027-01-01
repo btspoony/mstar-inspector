@@ -5,6 +5,7 @@ Spec: docs/specs/feature/bot-scope-and-claiming.md § Installation binding, docs
 Supersedes: 2026-11-20-retire-install-claim.md — the installation attachment model only; the retired claim premise stands
 Supersedes: ../architecture/2026-12-01-standalone-task-page-shell.md — the repository-claim faces and receipt only; the standalone task-page shell stands
 Supersedes: ../architecture/2026-12-03-app-installation-confirmation.md — the pending-installation projection only; the confirmation stamp and continuation stand
+Supersedes: ../architecture/2026-11-25-github-app-review-bot-split.md — the shared `listPendingInstallations` / `pending_installations` pending-installation projection only; the split stands
 
 ## Problem
 
