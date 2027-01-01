@@ -5,10 +5,15 @@ const enCopy = {
     hotspots: {
       openQueue: "Open filtered PR queue for {repo}",
       openQueueAll: "Open filtered PR queue",
+      viewQueue: "View queue",
     },
     kpi: {
       zeroDelta: "+0",
       vsPrev: "vs previous",
+    },
+    quality: {
+      action: "Action",
+      severitySummary: "Must-fix {pct}%; peak {label}",
     },
   },
   targets: {
@@ -62,10 +67,15 @@ const zhCopy: CopyShape<typeof enCopy> = {
     hotspots: {
       openQueue: "打开 {repo} 的筛选 PR 队列",
       openQueueAll: "打开筛选 PR 队列",
+      viewQueue: "在队列查看",
     },
     kpi: {
       zeroDelta: "+0",
       vsPrev: "较上一周期",
+    },
+    quality: {
+      action: "操作",
+      severitySummary: "必须修复占 {pct}%，峰值在 {label}",
     },
   },
   targets: {

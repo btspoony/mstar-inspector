@@ -275,13 +275,17 @@ describe("AC-6 Quality Insights hero polish", () => {
       expect(container.querySelectorAll(".chart-legend")).toHaveLength(0);
       expect(container.textContent).not.toContain("must-fix");
       expect(container.textContent).not.toContain("should-fix");
-      expect(container.querySelector('[data-slot="chart-subtitle"]')?.textContent).toContain("窗口内共");
+      expect(
+        [...container.querySelectorAll('[data-slot="chart-subtitle"]')].map((el) => el.textContent),
+      ).toEqual(["必须修复占 29%，峰值在 建议修复", "窗口内共 42 次审查 · 42 个发现"]);
     });
     const enHtml = renderToStaticMarkup(createElement(InsightsRecordsView, { locale: "en", data: SUMMARY }));
     await withMarkup(enHtml, (container) => {
       const labels = [...container.querySelectorAll(".chart-legend-label")].map((el) => el.textContent);
       expect(labels).toEqual(["Must fix", "Should fix", "May fix", "Nit", "Reviews", "Findings"]);
-      expect(container.querySelector('[data-slot="chart-subtitle"]')?.textContent).toContain("In this window");
+      expect(
+        [...container.querySelectorAll('[data-slot="chart-subtitle"]')].map((el) => el.textContent),
+      ).toEqual(["Must-fix 29%; peak Should fix", "In this window: 42 reviews · 42 findings"]);
     });
   });
 

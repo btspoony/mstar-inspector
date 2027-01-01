@@ -207,13 +207,24 @@ describe("QualityMetricsSection static render", () => {
         // Right .kv card lists unverifiable_by_reason.
         expect(container.querySelectorAll('[data-slot="unverifiable-reason-row"]')).toHaveLength(3);
 
-        // Hotspot columns: file | findings | must_fix (fallback open).
-        expect(
-          container.querySelector('[data-slot="insights-quality-hotspots"] a[href]')?.getAttribute("class") ?? "",
-        ).toContain("mobile:inline-flex mobile:min-h-11 mobile:items-center");
+        // Hotspot columns: file | findings | must_fix (fallback open) | action.
+        const hotspotSection = container.querySelector('[data-slot="insights-quality-hotspots"]');
+        const actionLink = hotspotSection?.querySelector("tbody a[href]");
+        const actionClass = actionLink?.getAttribute("class") ?? "";
+        expect(actionClass).toContain("mobile:inline-flex");
+        expect(actionClass).toContain("mobile:items-center");
+        expect(actionClass).toContain("mobile:min-h-11");
+        expect(actionLink?.textContent).toBe(locale === "zh_CN" ? "在队列查看 →" : "View queue →");
+        expect(actionLink?.getAttribute("aria-label")).toContain(
+          locale === "zh_CN" ? "打开筛选 PR 队列" : "Open filtered PR queue",
+        );
+        const fileCode = hotspotSection?.querySelector("tbody code.font-mono");
+        expect(fileCode?.textContent).toBe("src/a.ts");
+        expect(fileCode?.closest("a")).toBeNull();
+        const actionLabel = locale === "zh_CN" ? "在队列查看 →" : "View queue →";
         expect(rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr')).toEqual([
-          ["src/a.ts", "5", "2"],
-          ["src/b.ts", "3", "0"],
+          ["src/a.ts", "5", "2", actionLabel],
+          ["src/b.ts", "3", "0", actionLabel],
         ]);
         expect(rowsOf(container, '[data-slot="insights-quality-bots"] tbody tr')).toEqual([
           ["bot-a", "4", "6", "15.00 Credits", "2.50 Credits"],
@@ -256,12 +267,13 @@ describe("QualityMetricsSection static render", () => {
       const headers = [...container.querySelectorAll('[data-slot="insights-quality-hotspots"] thead th')].map(
         (th) => th.textContent,
       );
-      expect(headers).toEqual(["仓库", "热点文件", "发现数", "必须修复"]);
+      expect(headers).toEqual(["仓库", "热点文件", "发现数", "必须修复", "操作"]);
       expect(rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr')[0]).toEqual([
         "acme/web",
         "src/a.ts",
         "5",
         "4",
+        "在队列查看 →",
       ]);
     });
   });
@@ -660,6 +672,7 @@ describe("Task 4 quality filters and tables", () => {
       );
       expect(headers[0]).toBe("仓库");
       expect(headers[1]).toBe(t("zh_CN", "insights.quality.file"));
+      expect(headers[headers.length - 1]).toBe("操作");
       const rows = rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr');
       expect(rows.map((row) => row.slice(0, 2))).toEqual([
         ["acme/web", "src/a.ts"],

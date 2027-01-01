@@ -946,6 +946,20 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
   );
   const findingsTotal = data.findings_by_severity.reduce((sum, row) => sum + row.count, 0);
   const mustFixCount = data.findings_by_severity.find((row) => row.severity === MUST_FIX_SEVERITY)?.count ?? 0;
+  const peakSeverity = data.findings_by_severity.reduce<{ severity: string; count: number } | null>(
+    (peak, row) => (peak === null || row.count > peak.count ? row : peak),
+    null,
+  );
+  const peakLabelKey =
+    peakSeverity === null
+      ? undefined
+      : (SEVERITY_LABEL_KEYS as Record<string, DictionaryKey | undefined>)[peakSeverity.severity];
+  const peakLabel =
+    peakLabelKey === undefined ? (peakSeverity?.severity ?? "—") : t(locale, peakLabelKey);
+  const severitySummary = tc(locale, "insights.quality.severitySummary", {
+    pct: findingsTotal === 0 ? 0 : Math.round((mustFixCount / findingsTotal) * 100),
+    label: peakLabel,
+  });
   const kpis = [
     {
       label: t(locale, "insights.seriesReviews"),
@@ -1028,6 +1042,7 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
         <ChartCard
           locale={locale}
           title={t(locale, "insights.findingsBySeverity")}
+          subtitle={severitySummary}
           legend={
             severityLegendItems.length > 0 ? <ChartLegend items={severityLegendItems} /> : undefined
           }
@@ -1362,6 +1377,18 @@ export function QualityMetricsSection({
     ...(showRepo ? [hotspotRepoColumn] : []),
     {
       header: t(locale, "insights.quality.file"),
+      cell: (row) => <code className="font-mono">{row.file_path}</code>,
+    },
+    { header: t(locale, "insights.quality.findingsCount"), cell: (row) => row.total, align: "right" },
+    {
+      header: t(locale, "insights.severityMustFix"),
+      cell: (row) => (
+        <span className="font-semibold text-(--tone-danger-fg)">{row.must_fix ?? row.open}</span>
+      ),
+      align: "right",
+    },
+    {
+      header: tc(locale, "insights.quality.action"),
       cell: (row) => {
         const label = row.repo
           ? tc(locale, "insights.hotspots.openQueue", { repo: row.repo })
@@ -1371,20 +1398,12 @@ export function QualityMetricsSection({
             href={hotspotQueueHref(row)}
             aria-label={label}
             title={label}
-            className="font-mono text-(--text-primary) underline-offset-2 hover:underline mobile:inline-flex mobile:min-h-11 mobile:items-center"
+            className="typo-meta-12 text-(length:--typo-meta-12-size) leading-(--typo-meta-12-line) tracking-(--typo-meta-12-tracking) text-(--text-muted) underline-offset-2 hover:text-(--text-primary) hover:underline mobile:inline-flex mobile:items-center mobile:min-h-11"
           >
-            {row.file_path}
+            {`${tc(locale, "insights.hotspots.viewQueue")} →`}
           </a>
         );
       },
-    },
-    { header: t(locale, "insights.quality.findingsCount"), cell: (row) => row.total, align: "right" },
-    {
-      header: t(locale, "insights.severityMustFix"),
-      cell: (row) => (
-        <span className="font-semibold text-(--tone-danger-fg)">{row.must_fix ?? row.open}</span>
-      ),
-      align: "right",
     },
   ];
   const botColumns: DataTableColumn<QualityMetrics["by_bot"][number]>[] = [

@@ -15,7 +15,7 @@ export interface TrendPoint {
 const LEGEND_H = 24;
 const CHART_H = CHART_FRAME_HEIGHT - LEGEND_H;
 const PAD_TOP = 4;
-const PAD_R = 8;
+const PAD_R = 20;
 const AXIS_H = 20;
 const Y_AXIS_W = 28;
 
