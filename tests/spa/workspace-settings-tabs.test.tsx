@@ -1237,7 +1237,6 @@ describe("workspace settings tabs", () => {
   });
 });
 
-// Dynamic import keeps pre-existing settings-tabs tests loadable before Task 2's module exists.
 describe("WorkspaceSettingsPage Top-Up context sharing and legacy hash exclusion", () => {
   test("switching Plan & Usage <-> Billing tabs under WorkspaceBillingProvider shares one billing read", async () => {
     const { WorkspaceBillingProvider } = await import("../../src/spa/workspace-billing");

@@ -29,7 +29,6 @@ describe("writeWorkerLog", () => {
       writeWorkerLog("info", fields);
       const record = sink.mock.calls[0]?.[0] as unknown;
       expect(record).toEqual(fields);
-      // Structured object, never a pre-serialized JSON string.
       expect(typeof record).toBe("object");
     } finally {
       sink.mockRestore();

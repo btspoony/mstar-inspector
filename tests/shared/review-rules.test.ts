@@ -123,7 +123,6 @@ describe("parseReviewRulesPatch", () => {
     expect(
       parseReviewRulesPatch({ pathIgnoreGlobs: [`${maxGlob}b`] }, { allowNull: false }).ok,
     ).toBe(false);
-    // Normalization happens before the length check.
     expect(
       parseReviewRulesPatch({ pathIgnoreGlobs: [`./${maxGlob}`] }, { allowNull: false }),
     ).toEqual({ ok: true, patch: { pathIgnoreGlobs: [maxGlob] } });

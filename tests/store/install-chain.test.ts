@@ -470,8 +470,9 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     const store = createReviewBotsStore(db);
     await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-solo"] });
 
-    // Every factor is inside the single-bot write bound (1000).
-    // 1000 × 1000 × 4 = 4,000,000 > CHAIN_MULTIPLIER_MAX (1,000,000).
+    // Stored factors past the single-bot write bound (BOT_MULTIPLIER_MAX = 10)
+    // still multiply: 1000 × 1000 × 4 = 4,000,000 > CHAIN_MULTIPLIER_MAX (1,000,000).
+    // See docs/specs/feature/app-detail-visibility.md.
     expect(
       await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
@@ -487,9 +488,9 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     const db = createMigratedTestD1();
     seedWorkspace(db, "provider");
     seedApp(db, "app-1");
-    // 1000 × 100 × 9 = 900,000 < CHAIN_MULTIPLIER_MAX (1,000,000), and each
-    // factor is a value `isBotMultiplier` admits, so a real operator can write
-    // this chain.
+    // 1000 × 100 × 9 = 900,000 < CHAIN_MULTIPLIER_MAX (1,000,000); these stored
+    // factors predate the lowered write bound, so the read path must still parse
+    // the chain. See docs/specs/feature/app-detail-visibility.md.
     seedBotWithMultiplier(db, "bot-1000a", 1000);
     seedBotWithMultiplier(db, "bot-100", 100);
     seedBotWithMultiplier(db, "bot-9", 9);

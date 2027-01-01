@@ -1568,9 +1568,6 @@ describe("pull request detail warm revalidation", () => {
   });
 });
 
-// Static imports of WorkspaceBillingContext / TopUpCreditsModal cannot work here: those modules
-// do not exist at the Task 1 red baseline, and a top-level missing import would abort all
-// pre-existing tests in this file instead of failing only the new Top-Up cases.
 /**
  * Pinned rescue-card selectors / props for Task 4:
  * - Rescue card root: `data-slot="quota-rescue-card"` rendered per plan-level

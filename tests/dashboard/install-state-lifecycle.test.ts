@@ -244,8 +244,6 @@ describe("bindInstallation writes the install state and copies the owner's chain
     const afterFirst = { states: states(db), chain: chain(db) };
     expect(await store.bindInstallation("app-shared", 502, CONSUMER, binder(db, CONSUMER))).toBe("bound");
 
-    // The fixed point: the state row is the same one, and the chain is
-    // byte-identical — in particular no SECOND row at position 1.
     expect({ states: states(db), chain: chain(db) }).toEqual(afterFirst);
     expect(count(db, "app_install_bots", `WHERE workspace_id = '${CONSUMER}' AND position = 1`)).toBe(1);
     // The second installation did bind, though: only the aggregate was left alone.
@@ -440,7 +438,6 @@ describe("the chain read batches its spend", () => {
     expect(queries).toHaveLength(1);
     expect(installations.size).toBe(0);
 
-    // A second chain row for another App changes neither count.
     db.raw.run(
       `INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id)
          VALUES ('app-b', '${OWNER}', 1, 'app-b');`,
@@ -570,7 +567,6 @@ describe("F1 — membership is the install state (D43 cutover)", () => {
       maxApps: null,
     });
 
-    // No installation row exists, and the App is still the workspace's install.
     expect(count(db, "github_app_installations")).toBe(0);
     expect(await store.listInstalledBotIds(OWNER)).toEqual(["app-owned"]);
   });

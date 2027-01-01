@@ -53,11 +53,8 @@ function observeD1(db: TestD1): { observed: TestD1; events: RoundtripEvent[] } {
         kind: "batch",
         sqls: statements.map((stmt) => preparedSql.get(stmt) ?? "<unknown>"),
       });
-      // Run via db.raw transaction using inner statements by executing db.batch on unwrapped statements?
-      // Wait: wrapStatement.run() pushes standalone if called by db.batch, so unwrap or track via direct delegate:
       return db.batch(
         statements.map((stmt) => {
-          // Call inner directly by re-wrapping isn't needed if we avoid double-recording:
           return {
             bind: stmt.bind.bind(stmt),
             first: stmt.first.bind(stmt),

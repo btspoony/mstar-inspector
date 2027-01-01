@@ -1606,8 +1606,6 @@ describe("WorkspacePlanUsage — p1 parity", () => {
   });
 });
 
-// Dynamic imports of WorkspaceBillingContext / TopUpCreditsModal keep this file's pre-existing
-// tests loadable at the Task 1 red baseline before those product modules exist.
 describe("Plan & Usage Top-Up AllowanceCard and inline notice CTAs", () => {
   const ctaMatcher = (locale: Locale) => (locale === "en" ? /top\s*up/i : /补充\s*credits/i);
 

@@ -98,7 +98,6 @@ describe("0163 review input object pointer", () => {
     expect(compact).toContain("created_ms<?");
     expect(retirement).not.toContain("MULTI-INDEX OR");
     expect(retirement).not.toContain("TEMP B-TREE");
-    // A completed sweep resets the cursor to the empty string; one row only.
     expect(db.raw.query("SELECT COUNT(*) AS n FROM review_input_sweep").get()).toEqual({ n: 0 });
   });
 

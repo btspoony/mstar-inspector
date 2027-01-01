@@ -183,7 +183,6 @@ type EntryFacts = { id: string; lot_id: string | null; kind: string; amount_micr
 type InboxFacts = { source_event_id: string; sequence: number; outcome: string };
 type AuditFacts = { action: string; detail_json: string | null };
 
-/** The stored facts, so a refusal can be proven to have written nothing. */
 /**
  * The admission decision for one pinned period at `at`, from BOTH the read rule
  * and the write-batch SQL predicate, so a durable boundary cannot silently
@@ -287,7 +286,6 @@ describe("the canonical inbox is idempotent and ordered", () => {
 
     expect(facts.lots()).toEqual(afterFirst);
     expect(facts.inbox()).toEqual([{ source_event_id: "evt-1", sequence: 1, outcome: "applied" }]);
-    // One period, one included grant, one grant entry.
     expect(facts.count("SELECT COUNT(*) AS n FROM billing_credit_lots")).toBe(1);
     expect(facts.count("SELECT COUNT(*) AS n FROM billing_credit_entries")).toBe(1);
   });
@@ -371,7 +369,6 @@ describe("event version 2 partitions the sequence by source", () => {
       { source: "gateway", sequence: 2, outcome: "applied" },
       { source: "operator", sequence: 1, outcome: "applied" },
     ]);
-    // Both fiscal effects persisted exactly once.
     expect(facts.lots()).toEqual([
       { id: `comp:${grantId}`, source: "comp", remaining_micros: 2_000_000 },
       { id: `subscription:${WORKSPACE}:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
@@ -1876,7 +1873,6 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
       stillDeferred: 0,
     });
 
-    // The comp lot AND the new period's grant both exist.
     expect(facts.lots()).toEqual([
       { id: `comp:${grantId}`, source: "comp", remaining_micros: 5_000_000 },
       { id: `subscription:${WORKSPACE}:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },

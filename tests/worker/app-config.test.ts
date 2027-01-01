@@ -2081,7 +2081,6 @@ describe("app-config store (createAppConfigStore) — custom providers", () => {
     const { db, app } = await seededWorld();
     const store = configStore(db);
     const decl = { ...CUSTOM, provider_id: "gemini" };
-    // No legacy key/chain: option (b) allows the declaration.
     await store.upsertCustomProvider(authority(app.id), app.id, decl, PLAIN_CUSTOM_KEY);
     expect(await store.listCustomProviders(app.id)).toEqual([expect.objectContaining({ provider_id: "gemini" })]);
     await store.removeCustomProvider(authority(app.id), app.id, "gemini");

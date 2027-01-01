@@ -74,7 +74,6 @@ function seedHandoffsAndLaunches(db: TestD1): void {
 }
 
 function seedCommentClaims(db: TestD1): void {
-  // 200 terminal claims, two consumed claims still carrying their payload.
   for (let i = 0; i < 302; i += 1) {
     const consumed = i >= 300;
     db.raw

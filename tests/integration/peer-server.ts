@@ -44,7 +44,7 @@ const MIGRATIONS_DIR = join(import.meta.dir, "../../migrations");
  *
  * shortcut: trigger bodies are merged up to the first fragment ending in END.
  * The migrations have no CASE expression inside a trigger body; one would need
- * a real SQL parser.
+ * a real SQL parser. Upgrade: when a migration adds a CASE inside a trigger body.
  */
 function statementsOfMigrationFile(file: string): string[] {
   const statements: string[] = [];

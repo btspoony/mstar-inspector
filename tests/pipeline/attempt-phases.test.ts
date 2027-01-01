@@ -2736,7 +2736,6 @@ describe("a first publication past the frozen instant", () => {
       discharge: { discharged: false, owner: "incomplete-settlement", reason: "recovery-held" },
     });
 
-    // No Check conclusion, no publication effect, no `degraded` claim.
     expect(terminalized).toBe(0);
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared-degraded")).toHaveLength(0);
     expect(h.kvPuts.length).toBe(kvPutsBefore);
@@ -4014,7 +4013,6 @@ describe("the SEC-01 publish gate", () => {
     await runReviewAttemptWorkflow(resumed, ref, stepStore(replay), async () => {});
 
     expect(faults).toBe(1);
-    // Unresolved: nothing concluded, nothing stamped, nothing published.
     expect(h.logLines.some((line) => line.msg.includes("review unresolved"))).toBe(true);
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures WHERE head_sha = ?").get(SHA)).toMatchObject({ n: 0 });
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_publications WHERE head_sha = ?").get(SHA)).toMatchObject({ n: 0 });
@@ -4463,7 +4461,6 @@ describe("the SEC-01 publish gate", () => {
     deps.env = { ...deps.env, DB: faulting as never };
 
     await expect(collectAttempt(deps, ref, prepared)).rejects.toThrow("duty write lost");
-    // Nothing settled, no row, no line.
     expect(recheckRows(db)).toHaveLength(0);
     expect(h.logLines.filter((line) => line.fields.recheck_outcome !== undefined)).toHaveLength(0);
   });
@@ -4507,14 +4504,12 @@ describe("the SEC-01 publish gate", () => {
       Date.now(),
     );
 
-    // The row, the attribution fact and the completion all land.
     expect(recheckRows(db)).toHaveLength(1);
     expect(h.logLines.filter((line) => line.msg.includes("replayed by the route recovery pass"))).toHaveLength(1);
     const settled = db.raw
       .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
       .get(ATTEMPT_ID) as { settled_ms: number | null };
     expect(settled.settled_ms).not.toBeNull();
-    // The duty is discharged.
     expect(
       db.raw.prepare("SELECT COUNT(*) AS n FROM review_recheck_duties WHERE attempt_id = ?").get(ATTEMPT_ID),
     ).toMatchObject({ n: 0 });
@@ -4656,7 +4651,6 @@ describe("the SEC-01 publish gate", () => {
       "duty registration lost",
     );
 
-    // Marker present, duty absent, nothing settled and no row.
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_refusal_pending WHERE attempt_id = ?").get(ATTEMPT_ID)).toMatchObject({ n: 1 });
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_recheck_duties WHERE attempt_id = ?").get(ATTEMPT_ID)).toMatchObject({ n: 0 });
     expect(recheckRows(db)).toHaveLength(0);
@@ -4683,7 +4677,6 @@ describe("the SEC-01 publish gate", () => {
       .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
       .get(ATTEMPT_ID) as { settled_ms: number | null };
     expect(settled.settled_ms).not.toBeNull();
-    // Both markers are discharged.
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_refusal_pending WHERE attempt_id = ?").get(ATTEMPT_ID)).toMatchObject({ n: 0 });
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_recheck_duties WHERE attempt_id = ?").get(ATTEMPT_ID)).toMatchObject({ n: 0 });
   });
@@ -4721,7 +4714,6 @@ describe("the SEC-01 publish gate", () => {
       Date.now(),
     );
 
-    // The round could not be finished, so the pass claimed and settled nothing.
     expect(h.kvPuts.filter((put) => put.key.startsWith("idem:"))).toHaveLength(stampsBefore);
     const handoff = db.raw
       .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
@@ -4781,7 +4773,6 @@ describe("the SEC-01 publish gate", () => {
 
     expect(await collectAttempt(deps, ref, prepared)).toEqual({ kind: "settled", outcome: { kind: "ok" } });
 
-    // The gate refused, and nothing was staged or posted.
     expect(h.logLines.some((line) => line.msg.includes("publish gate refused"))).toBe(true);
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_publications WHERE head_sha = ?").get(SHA)).toMatchObject({ n: 0 });
     // The round's own attribution line is in the ledger all the same (its message
@@ -4819,7 +4810,6 @@ describe("the SEC-01 publish gate", () => {
 
     expect(await collectAttempt(deps, ref, prepared)).toEqual({ kind: "settled", outcome: { kind: "ok" } });
 
-    // Refused, and the round is still accounted.
     expect(h.logLines.some((line) => line.msg.includes("publish gate refused"))).toBe(true);
     const attributed = h.logLines.find((line) => line.fields.recheck_outcome !== undefined)!;
     expect(attributed).toBeDefined();
@@ -4865,7 +4855,6 @@ describe("the SEC-01 publish gate", () => {
 
     expect(await collectAttempt(deps, ref, prepared)).toEqual({ kind: "settled", outcome: { kind: "ok" } });
 
-    // Refused, and the round is still accounted.
     expect(h.logLines.some((line) => line.msg.includes("publish gate refused"))).toBe(true);
     const attributed = h.logLines.find((line) => line.fields.recheck_outcome !== undefined)!;
     const rows = db.raw.prepare("SELECT stage, error FROM review_failures WHERE head_sha = ?").all(SHA) as {
@@ -4909,7 +4898,6 @@ describe("the SEC-01 publish gate", () => {
 
     expect(await collectAttempt(deps, ref, prepared)).toEqual({ kind: "settled", outcome: { kind: "ok" } });
 
-    // Refused, and the round is still accounted.
     expect(h.logLines.some((line) => line.msg.includes("publish gate refused"))).toBe(true);
     const attributed = h.logLines.find((line) => line.fields.recheck_outcome !== undefined)!;
     const rows = db.raw.prepare("SELECT stage, error FROM review_failures WHERE head_sha = ?").all(SHA) as {
@@ -4919,7 +4907,6 @@ describe("the SEC-01 publish gate", () => {
     const recheckRow = rows.find((row) => row.stage === "recheck");
     expect(recheckRow).toBeDefined();
 
-    // Neither the short raw key nor its encoding survives in either artifact.
     for (const text of [String(attributed.fields.recheck_error), String(recheckRow!.error)]) {
       expect(text).not.toContain(shortEncoded);
       expect(text).not.toContain(shortKey);
@@ -5755,7 +5742,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
 
       expect(await settleAttemptFailure(settling, ref, platformFailure(prepared), prepared)).toEqual({ kind: "ok" });
 
-      // The review is published from the persisted result, not replayed or failed.
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
       expect(failureRows(db)).toHaveLength(0);
       // The Check converges from the published review, never from the failure.
@@ -5827,7 +5813,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       retrying.checks = recorder.checks;
       expect(await settleAttemptFailure(retrying, ref, platformFailure(prepared), prepared)).toEqual({ kind: "ok" });
 
-      // The STAGED journal is sent once, and the Check converges from it.
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
       expect(recorder.terminalized).toEqual([{ publicationId, outcome: "publication-unknown" }]);
       expect(failureRows(db)).toHaveLength(0);
@@ -7178,7 +7163,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         Date.now() + 10 * 60_000,
       );
 
-      // No duplicate row, and the settlement completes on the recovery pass.
       expect(failureRows(db)).toHaveLength(1);
       const after = db.raw
         .prepare("SELECT settled_effects, settle_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
@@ -7382,7 +7366,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       const settlementBatches = writes.batches.filter((labels) => labels.includes("failure"));
       expect(settlementBatches).toHaveLength(1);
       expect(settlementBatches[0]).toContain("launch");
-      // The transition never runs on its own after the batch.
       expect(writes.launchRuns()).toBe(0);
     });
 
@@ -7408,7 +7391,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(handoff.settled_effects).toContain("failure-row");
       // The start fact makes the remaining effects recoverable.
       expect(handoff.settling_ms).toEqual(expect.any(Number));
-      // Nothing was collected, published or re-paid.
       expect(paidRuns()).toBe(runs);
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
     });
@@ -7596,7 +7578,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
 
       await reconcileReviewRoute(env as never, now);
 
-      // The pass wrote the round's missing failure row and discharged the duty.
       const rows = failureRows(db);
       expect(rows.some((row) => row.id === `${ATTEMPT_ID}:recheck` && row.error_code === "review.recheck.unaccounted")).toBe(true);
       expect(await readRecheckDuty(db as never, ATTEMPT_ID)).toBeNull();
@@ -7860,7 +7841,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(row.pointer).not.toBe(storedBefore.pointer);
       expect(storedInput(db)).toBe(json);
       expect(h.reviewInputBucket.keys()).toContain(row.pointer!);
-      // The same paid result was published once, with no second paid call.
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
       expect(failureRows(db)).toHaveLength(0);
       expect(paidRuns()).toBe(1);
@@ -7949,8 +7929,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
 
       await runReviewAttemptWorkflow(deps, ref, step, async () => {});
 
-      // Paid exactly once, and the snapshot was accepted against the head the
-      // attempt actually reviewed.
       expect(paidRuns()).toBe(runs + 1);
       const row = db.raw
         .prepare("SELECT json_extract(payload_json, '$.reviewedHeadSha') AS reviewedHeadSha FROM review_attempt_handoffs WHERE attempt_id = ?")
@@ -8046,7 +8024,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         .get(ATTEMPT_ID) as { workflow_input_key: string | null; adoption_next_attempt_ms: number | null };
       expect(row.workflow_input_key).not.toBeNull();
       expect(row.adoption_next_attempt_ms).toEqual(expect.any(Number));
-      // The snapshot was already durable when the paid step started.
       expect(snapshotAtPaid).toBe(1);
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
     });
@@ -8160,7 +8137,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(failureRows(db)).toHaveLength(0);
       expect(recorder.terminalized).toHaveLength(1);
       expect(recorder.terminalized[0]!.publicationId).not.toBeNull();
-      // The workflow's own paid step ran once; adoption issued no second one.
       expect(paidRuns()).toBe(runs + 1);
     });
 
@@ -8222,7 +8198,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
 
       await runReviewAttemptWorkflow(deps, ref, step, async () => {});
 
-      // The adoption branch ran, concluded nothing, and is reported as owed.
       expect(settleResults).toEqual([{ settled: false, settlement: "owed", cleanupHeld: true }]);
       expect((await readReviewLaunch(db as never, ATTEMPT_ID))?.state).toBe("persisted");
       expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
@@ -8498,7 +8473,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       ),
     ).rejects.toThrow(/known-stop store fault/);
 
-    // The settlement stopped AT the fact write: no Check write, no failure row.
     expect(began).toHaveLength(0);
     expect(concluded).toHaveLength(0);
     expect(failureRows(db)).toHaveLength(0);
@@ -8655,7 +8629,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       null,
     );
     expect(settlement).toMatchObject({ kind: "budget-exhausted" });
-    // The late claim happened, and the pair is the claimed row's own identity.
     expect(begins).toBe(1);
     const frozen = db.raw
       .prepare("SELECT attempt_key, attempt_generation FROM review_launches WHERE attempt_id = ?")
@@ -9509,7 +9482,6 @@ describe("the runner's last traced stage", () => {
     expect(String(row.error)).not.toContain(paidKey);
     const line = h.logLines.find((entry) => entry.msg.startsWith("review failed:"));
     expect(line?.fields.last_stage).toBe(`seats ${REDACTED}`);
-    // Nothing on the boundary leaked it either.
     expect(JSON.stringify(h.logLines)).not.toContain(paidKey);
   });
 
@@ -9670,14 +9642,11 @@ describe("an unclassified internal error reports its stage and cause", () => {
 
     const row = failureRows(db)[0]!;
     expect(row.error_code).toBe("review.internal.unclassified");
-    // The row names where it stopped and what threw — the phase, the error
-    // class and the bounded message — plus the attempt it belongs to.
     expect(String(row.error)).toBe(
       `internal error in phase review (stage runner): Error: runner failed: exit 1, stdout 0B, stderr tail: boom (attempt ${ATTEMPT_ID})`,
     );
     // The observed stage is the step's own report, not the pipeline fallthrough.
     expect(row.stage).toBe("runner");
-    // The platform's bare sentence alone no longer satisfies the row.
     expect(String(row.error)).not.toBe("runner failed: exit 1, stdout 0B, stderr tail: boom");
     expect(String(row.error)).not.toBe("Attempt failed due to internal workflows error");
     // The row keeps the operator-facing detail — the runner's stderr excerpt
@@ -9730,12 +9699,10 @@ describe("an unclassified internal error reports its stage and cause", () => {
     );
 
     const row = failureRows(db)[0]!;
-    // Structural facts survive the flood: the traced stage is in the row…
     expect(String(row.error)).toContain("(last stage: synthesize)");
     expect(String(row.error)).toContain("internal error in phase review (stage runner)");
     expect(String(row.error)).toContain("Error:");
     expect(String(row.error)).toContain(`(attempt ${ATTEMPT_ID})`);
-    // …the flood itself is cut, and the Check never publishes any of it.
     expect(String(row.error).length).toBeLessThan(600);
     expect(concluded).toHaveLength(1);
     expect(concluded[0]!.failureDetail).not.toContain("last stage");
@@ -10019,8 +9986,6 @@ describe("sanitization precedes the bound (C1/W4/W6 hardening)", () => {
       message:
         "the sealed credential set could not be opened — the failure detail is withheld; the attempt stays unknown",
     });
-    // The whole diagnostic surface — fields, message text, the stored
-    // observation — carries no raw byte and none of the raw-shaped keys.
     const captured = JSON.stringify({ handoff, warns });
     expect(captured).not.toContain("the raw detail that must never be persisted");
     expect(captured).not.toContain("errorClass");
@@ -10760,7 +10725,6 @@ describe("the delivered Check summary never carries free text (P3 bite)", () => 
     expect(summary).not.toContain("-and-more");
     // The runner-controlled message body never reaches the public surface at all.
     expect(summary).not.toContain("boom");
-    // What the Check DOES say: the structural facts.
     expect(summary).toContain("internal error in phase review");
     expect(summary).toContain("stage runner");
     expect(summary).toContain(`attempt ${ATTEMPT_ID}`);
@@ -10887,7 +10851,6 @@ describe("the Workflow's durable step trace", () => {
     expect(recorded).not.toBeNull();
     expect(recorded!.name).toBe("AttemptUnknownError");
 
-    // Failed, never completed; the recorded error is what the event carries.
     expect(stepTrace(db).filter((row) => row.step === "launch-runner")).toEqual([
       { event: "workflow_step_started", step: "launch-runner", step_attempt: 1 },
       { event: "workflow_step_failed", step: "launch-runner", step_attempt: 1 },
@@ -12229,7 +12192,6 @@ describe("the review-attempt log · branch matrix", () => {
         amount_micros: 25_000,
       });
 
-      // A replay or reconciliation retry appends no second refund.
       expect(
         await refundPlatformFaultExecution(db as never, {
           attemptId: ATTEMPT_ID,
@@ -13168,7 +13130,6 @@ describe("the review-attempt log · classifications and publish paths", () => {
           });
         },
       );
-      // The rerequested run is the trigger identity: redelivery arms once.
       expect(auditRow(db, "rerun:7001")).toMatchObject({ outcome: "armed", prior_action: "blocked" });
       expect(publicationState(db)).toMatchObject({
         recovery_state: "pending",
@@ -14254,7 +14215,6 @@ describe("the adoption-input inspection and its typed refusal", () => {
     expect(paid.recheckInput?.evidence).toHaveLength(1);
     expect(paid.recheckInput?.targets[0]?.original.body).toBe("the original finding body");
     expect(paid.diffText).toBe(prepared.diffText);
-    // The durable artifact itself keeps those bytes.
     const stored = { json: storedInputOrNull(db) };
     expect(stored.json).toContain("The PR body the report needs");
     expect(stored.json).toContain("the original finding body");
@@ -14296,7 +14256,6 @@ describe("the adoption-input inspection and its typed refusal", () => {
     expect(admitted.kind).toBe("refused");
     if (admitted.kind !== "refused") throw new Error("the oversized document was admitted");
     expect(failureCodeOf(admitted.failure)).toBe("review.input.oversized");
-    // Nothing was stored for a paid run and the refusal is the recorded fact.
     const stored = { json: storedInputOrNull(db) };
     expect(stored.json).toBeNull();
   });
@@ -14528,7 +14487,6 @@ describe("the adoption-input inspection and its typed refusal", () => {
     if (admitted.kind !== "admitted") throw new Error("the large recheck was refused");
     expect(admitted.prepared.targets[0]?.original.body).toBe(body);
 
-    // The durable artifact is the whole input: no truncation, no projection.
     const stored = { json: storedInputOrNull(db) };
     expect(new TextEncoder().encode(stored.json!).byteLength).toBe(fullBytes);
     expect(stored.json).toContain(body);
@@ -14544,7 +14502,6 @@ describe("the adoption-input inspection and its typed refusal", () => {
     const admission = await admitAttemptInput(deps, ref, larger);
     expect(admission.kind).toBe("admitted");
     if (admission.kind !== "admitted") throw new Error("the larger rebuild was refused");
-    // The paid step runs on the ADMITTED artifact, never on the larger rebuild.
     expect(admission.prepared).toEqual(JSON.parse(artifact).prepared);
     const after = { json: storedInputOrNull(db) };
     expect(after.json).toBe(artifact);
@@ -14628,11 +14585,9 @@ describe("the adoption-input inspection and its typed refusal", () => {
     const admission = await admitAttemptInput(deps, ref, smaller);
     expect(admission.kind).toBe("admitted");
     if (admission.kind !== "admitted") throw new Error("the smaller rebuild was refused");
-    // The stored artifact still wins; the smaller rebuild is discarded.
     expect(admission.prepared).toEqual(JSON.parse(artifact).prepared);
     const after = { json: storedInputOrNull(db) };
     expect(after.json).toBe(artifact);
-    // And no refusal was recorded for the changed rebuild.
     const refusal = db.raw
       .prepare("SELECT payload_json -> '$.knownInputRefusal' AS leaf FROM review_attempt_handoffs WHERE attempt_id = ?")
       .get(ATTEMPT_ID) as { leaf: string | null };
@@ -14773,11 +14728,8 @@ describe("the adoption-input inspection and its typed refusal", () => {
       ),
     ).toEqual({ kind: "ok" });
 
-    // The resumed settlement re-adopts the frozen Check identity and concludes
-    // it as a neutral supersession that names the commit being reviewed.
     expect(terminalized).toEqual([{ publicationId: null, outcome: "preempted", supersededByHeadSha: latest }]);
     expect(failureRows(db)).toMatchObject([{ error_code: "review.superseded.preempted" }]);
-    // The keyed head is stamped as superseded, never as a failed delivery.
     const key = kvClaimKey(payload, SHA);
     expect(h.kvPuts.filter((put) => put.key === key).map((put) => put.value)).toEqual([IDEM_SUPERSEDED]);
     // A deliberate supersession is a halt, not an error-level log: the

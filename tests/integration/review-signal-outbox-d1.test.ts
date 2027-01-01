@@ -460,12 +460,13 @@ describe("settlement write receipts on D1 (0167 regression)", () => {
 
 
 /**
- * The plan-QC fix wave's shapes on real D1: a parse-degraded publication is a
+ * The review-result signal shapes on real D1: a parse-degraded publication is a
  * failure, a publication-only dead letter carries the closed fallback cause, a
  * publication-only success ignores non-fatal attribution rows, and the three
  * backfill statements run against workerd's SQLite with the same exclusions.
+ * See docs/specs/architecture/review-result-signals.md.
  */
-describe("plan-QC shapes on D1", () => {
+describe("review-result signal shapes on D1", () => {
   function postable(row: OutboxRow): boolean {
     return "body" in buildReviewSignalBody(row);
   }

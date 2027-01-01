@@ -172,8 +172,6 @@ describe("product nav containment (I-000253)", () => {
   });
 });
 
-// Dynamic import keeps pre-existing AppSidebar tests loadable at the Task 1 red baseline
-// while WorkspaceBillingProvider does not yet exist in src/spa.
 describe("AppSidebar Top-Up ambient pill placement", () => {
   test("renders the Credits pill in sidebar-footer (not sidebar-content) from WorkspaceBillingContext", async () => {
     const { WorkspaceBillingProvider } = await import("../../../src/spa/workspace-billing");

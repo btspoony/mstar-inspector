@@ -107,7 +107,6 @@ describe("split-integrity — preflight counts", () => {
         "INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id) VALUES (?, ?, 1, ?)",
       )
       .run("app-chain", "default", "app-chain");
-    // A live Bot is not counted.
     let counts = await splitIntegrity.preflight(db);
     expect(counts.chain_rows_with_deleted_bot).toBe(0);
 

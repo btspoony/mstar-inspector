@@ -147,7 +147,6 @@ describe("D1 test-double runtime parity guards", () => {
       (await db.prepare("SELECT id FROM items WHERE val GLOB 'a[]x]b'").all<{ id: string }>()).results,
     ).toEqual([{ id: "5" }]);
 
-    // 50B passes, 51B throws
     expect(
       await db.prepare("SELECT id FROM items WHERE val GLOB ?").bind("a".repeat(50)).all(),
     ).toEqual({ results: [] });
