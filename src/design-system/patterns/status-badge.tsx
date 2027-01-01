@@ -3,9 +3,16 @@ import type { ComponentProps } from "react";
 import { cn } from "../cn";
 
 export type StatusTone = "neutral" | "accent" | "success" | "warn" | "danger";
-export type StatusStrength = "quiet" | "soft" | "solid";
+export type StatusStrength = "bare" | "quiet" | "soft" | "solid";
 
 const FACES: Record<StatusStrength, Record<StatusTone, string>> = {
+  bare: {
+    neutral: "text-(--tone-neutral-fg)",
+    accent: "text-(--tone-accent-fg)",
+    success: "text-(--tone-success-fg)",
+    warn: "text-(--tone-warn-fg)",
+    danger: "text-(--tone-danger-fg)",
+  },
   quiet: {
     neutral: "border-(--tone-neutral-border) bg-transparent text-(--tone-neutral-fg)",
     accent: "border-(--tone-accent-border) bg-transparent text-(--tone-accent-fg)",
@@ -31,7 +38,7 @@ const FACES: Record<StatusStrength, Record<StatusTone, string>> = {
 
 export function StatusBadge({
   tone,
-  strength = "soft",
+  strength = "bare",
   className,
   ...props
 }: ComponentProps<"span"> & {
@@ -41,7 +48,8 @@ export function StatusBadge({
   return (
     <span
       className={cn(
-        "inline-flex items-center rounded-(--radius-pill) border px-1.75 py-0.5 whitespace-nowrap text-(length:--typo-label-11-size) leading-(--typo-label-11-line) tracking-(--typo-label-11-tracking) font-(weight:--typo-label-11-weight)",
+        "inline-flex items-center whitespace-nowrap text-(length:--typo-label-11-size) leading-(--typo-label-11-line) tracking-(--typo-label-11-tracking) font-(weight:--typo-label-11-weight)",
+        strength === "bare" ? "gap-1.5" : "rounded-(--radius-pill) border px-1.75 py-0.5",
         FACES[strength][tone],
         className,
       )}

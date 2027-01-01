@@ -9,7 +9,7 @@ import {
 import { PALETTE_UTILITY_SOURCE } from "../helpers/tailwind-palette";
 
 const TONES: readonly StatusTone[] = ["neutral", "accent", "success", "warn", "danger"];
-const STRENGTHS: readonly StatusStrength[] = ["quiet", "soft", "solid"];
+const STRENGTHS: readonly StatusStrength[] = ["bare", "quiet", "soft", "solid"];
 
 const PALETTE_UTILITY = new RegExp(PALETTE_UTILITY_SOURCE);
 
@@ -44,6 +44,12 @@ describe("StatusBadge", () => {
         expect(classes, face).not.toMatch(/#[0-9a-f]{3,8}\b/i);
         expect(classes, face).not.toMatch(PALETTE_UTILITY);
 
+        if (strength === "bare") {
+          expect(fill, face).toBeUndefined();
+          expect(edge, face).toBeUndefined();
+          expect(label, face).toBe(`tone-${tone}-fg`);
+          expect(classes, face).not.toContain("rounded-(--radius-pill)");
+        }
         if (strength === "quiet") {
           expect(fill, face).toBe("transparent");
           expect(edge, face).toBe(`tone-${tone}-border`);
@@ -64,8 +70,10 @@ describe("StatusBadge", () => {
     expect(faces.size).toBe(TONES.length * STRENGTHS.length);
   });
 
-  test("strength defaults to the tinted pill", () => {
-    expect(render("success")).toContain('data-strength="soft"');
+  test("strength defaults to the bare status face", () => {
+    const html = render("success");
+    expect(html).toContain('data-strength="bare"');
+    expect(classList(html)).not.toContain("rounded-(--radius-pill)");
   });
 
   test("a caller cannot spoof the semantic identity", () => {
@@ -85,6 +93,6 @@ describe("StatusBadge", () => {
     const html = render("warn", { className: "ml-2", title: "Paused reviews" });
     expect(html).toContain('title="Paused reviews"');
     expect(html).toContain("ml-2");
-    expect(html).toContain('data-tone="warn" data-strength="soft"');
+    expect(html).toContain('data-tone="warn" data-strength="bare"');
   });
 });

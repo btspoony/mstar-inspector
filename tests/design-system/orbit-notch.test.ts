@@ -107,8 +107,8 @@ describe("orbit-notch CSS grammar in shadcn-theme.css", () => {
     expect(rules.length).toBeGreaterThan(0);
     const ringRule = rules.find(
       ([, selector, body]) =>
-        /(?:outline|box-shadow|ring)\s*:/.test(body) &&
-        /(?:--focus-ring|--ring\b)/.test(body) &&
+        /(?:outline|box-shadow|ring)\s*:/.test(body ?? "") &&
+        /(?:--focus-ring|--ring\b)/.test(body ?? "") &&
         selector !== undefined,
     );
     expect(ringRule).toBeDefined();

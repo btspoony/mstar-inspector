@@ -186,8 +186,22 @@ describe("source → fixture → DESIGN.md chain", () => {
       if (role !== undefined) roles.add(role);
     }
     expect(Object.keys(fm.typography).sort()).toEqual([...roles].sort());
-    for (const entry of Object.values(fm.typography)) {
-      expect(Object.keys(entry).sort()).toEqual([...TYPO_FIELDS].sort());
+    const canonicalRoles: Record<string, true> = {
+      "display-24": true,
+      "title-16": true,
+      "body-14": true,
+      "dense-13": true,
+      "meta-12": true,
+      "micro-11": true,
+      "numeral-28": true,
+      "mono-12": true,
+    };
+    for (const role of Object.keys(canonicalRoles)) expect(fm.typography[role], role).toBeDefined();
+    for (const [role, entry] of Object.entries(fm.typography)) {
+      const fields = Object.hasOwn(canonicalRoles, role)
+        ? TYPO_FIELDS.filter((field) => field !== "fontWeight")
+        : TYPO_FIELDS;
+      expect(Object.keys(entry).sort(), role).toEqual([...fields].sort());
     }
 
     const spacingFixture: Record<string, string> = {};
@@ -257,7 +271,7 @@ describe("DESIGN.md theme and version contract", () => {
   test("dotted version, matching change-note, dark default, manual toggle", async () => {
     const fm = await loadFrontmatter();
     const version = String(fm.version);
-    expect(version).toBe("0.9");
+    expect(version).toBe("1.0");
     expect(version).toMatch(/^\d+\.\d+(?:\.\d+)?$/);
     expect(fm.description).toContain(`v${version}`);
     expect(fm.defaultTheme).toBe("dark");
@@ -437,7 +451,7 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
     expect(rootVars["ring"]).toBe("var(--focus-ring)");
     expect(rootVars["sidebar-ring"]).toBe("var(--focus-ring)");
 
-    expect(css).not.toMatch(/var\(--(?:background|gray|brand|red|blue|amber|green|teal|pink|purple)-/);
+    expect(css).not.toMatch(/var\(--(?:background-|gray-|brand-\d|red-|blue-|amber-|green-|teal-|pink-|purple-)/);
 
     expect(rootVars["destructive-hover"]).toBe(rootVars["destructive"]);
     const guarded = extractBlock(css, "@supports (color: color-mix(in srgb, red, blue)) {");

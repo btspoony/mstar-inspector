@@ -61,7 +61,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
 import type { ThemeName } from "../src/design-system/tokens";
-import { THEMES, resolveTheme } from "../src/design-system/tokens";
+import { THEMES, resolveTheme, tokenNames } from "../src/design-system/tokens";
 import {
   DRIFT_THRESHOLDS,
   UX_ALLOWLIST,
@@ -692,6 +692,140 @@ export function chartContrastFailures(
   return measurements.filter(({ ratio }) => ratio < CHART_CONTRAST_MIN);
 }
 
+/** WCAG 2.1 AA text bar for body-size copy and tone labels. */
+export const AA_CONTRAST_MIN = 4.5;
+
+const TEXT_FOREGROUNDS = ["text-primary", "text-secondary", "text-muted", "text-faint"] as const;
+const TEXT_BACKDROPS = [
+  "surface-page",
+  "surface-card",
+  "surface-shell",
+  "surface-overlay",
+  "surface-inset",
+] as const;
+const TONE_MEANINGS = ["neutral", "accent", "success", "warn", "danger"] as const;
+
+interface SemanticPair {
+  readonly theme: ThemeName;
+  readonly foreground: string;
+  readonly background: string;
+}
+
+interface TextContrastMeasurement extends SemanticPair {
+  readonly ratio: number;
+}
+
+/** Every text × surface and tone fg × bg pair the AA gate measures, both themes. */
+export const TEXT_PAIRS: readonly SemanticPair[] = THEMES.flatMap((theme) => [
+  ...TEXT_FOREGROUNDS.flatMap((foreground) =>
+    TEXT_BACKDROPS.map((background) => ({ theme, foreground, background })),
+  ),
+  ...TONE_MEANINGS.map((tone) => ({
+    theme,
+    foreground: `tone-${tone}-fg`,
+    background: `tone-${tone}-bg`,
+  })),
+]);
+
+export function textContrast(
+  layers: (theme: ThemeName) => Readonly<Record<string, string>>,
+  pairs: readonly SemanticPair[] = TEXT_PAIRS,
+): TextContrastMeasurement[] {
+  return pairs.map(({ theme, foreground, background }) => {
+    const tokens = layers(theme);
+    const fgValue = tokens[foreground];
+    const bgValue = tokens[background];
+    if (fgValue === undefined) throw new Error(`${foreground} is not a ${theme} semantic token`);
+    if (bgValue === undefined) throw new Error(`${background} is not a ${theme} semantic token`);
+    return { theme, foreground, background, ratio: contrastRatio(fgValue, bgValue) };
+  });
+}
+
+export function textContrastFailures(
+  measurements: readonly TextContrastMeasurement[],
+): TextContrastMeasurement[] {
+  return measurements.filter(({ ratio }) => ratio < AA_CONTRAST_MIN);
+}
+
+const EDGE_BAR_PATTERNS = [/inset[_ ]2px[_ ]0\b/i, /border-left\s*:\s*[23]px\b/i] as const;
+
+export interface EdgeBarViolation {
+  readonly file: string;
+  readonly pattern: string;
+}
+
+function ownedOrbitSourceFiles(): string[] {
+  const files: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.(css|ts|tsx)$/.test(entry.name)) files.push(full);
+    }
+  };
+  walk(path.join(ROOT, "src/spa/styles"));
+  walk(path.join(ROOT, "src/design-system"));
+  files.push(
+    path.join(ROOT, "src/spa/Layout.tsx"),
+    path.join(ROOT, "src/spa/components/AppSidebar.tsx"),
+    path.join(ROOT, "src/spa/components/CommandPalette.tsx"),
+  );
+  return files;
+}
+
+/** Vertical left/right edge highlight bars are retired (orbit-notch grammar). */
+export function verticalEdgeBarViolations(): EdgeBarViolation[] {
+  const violations: EdgeBarViolation[] = [];
+  for (const file of ownedOrbitSourceFiles()) {
+    const source = readFileSync(file, "utf8");
+    for (const pattern of EDGE_BAR_PATTERNS) {
+      if (pattern.test(source)) {
+        violations.push({ file: path.relative(ROOT, file), pattern: String(pattern) });
+      }
+    }
+  }
+  return violations;
+}
+
+export const CANONICAL_TYPE_ROLES = [
+  "display-24",
+  "title-16",
+  "body-14",
+  "dense-13",
+  "meta-12",
+  "micro-11",
+  "numeral-28",
+  "mono-12",
+] as const;
+const CANONICAL_TYPE_SLOTS = ["family", "size", "line", "tracking"] as const;
+
+/** The 8 canonical type roles stay complete and weightless; no --r2 alias exists. */
+export function canonicalTypeRadiiViolations(): string[] {
+  const violations: string[] = [];
+  for (const theme of THEMES) {
+    const semantic = resolveTheme(theme).semantic;
+    for (const role of CANONICAL_TYPE_ROLES) {
+      for (const slot of CANONICAL_TYPE_SLOTS) {
+        if (semantic[`typo-${role}-${slot}`] === undefined) {
+          violations.push(`${theme}: missing --typo-${role}-${slot}`);
+        }
+      }
+      if (semantic[`typo-${role}-weight`] !== undefined) {
+        violations.push(`${theme}: --typo-${role}-weight must not be declared (weights are utilities)`);
+      }
+    }
+  }
+  const names = tokenNames();
+  for (const layer of ["primitive", "semantic", "component"] as const) {
+    if (names[layer].includes("r2")) violations.push(`${layer}: --r2 is a retired radius alias`);
+  }
+  for (const sheet of ["src/spa/styles/tokens.css", "src/spa/styles/shadcn-theme.css"]) {
+    const css = readFileSync(path.join(ROOT, sheet), "utf8");
+    if (/--r2\s*:/.test(css)) violations.push(`${sheet}: declares --r2`);
+  }
+  return violations;
+}
+
 if (import.meta.main) {
   const brokenLinks: string[] = [];
 
@@ -763,6 +897,42 @@ if (import.meta.main) {
   } catch (error) {
     console.error(`fail  chart fill contrast: ${error instanceof Error ? error.message : String(error)}`);
     brokenLinks.push("chart fill contrast");
+  }
+
+  try {
+    const text = textContrast((theme) => resolveTheme(theme).semantic);
+    const below = textContrastFailures(text);
+    console.log(`${below.length === 0 ? "ok  " : "fail"}  text and tone contrast (WCAG AA >= ${AA_CONTRAST_MIN}:1)`);
+    for (const { theme, foreground, background, ratio } of text) {
+      const mark = ratio < AA_CONTRAST_MIN ? `  BELOW ${AA_CONTRAST_MIN}:1` : "";
+      console.log(`        ${theme} ${foreground} on ${background}: ${ratio.toFixed(2)}:1${mark}`);
+    }
+    if (below.length > 0) brokenLinks.push("text and tone contrast");
+  } catch (error) {
+    console.error(`fail  text and tone contrast: ${error instanceof Error ? error.message : String(error)}`);
+    brokenLinks.push("text and tone contrast");
+  }
+
+  try {
+    const violations = verticalEdgeBarViolations();
+    console.log(`${violations.length === 0 ? "ok  " : "fail"}  orbit-notch vertical edge bar ban`);
+    for (const violation of violations) {
+      console.log(`        ${violation.file}: matches ${violation.pattern}`);
+    }
+    if (violations.length > 0) brokenLinks.push("orbit-notch vertical edge bar ban");
+  } catch (error) {
+    console.error(`fail  orbit-notch vertical edge bar ban: ${error instanceof Error ? error.message : String(error)}`);
+    brokenLinks.push("orbit-notch vertical edge bar ban");
+  }
+
+  try {
+    const violations = canonicalTypeRadiiViolations();
+    console.log(`${violations.length === 0 ? "ok  " : "fail"}  canonical typography and radii`);
+    for (const violation of violations) console.log(`        ${violation}`);
+    if (violations.length > 0) brokenLinks.push("canonical typography and radii");
+  } catch (error) {
+    console.error(`fail  canonical typography and radii: ${error instanceof Error ? error.message : String(error)}`);
+    brokenLinks.push("canonical typography and radii");
   }
 
   try {

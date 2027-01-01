@@ -2771,13 +2771,13 @@ describe("SSR views honor the stored theme (F-13)", () => {
     const light = blockAfter(renderedStyle(), ':root[data-theme="light"] {');
     expect(light).toContain("color-scheme: light");
     for (const declaration of [
-      "--surface-page: #f6f3ec",
-      "--surface-raised: #fffdf8",
-      "--text-primary: #13233a",
-      "--text-secondary: #34445a",
-      "--border-default: #ccc4b3",
-      "--tone-danger-fg: #a82239",
-      "--tone-warn-fg: #764e00",
+      "--surface-page: #faf9f6",
+      "--surface-raised: #f4f2ec",
+      "--text-primary: #121e30",
+      "--text-secondary: #303f54",
+      "--border-default: #cfc9bc",
+      "--tone-danger-fg: #b4233c",
+      "--tone-warn-fg: #8c5400",
     ]) {
       expect(light, declaration).toContain(declaration);
     }
@@ -2810,7 +2810,7 @@ describe("SSR views honor the stored theme (F-13)", () => {
     expect(dark.trim()).toBe("");
     const root = blockAfter(style, ":root {");
     expect(root).toContain("color-scheme: dark");
-    expect(root).toContain("--surface-page: #0b1524");
+    expect(root).toContain("--surface-page: #0e1420");
   });
 
   test("SSR page links the L3b SVG favicon and declares the app-asset Outfit face without CSP relaxation", () => {
