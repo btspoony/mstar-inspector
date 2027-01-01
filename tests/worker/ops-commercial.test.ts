@@ -126,7 +126,7 @@ async function opsFetch(options: OpsFetchOptions = {}): Promise<Response> {
   }
   let env = options.env;
   if (!env) {
-    const db = createMigratedTestD1();
+    const db = migratedDb();
     await seedActiveKey(db);
     env = envFor(db);
   }
@@ -142,6 +142,15 @@ async function opsFetch(options: OpsFetchOptions = {}): Promise<Response> {
 
 function expectNoStore(response: Response): void {
   expect(response.headers.get("cache-control")).toBe("no-store");
+}
+
+// Migration 0121 seeds a quota version from the database clock, so the fixture
+// removes it and the profile in force is the one 0063 wrote.
+function migratedDb(): TestD1 {
+  const db = createMigratedTestD1();
+  db.raw.prepare("DELETE FROM quota_profile_plans WHERE profile_id = 'quota-v2-large-base'").run();
+  db.raw.prepare("DELETE FROM quota_profiles WHERE id = 'quota-v2-large-base'").run();
+  return db;
 }
 
 async function withSystemTime<T>(instant: string, run: () => Promise<T>): Promise<T> {
@@ -292,7 +301,7 @@ describe("Ops commercial admission", () => {
 
   test("every non-SaaS deployment mode is refused before configuration", async () => {
     for (const mode of [undefined, "", "SaaS", "prod"]) {
-      const response = await opsFetch({ env: envFor(createMigratedTestD1(), { DEPLOYMENT_MODE: mode }) });
+      const response = await opsFetch({ env: envFor(migratedDb(), { DEPLOYMENT_MODE: mode }) });
       expect(response.status, String(mode)).toBe(404);
       expectNoStore(response);
       expect(await response.text()).toBe("");
@@ -300,8 +309,8 @@ describe("Ops commercial admission", () => {
   });
 
   test("SaaS without a DB, zero active keys or a missing/malformed master key returns unconfigured", async () => {
-    const emptyDb = createMigratedTestD1();
-    const seededDb = createMigratedTestD1();
+    const emptyDb = migratedDb();
+    const seededDb = migratedDb();
     await seedActiveKey(seededDb);
     const cases: Array<{ label: string; env: Env }> = [
       { label: "missing DB", env: envFor(undefined) },
@@ -321,7 +330,7 @@ describe("Ops commercial admission", () => {
 
   test("a Gateway secret does not configure the Ops boundary", async () => {
     const response = await opsFetch({
-      env: envFor(createMigratedTestD1(), {
+      env: envFor(migratedDb(), {
         BILLING_GATEWAY_SECRET: ["gateway", "only", "secret"].join("-"),
       }),
     });
@@ -331,7 +340,7 @@ describe("Ops commercial admission", () => {
   });
 
   test("corrupt ciphertext, a wrong master key and DB faults return unavailable", async () => {
-    const wrongKeyDb = createMigratedTestD1();
+    const wrongKeyDb = migratedDb();
     await seedActiveKey(wrongKeyDb);
     const wrongKey = await opsFetch({
       env: envFor(wrongKeyDb, { DASHBOARD_ENCRYPTION_KEY: OTHER_MASTER_KEY }),
@@ -340,7 +349,7 @@ describe("Ops commercial admission", () => {
     expectNoStore(wrongKey);
     expect(await wrongKey.json()).toEqual({ error: "ops_control_plane_unavailable" });
 
-    const corruptDb = createMigratedTestD1();
+    const corruptDb = migratedDb();
     await seedActiveKey(corruptDb);
     seed(corruptDb, "UPDATE ops_control_plane_keys SET secret_enc = 'garbage'");
     const corrupt = await opsFetch({ env: envFor(corruptDb) });
@@ -348,7 +357,7 @@ describe("Ops commercial admission", () => {
     expectNoStore(corrupt);
     expect(await corrupt.json()).toEqual({ error: "ops_control_plane_unavailable" });
 
-    const unknownKeyDb = createMigratedTestD1();
+    const unknownKeyDb = migratedDb();
     await seedActiveKey(unknownKeyDb);
     const stored = unknownKeyDb.raw.query("SELECT secret_enc FROM ops_control_plane_keys").get() as {
       secret_enc: string;
@@ -374,7 +383,7 @@ describe("Ops commercial admission", () => {
   });
 
   test("admission keeps 503 before query, body cap, signature and actor", async () => {
-    const seededDb = createMigratedTestD1();
+    const seededDb = migratedDb();
     await seedActiveKey(seededDb);
     const env = envFor(seededDb);
     const badSignature = "0".repeat(64);
@@ -382,7 +391,7 @@ describe("Ops commercial admission", () => {
 
     const queryPrecedence: Array<{ label: string; env: Env }> = [
       { label: "DB fault", env: envFor(faultDb()) },
-      { label: "zero keys", env: envFor(createMigratedTestD1()) },
+      { label: "zero keys", env: envFor(migratedDb()) },
       {
         label: "missing master key",
         env: envFor(seededDb, { DASHBOARD_ENCRYPTION_KEY: undefined }),
@@ -438,7 +447,7 @@ describe("Ops commercial admission", () => {
 
   test("two active keys both authenticate and a revoked key stops authenticating", async () => {
     await withSystemTime(NOW, async () => {
-      const db = createMigratedTestD1();
+      const db = migratedDb();
       const first = await mintOpsControlPlaneKey(db, {
         label: "first",
         createdBy: "alice",
@@ -480,7 +489,7 @@ describe("Ops commercial admission", () => {
 describe("Ops commercial signature boundary", () => {
   test("missing, malformed, stale and mismatched signatures share one 401", async () => {
     await withSystemTime(NOW, async () => {
-      const db = createMigratedTestD1();
+      const db = migratedDb();
       await seedActiveKey(db);
       const env = envFor(db);
       const nowSec = Math.floor(Date.now() / 1000);
@@ -565,7 +574,7 @@ describe("Ops commercial signature boundary", () => {
   });
 
   test("a non-empty query is refused before signature or handler work", async () => {
-    const db = createMigratedTestD1();
+    const db = migratedDb();
     await seedActiveKey(db);
     const response = await opsFetch({
       path: `${STATE_PATH}?actor=someone-else`,
@@ -579,7 +588,7 @@ describe("Ops commercial signature boundary", () => {
 
   test("actor validation happens only after a valid signature", async () => {
     await withSystemTime(NOW, async () => {
-      const db = createMigratedTestD1();
+      const db = migratedDb();
       await seedActiveKey(db);
       const env = envFor(db);
       for (const actor of ["", "bad actor", "bad#actor", "a".repeat(97), null]) {
@@ -653,7 +662,7 @@ describe("Ops commercial signature boundary", () => {
 describe("Ops commercial state", () => {
   test("the state response carries the strict security headers", async () => {
     await withSystemTime(NOW, async () => {
-      const db = createMigratedTestD1();
+      const db = migratedDb();
       await seedActiveKey(db);
       const response = await opsFetch({ env: envFor(db) });
       expect(response.status).toBe(200);
@@ -674,7 +683,7 @@ describe("Ops commercial state", () => {
 
   test("state includes covering null-price rows, sync state and domain limits", async () => {
     await withSystemTime(NOW, async () => {
-      const db = createMigratedTestD1();
+      const db = migratedDb();
       await seedActiveKey(db);
       seedCatalogVersion(db, {
         planId: "free",
@@ -715,7 +724,7 @@ describe("Ops commercial state", () => {
       expect(body).toMatchObject({
         version: 1,
         judgingVersion: 1,
-        nextVersion: 3,
+        nextVersion: 2,
         plans: [{ id: "free" }, { id: "pro" }, { id: "unlimited" }],
         limits: {
           quotaBaseMax: QUOTA_BASE_MAX,
@@ -777,7 +786,7 @@ describe("Ops commercial state", () => {
 
   test("state includes topupPacks and topupCatalog snapshot versions", async () => {
     await withSystemTime(NOW, async () => {
-      const db = createMigratedTestD1();
+      const db = migratedDb();
       await seedActiveKey(db);
       seed(
         db,
@@ -833,7 +842,7 @@ describe("Ops commercial Top-Up packs", () => {
   });
 
   test("an unsigned upsert is 401 and writes nothing", async () => {
-    const db = createMigratedTestD1();
+    const db = migratedDb();
     await seedActiveKey(db);
     const response = await opsFetch({
       env: envFor(db),
@@ -851,7 +860,7 @@ describe("Ops commercial Top-Up packs", () => {
 
   test("upsert creates then updates with the exact signed Ops audit actor", async () => {
     await withSystemTime(NOW, async () => {
-      const db = createMigratedTestD1();
+      const db = migratedDb();
       await seedActiveKey(db);
       const createBody = {
         id: "topup_250",
@@ -932,7 +941,7 @@ describe("Ops commercial Top-Up packs", () => {
 
   test("an upsert changing creditMicros appends an immutable priced snapshot at the prior price", async () => {
     await withSystemTime(NOW, async () => {
-      const db = createMigratedTestD1();
+      const db = migratedDb();
       await seedActiveKey(db);
       seed(
         db,
@@ -984,7 +993,7 @@ describe("Ops commercial Top-Up packs", () => {
 
   test("a same-millisecond second upsert returns 409 and writes no second audit or snapshot", async () => {
     await withSystemTime(NOW, async () => {
-      const db = createMigratedTestD1();
+      const db = migratedDb();
       await seedActiveKey(db);
       seed(
         db,
@@ -1020,7 +1029,7 @@ describe("Ops commercial Top-Up packs", () => {
   });
 
   test("invalid upsert bodies return 400 and write nothing", async () => {
-    const db = createMigratedTestD1();
+    const db = migratedDb();
     await seedActiveKey(db);
     for (const body of [
       {},
@@ -1051,7 +1060,7 @@ describe("Ops commercial Top-Up packs", () => {
 describe("Ops commercial quota commands", () => {
   test("preview and publish share the impact contract and audit the Ops actor", async () => {
     await withSystemTime(NOW, async () => {
-      const db = createMigratedTestD1();
+      const db = migratedDb();
       await seedActiveKey(db);
       seedWorkspace(db, "ws-over");
       seedSubscription(db, "ws-over", "free");
@@ -1079,7 +1088,7 @@ describe("Ops commercial quota commands", () => {
       expectNoStore(published);
       expect(await published.json()).toEqual({
         ok: true,
-        version: 3,
+        version: 2,
         startsOn: nextFirst(),
         materializedPlans: [],
       });
@@ -1093,7 +1102,7 @@ describe("Ops commercial quota commands", () => {
         },
       ]);
       expect(
-        db.raw.query("SELECT created_by FROM quota_profiles WHERE version = 3").get(),
+        db.raw.query("SELECT created_by FROM quota_profiles WHERE version = 2").get(),
       ).toEqual({ created_by: `${EXPECTED_OPS_ACTOR_PREFIX}:${ACTOR}` });
 
       const duplicate = await opsFetch({
@@ -1112,7 +1121,7 @@ describe("Ops commercial quota commands", () => {
 
   test("an immediate publish returns materialized plans without moving Gateway sync state", async () => {
     await withSystemTime("2026-12-01T00:00:00.000Z", async () => {
-      const db = createMigratedTestD1();
+      const db = migratedDb();
       await seedActiveKey(db);
       for (const [planId, priceCents, includedCreditMicros] of [
         ["free", 0, 100_000_000],
@@ -1146,7 +1155,7 @@ describe("Ops commercial quota commands", () => {
       expectNoStore(published);
       expect(await published.json()).toEqual({
         ok: true,
-        version: 3,
+        version: 2,
         startsOn: "2026-12-01",
         materializedPlans: [
           { planId: "free", catalogVersionId: "free:2026-12-01T00:00:00.000Z", effectiveFrom: "2026-12-01T00:00:00.000Z" },
@@ -1159,7 +1168,7 @@ describe("Ops commercial quota commands", () => {
 
   test("a moved impact is a 409 and writes nothing", async () => {
     await withSystemTime(NOW, async () => {
-      const db = createMigratedTestD1();
+      const db = migratedDb();
       await seedActiveKey(db);
       seedWorkspace(db, "ws-moving");
       seedSubscription(db, "ws-moving", "free");
@@ -1187,7 +1196,7 @@ describe("Ops commercial quota commands", () => {
 
   test("store faults on state, preview and publish return the generic 503", async () => {
     await withSystemTime(NOW, async () => {
-      const base = createMigratedTestD1();
+      const base = migratedDb();
       await seedActiveKey(base);
       let admissionReads = 0;
       let handlerFaults = 0;
