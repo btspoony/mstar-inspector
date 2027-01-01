@@ -175,7 +175,6 @@ function toEventLog(payload: ReviewJobPayload): WorkerEventLog {
   };
 }
 
-/** What the idempotency pre-check decides for one delivery. */
 type IdempotencyDecision = { hit: boolean; abandonedDelivery: boolean };
 
 /**

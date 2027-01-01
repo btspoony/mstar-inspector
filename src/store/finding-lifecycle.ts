@@ -374,17 +374,7 @@ export async function stagePublication(
     id: string;
     payload: PublicationPayload;
     nowMs: number;
-    /**
-     * The exact adoption token this host holds. A PRESENT fence whose owner or
-     * until differs belongs to a replacement host, so this INSERT is refused.
-     * An absent fence is the legacy/no-route case and stages as before.
-     */
     adoptionToken?: { owner: string; untilMs: number | null };
-    /**
-     * Manual reruns only: a prior `applied` row for the same scope/head/kind is
-     * superseded (same guarded shape as the `failed` transition) so Round N+1
-     * can stage. Absent/false keeps an applied row blocking every ordinary trigger.
-     */
     allowSupersedeApplied?: boolean;
   },
 ): Promise<PublicationRow | null> {
@@ -468,9 +458,6 @@ export async function stagePublication(
       }
       return owner !== input.adoptionToken.owner || untilMs !== input.adoptionToken.untilMs;
     };
-    // The partial active-key index admits many `superseded` rows beside one
-    // active row; the deterministic order keeps history from shadowing an
-    // active or blocking `failed` row on conflict lookup.
     const readKeyed = () =>
       db
         .prepare(
@@ -497,7 +484,6 @@ export async function stagePublication(
       // refused. Anything else is the unreadable-conflict fault it always was.
       throw new Error("finding-lifecycle: staging conflict but the existing row is unreadable");
     }
-    // Same-id replay returns the existing row as-is, whatever phase it reached.
     if (existing.id === input.id) return publicationRowOf(existing);
     const retryOrExisting = async (): Promise<PublicationRow | null> => {
       const retried = await insertStatement().run();
@@ -625,8 +611,6 @@ export async function stagePublication(
     // Superseded history never owns the key: retry the insert once (defensive
     // fallback) and return the deterministic owner if another row won.
     if (existing.phase === "superseded") return await retryOrExisting();
-    // Active phases (`prepared`/`sending`/`unknown`/`confirmed`/`applied`)
-    // keep immutable payload fencing: the existing row is returned unchanged.
     return publicationRowOf(existing);
   }
 
@@ -725,8 +709,6 @@ export type PublicationAbsenceEvidence = {
   bodySha256: string;
   observationId: string;
   observedMs: number;
-  /** The discovery claim this certificate was produced under. A certificate
-   *  from another epoch/generation is stale and can never authorize a send. */
   claimEpoch: number;
   actionGeneration: number;
   appId: string;
@@ -1170,9 +1152,6 @@ export async function recordPublicationAbsence(
   if (evidence.actionGeneration !== row.action_generation) return false;
   if (evidence.observedMs < (row.action_ms ?? 0) || evidence.observedMs > nowMs) return false;
   if (!absenceEvidenceMatchesRow(evidence, row)) return false;
-  // Quiescence is a durable fact recorded by the sender, never a caller's
-  // assertion at certification time (§3.2/§5 step 4). A row whose prior
-  // dispatch is unknown/possibly-sent can never be certified absent.
   const durable = publicationDispatchFact({
     phase: row.phase as PublicationRow["phase"],
     dispatchState: row.dispatch_state as PublicationDispatchState,
@@ -2073,7 +2052,6 @@ export async function retryLifecycleWork(
     publicationId?: string;
     associationId?: string;
     nowMs: number;
-    /** Required for a publication retry: the operator and the written reason. */
     operator?: { actor: string; reason: string };
   },
 ): Promise<boolean> {
@@ -2088,8 +2066,6 @@ export async function retryLifecycleWork(
   if (hasPublication) {
     const actor = input.operator?.actor.trim() ?? "";
     const reason = input.operator?.reason.trim() ?? "";
-    // No actor/reason, no reactivation: an unaudited operator reset would be
-    // indistinguishable from an automatic recovery claim.
     if (actor.length === 0 || reason.length === 0) return false;
     const publicationId = input.publicationId!;
     const current = await db
@@ -2133,8 +2109,6 @@ export async function retryLifecycleWork(
           RETURNING action_generation`,
       )
       .bind(reason, input.nowMs, input.nowMs, publicationId, ...scopeBinds, input.nowMs, current.action_generation);
-    // The audit is append-only and conditioned on THIS transition's stamp, so
-    // a concurrent claim writes neither the state nor a false audit row.
     const audit = db
       .prepare(
         `INSERT INTO review_publication_trigger_actions

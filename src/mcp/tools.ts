@@ -408,10 +408,6 @@ function isMergeClass(value: unknown): value is ReviewFinding["mergeClass"] {
   return typeof value === "string" && (MERGE_CLASSES as readonly string[]).includes(value);
 }
 
-/**
- * `review_findings.original_json` stores camelCase `OriginalFinding`, while
- * `buildAgentFixPrompt` consumes snake_case `ReviewFinding`; map explicitly.
- */
 function mapOriginalFinding(originalJson: string): ReviewFinding | null {
   let parsed: unknown;
   try {

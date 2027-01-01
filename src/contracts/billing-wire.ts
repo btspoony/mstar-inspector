@@ -1,10 +1,3 @@
-/**
- * Shared zod schemas for the three public billing wires: the inbound catalog
- * webhook, the inbound event intake and the signed browser handoff.
- *
- * Pure: no D1 handle, no route, no provider knowledge. zod lives only here on
- * the billing path; `./billing` stays zod-free for the SPA bundle.
- */
 import { z } from "zod";
 import {
   BILLING_EVENT_REJECTIONS,
@@ -34,7 +27,6 @@ const MAX_REASON_CHARS = 500;
 const idString = z
   .string()
   .refine((value) => value.trim().length > 0 && value.length <= MAX_ID_CHARS);
-/** Catalog ids keep the original raw 1..256 length rule without trimming. */
 const catalogIdString = z.string().min(1).max(MAX_ID_CHARS);
 const nonEmptyString = z.string().min(1);
 const reasonString = z
@@ -58,11 +50,6 @@ function moneyAtLeast(min: number) {
 
 const UTC_GENERATED_AT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/;
 
-/**
- * Accept only a valid UTC ISO-8601 timestamp ending in `Z`. Offsets and
- * calendar roll-overs such as `2026-02-30T00:00:00Z` are refused before the
- * value reaches `normalizeRfc3339`.
- */
 function normalizedUtcGeneratedAt(value: string): string | null {
   const match = UTC_GENERATED_AT.exec(value);
   if (match === null) return null;
@@ -96,8 +83,6 @@ const utcGeneratedAt = z.string().transform((value, ctx) => {
   }
   return normalized;
 });
-
-// Wire 1 — inbound catalog request and 200 response.
 
 const BillingCatalogPlanSchema = z
   .strictObject({
@@ -217,8 +202,6 @@ export function billingCatalogResponseBody(
   };
 }
 
-// Wire 2 — inbound canonical event envelope and receipt.
-
 const SubscriptionPeriodPayloadSchema = z
   .strictObject({
     subscriptionRef: idString,
@@ -325,12 +308,6 @@ const TopupRefundedPayloadSchema = z
     }),
   );
 
-/**
- * One schema per event type. Typed as a complete mapped record over the closed
- * vocabulary, so adding an event type without its payload schema is a compile
- * error. Each transform rebuilds the payload literal in the fixed key order
- * `payload_hash` stores.
- */
 const PAYLOAD_SCHEMAS: { [T in BillingEventType]: z.ZodType<BillingEventPayloads[T]> } = {
   "subscription.started": SubscriptionPeriodPayloadSchema,
   "subscription.renewed": SubscriptionPeriodPayloadSchema,
@@ -366,7 +343,6 @@ function envelopeBranch<T extends BillingEventType>(
   });
 }
 
-/** Base envelope fields, checked before the typed payload union runs. */
 const BillingEventBaseShape = z.strictObject({
   version: eventVersion,
   type: z.enum(BILLING_EVENT_TYPES),
@@ -433,10 +409,6 @@ const BillingEventTypedShape = z.discriminatedUnion("type", [
   }
 });
 
-/**
- * The base object runs first so a body with several envelope faults reports
- * the documented tier order even when its type has no matching union branch.
- */
 const BillingEventEnvelopeShape = BillingEventBaseShape.pipe(BillingEventTypedShape);
 
 export const BillingEventEnvelopeSchema: z.ZodType<BillingEventEnvelope> =
@@ -455,7 +427,6 @@ export const BillingEventReceiptSchema = z.discriminatedUnion("outcome", [
   z.strictObject({
     outcome: z.literal("rejected"),
     code: z.enum(BILLING_EVENT_REJECTIONS),
-    // The parser preserves an unknown key spelled "" as the field verbatim.
     field: z.string(),
   }),
   z.strictObject({ outcome: z.literal("refused") }),
@@ -491,8 +462,6 @@ export function bodyOf(outcome: BillingEventOutcome): BillingEventReceipt {
     case "deferred":
       return { outcome: "deferred", sequence: outcome.sequence, dueAt: outcome.dueAt };
     case "duplicate":
-      // The stored receipt's frozen position, so a sender can tell an exact
-      // replay from a reordering without re-reading the inbox.
       return { outcome: "duplicate", sequence: outcome.sequence };
     case "ignored_stale":
       return { outcome: "ignored_stale", sequence: outcome.sequence };
@@ -517,14 +486,12 @@ const MONEY_PAYLOAD_KEYS: Record<string, true> = {
 
 type RejectionIssue = { tier: number; code: BillingEventRejection; field: string };
 
-/** True when the raw input carries the payload as an object with this own key. */
 function payloadHasOwnKey(raw: unknown, key: string): boolean {
   if (typeof raw !== "object" || raw === null || !("payload" in raw)) return false;
   const payload: unknown = raw.payload;
   return typeof payload === "object" && payload !== null && Object.hasOwn(payload, key);
 }
 
-/** Map one zod issue to the public rejection tier, code and field. */
 function rejectionOfIssue(issue: z.core.$ZodIssue, raw: unknown): RejectionIssue {
   const path = issue.path;
   if (path.length === 0) {
@@ -543,7 +510,6 @@ function rejectionOfIssue(issue: z.core.$ZodIssue, raw: unknown): RejectionIssue
   if (head === "payload") {
     if (issue.code === "unrecognized_keys") {
       const key = issue.keys[0] ?? "payload";
-      // An unexpected key is a key-set fault, even when it is spelled like money.
       return { tier: 4, code: "payload", field: key };
     }
     if (path.length === 1) return { tier: 4, code: "payload", field: "payload" };
@@ -564,7 +530,6 @@ function rejectionOfIssue(issue: z.core.$ZodIssue, raw: unknown): RejectionIssue
   return { tier: 3, code: "envelope", field: key };
 }
 
-/** Tier-sorted rejection: a body with several faults reports the earliest one. */
 function rejectionOf(issues: readonly z.core.$ZodIssue[], raw: unknown): {
   code: BillingEventRejection;
   field: string;
@@ -580,18 +545,11 @@ function rejectionOf(issues: readonly z.core.$ZodIssue[], raw: unknown): {
 
 const encoder = new TextEncoder();
 
-/** Lowercase hex SHA-256 of the UTF-8 input (workerd + bun compatible). */
 async function sha256Hex(input: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(input));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/**
- * The canonical payload string. The type rides in the identity: the same
- * source event retyped is a conflict, not a duplicate. Payloads are rebuilt in
- * the schema transforms in a fixed key order and hold only scalars, so plain
- * `JSON.stringify` is deterministic.
- */
 function canonicalPayload(type: BillingEventType, payload: BillingEventPayload): string {
   return JSON.stringify([type, payload]);
 }
@@ -614,8 +572,6 @@ export async function parseBillingEvent(raw: unknown): Promise<BillingEventParse
   const payloadHash = await sha256Hex(canonicalPayload(event.type, event.payload));
   return { ok: true, event, payloadHash };
 }
-
-// Wire 3 — signed browser handoff.
 
 export const BillingHandoffPayloadSchema = z.union([
   z.strictObject({

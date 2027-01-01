@@ -127,7 +127,6 @@ function routeWorkflowEffective(locale: Locale, gate: RouteWorkflowConfig): stri
 function sweepFieldUnreadable(sweep: SweepConfig, field: SweepField): boolean {
   return sweep.degraded && (sweep.invalid.length === 0 || sweep.invalid.includes(field));
 }
-/** The operator's label for a stored tier; an unknown id stays untranslated. */
 function levelLabel(locale: Locale, level: string): string {
   if (level === "quick") return t(locale, "admin.runtime.reviewLevelQuick");
   if (level === "deep") return t(locale, "admin.runtime.reviewLevelDeep");

@@ -85,7 +85,6 @@ const TOP_LEVEL_KEYS: Readonly<Record<string, true>> = Object.fromEntries(
   [...OPENAI_COMPAT_KEYS, ...BEDROCK_COMPAT_KEYS, "whenThinking"].map((key) => [key, true]),
 );
 
-/** Whether a projected value can be serialized by models-synthesis and typed as ModelsProxyCompatValue. */
 function isCompatValue(value: unknown): value is ModelsProxyCompatValue {
   if (value === null || typeof value === "boolean" || typeof value === "string") return true;
   if (typeof value === "number") return Number.isFinite(value);
@@ -100,7 +99,6 @@ function isCompatValue(value: unknown): value is ModelsProxyCompatValue {
   return true;
 }
 
-/** Keep only allowlisted compat entries that models.yml's ApiCompatSchema accepts. */
 function projectCompat(source: unknown, allowedKeys: Readonly<Record<string, true>>): ModelsProxyCompat {
   const projected: Record<string, ModelsProxyCompatValue> = {};
   if (source === null || typeof source !== "object" || Array.isArray(source)) return projected;
@@ -120,7 +118,6 @@ function projectCompat(source: unknown, allowedKeys: Readonly<Record<string, tru
   return projected;
 }
 
-/** Resolve the real upstream model metadata, or undefined when it cannot be established. */
 function resolveUpstreamModel(
   alias: ModelsProxyAliasProvider,
   model: ModelsProxyAliasModel,

@@ -1388,7 +1388,6 @@ dashboardApp.get("/oauth/callback", async (c) => {
   return c.redirect(landing, 302);
 });
 
-/** The App USER authorization's landing; see `appUserOAuthCallback`. */
 dashboardApp.get("/oauth/app-callback", appUserOAuthCallback);
 
 dashboardApp.get("/logout", (c) => {
@@ -5385,7 +5384,6 @@ function parseQuickSetupCustom(
 
 const NON_CHAT_MODEL_PATTERN = /image|embed|audio|tts|whisper|moderation|realtime|search/i;
 
-/** First chat-capable model, falling back to the first listed model. */
 function pickQuickSetupDefaultModel(models: readonly string[]): string {
   return models.find((id) => !NON_CHAT_MODEL_PATTERN.test(id)) ?? models[0]!;
 }

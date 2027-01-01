@@ -1,27 +1,8 @@
 /**
- * Canonical public billing contract, version 1.
- *
- * The business runtime owns the commercial system of record. A
- * deployment-private adapter may translate provider events into this contract,
- * but only these generic, provider-free shapes cross the boundary: a versioned
- * envelope whose payload vocabulary is closed, and the catalog/lot/ledger
- * types every billing store shares.
- *
- * Pure: no D1 handle, no route, no provider knowledge. The zod wire schemas
- * and `parseBillingEvent` live in `./billing-wire` so this module stays
- * zod-free for SPA consumers.
- */
-
-/**
  * The version every NEW event is written with. It changes when a field's
  * MEANING changes, never for a new event type.
  */
 export const BILLING_EVENT_VERSION = 2;
-/**
- * The versions `parseBillingEvent` accepts. Version 1 is stored history: it
- * ordered one tenant's events as one stream, and only an exact replay of an
- * already-stored version-1 delivery may use it.
- */
 type BillingEventVersion = 1 | 2;
 
 /** Micro-Credits per Credit. The only commercial denomination is Credits. */
@@ -137,12 +118,6 @@ export type BillingEventPayloads = {
   "subscription.past_due": { subscriptionRef: string };
   "subscription.recovered": { subscriptionRef: string };
   "subscription.expired": { subscriptionRef: string };
-  /**
-   * `subscriptionRef` + `periodStart` name the exact paid period being
-   * refunded, so a refund that arrives for a subscription or a period the
-   * tenant has since moved past is recognised as stale instead of being
-   * applied to what replaced it.
-   */
   "subscription.refunded": {
     subscriptionRef: string;
     periodStart: string;
@@ -169,10 +144,6 @@ export type BillingEventPayloads = {
     quantity: number;
     amountCents: number;
   };
-  /**
-   * `amountCents` is the ORIGINAL purchase total, not the refunded amount;
-   * `cumulativeAmountCents` is the cumulative refunded total after this event.
-   */
   "credit.top_up_refunded": {
     purchaseRef: string;
     refundId: string;
@@ -217,15 +188,10 @@ export type BillingCatalogVersion = {
   id: string;
   planId: string;
   effectiveFrom: string;
-  /** NULL means pricing is not configured; 0 is a real free price. */
   priceCents: number | null;
-  /** NULL means no seat cap (unlimited members), not "not sold". */
   includedMembers: number | null;
-  /** The resolved App capability: Free is 0, NULL is genuinely uncapped. */
   appsPerWorkspace: number | null;
-  /** The shared-bot capability frozen with the terms, never a live setting. */
   sharedBotAllowed: boolean;
-  /** NULL together with `creditsUnlimited` is the legacy non-commercial state. */
   includedCreditMicros: number | null;
   creditsUnlimited: boolean;
   rpPerCredit: number;
@@ -240,7 +206,6 @@ export type CreditLot = {
   source: BillingLotSource;
   grantedMicros: number;
   remainingMicros: number;
-  /** NULL never expires; FEFO sorts non-expiring lots last. */
   expiresAt: string | null;
   sequence: number;
   catalogVersionId: string | null;

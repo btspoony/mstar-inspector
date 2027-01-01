@@ -621,9 +621,6 @@ export async function claimAttempt(
       WHERE p.attempt_key = ? AND p.observed = 'success') = 0
     AND ${provenPublication} = 0
   )`;
-  // The settlement's exclusive mint: a concluded Check is immutable BY THE
-  // INSERT, not by a caller's read, so a terminalization that lands between the
-  // two cannot be overwritten by a new generation.
   const noTerminal =
     input.noTerminal === true
       ? `

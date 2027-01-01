@@ -1,9 +1,9 @@
+import type { AdminDictionary } from "./en";
+
 /**
  * Admin console copy (Chinese) — typed against the English admin source of
  * truth so a missing or extra key is a compile error.
  */
-import type { AdminDictionary } from "./en";
-
 export const zhCNAdmin: AdminDictionary = {
   admin: {
     documentTitle: "Morning Star — 平台运营",

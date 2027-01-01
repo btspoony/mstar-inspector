@@ -37,13 +37,16 @@ function lookup(dict: LocaleMessages, key: DictionaryKey): string {
   return typeof node === "string" ? node : key;
 }
 
+/**
+ * Resolve a dictionary key to a string. A caller before initialization still
+ * resolves through the synchronous fallback seeded into the registry; the key
+ * is the last resort.
+ */
 export function t(
   locale: Locale,
   key: DictionaryKey,
   params?: Record<string, string | number>,
 ): string {
-  // A caller before initialization still resolves through the synchronous
-  // fallback seeded into the registry; the key is the last resort.
   const messages = dictionaries[locale];
   const template = messages === undefined ? key : lookup(messages, key);
   if (!params) return template;

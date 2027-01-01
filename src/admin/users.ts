@@ -2,7 +2,6 @@ import { NEWEST_GRANT_APPEND } from "../dashboard/operator-store";
 import type { DashboardD1 } from "../dashboard/users";
 import { batchCount, pageOffset, type AdminListQuery } from "./list-page";
 
-/** One `GET /_internal_admin/api/users` row as the statement returns it. */
 type AdminUserRow = {
   login: string;
   createdAt: string;

@@ -661,7 +661,6 @@ export async function mintInstallationJwt(githubAppId: number, decryptedPem: str
   return mintAppJwt(githubAppId, decryptedPem);
 }
 
-/** One repository of a user-authorized installation, with the user's admin bit. */
 type UserInstallationRepository = {
   repo_id: number;
   owner: string;

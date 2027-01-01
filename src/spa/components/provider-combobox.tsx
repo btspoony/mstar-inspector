@@ -46,7 +46,6 @@ export function groupCatalogProviders(providers: readonly CatalogProvider[]): {
  */
 export const PROVIDER_LIST_CAP = 50;
 
-/** Cap the ordered groups (common first) at {@link PROVIDER_LIST_CAP}. */
 function cappedCatalogGroups(groups: {
   common: CatalogProvider[];
   catalog: CatalogProvider[];

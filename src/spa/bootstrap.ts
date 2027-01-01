@@ -37,7 +37,6 @@ function renderBootstrapFailure(root: HTMLElement | null, locale: Locale): void 
   mount.append(face);
 }
 
-/** The active-locale load the entry performs before the first render. */
 type LocaleLoader = (locale: Locale, surface: LocaleSurface) => Promise<void>;
 
 /**

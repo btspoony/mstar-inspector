@@ -1075,7 +1075,6 @@ function verdictSummary(
     const coverage = raw.length <= budget ? raw : raw.slice(0, budget).trimEnd();
     return `${facts}${coverage}${sentence}`;
   }
-  // Priority order: facts + executorLine > seatLine > confidenceNote.
   const head = facts.endsWith(".") ? facts.slice(0, -1) : facts;
   const fixedBudget = Math.max(0, SUMMARY_MAX_CHARS - head.length - 1 - sentence.length);
   const coverage = raw.length <= fixedBudget ? raw : raw.slice(0, fixedBudget).trimEnd();

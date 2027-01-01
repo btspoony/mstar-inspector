@@ -58,7 +58,6 @@ const ADR_ROOT = join(".agents", "adr");
 // root file) from `localhost:8787` (a host and a port).
 const NAME_LINE = /(?<![\w./@-])([\w.@-]+(?:[./][\w.@-]+)*):(\d+(?:[-–,]\d+)*)/g;
 
-/** A name is file-like when its last segment looks like a file name. */
 function looksLikeFile(name: string): boolean {
   const last = name.split("/").pop() ?? name;
   // A dotted segment is a file whatever its case; otherwise an uppercase
@@ -80,7 +79,6 @@ function resolveInTree(root: string, path: string): string | null {
   return rel === "" || rel.startsWith("..") || isAbsolute(rel) ? null : target;
 }
 
-/** Whether a cited path stays inside the checkout it is resolved against. */
 function escapesCheckout(root: string, path: string): boolean {
   return resolveInTree(root, path) === null;
 }
@@ -160,7 +158,6 @@ const SPEC_PREFIX = "docs/specs/";
 
 interface Failure {
   adr: string;
-  /** Markdown line of the ADR; absent for a whole-file or whole-tree failure. */
   line?: number;
   anchor: string;
 }
@@ -240,7 +237,6 @@ function headings(lines: string[]): string[] {
   return found;
 }
 
-/** Line count of a referenced file, or `null` when it does not exist. */
 function lineCount(root: string, path: string): number | null {
   const lines = readLines(join(root, path));
   return lines === null ? null : lines.length;
@@ -367,7 +363,6 @@ function checkSupersessionPairs(edges: SupersessionEdge[], failures: Failure[]):
   }
 }
 
-/** D1 tables ever created by migrations and absent from the final live set. */
 function droppedTableNames(root: string): Set<string> {
   const dir = join(root, "migrations");
   let entries: string[];

@@ -658,12 +658,6 @@ function admissionStatement(db: D1Like, event: BillingEventEnvelope): D1Statemen
   );
 }
 
-/**
- * The receipt for a delivery the ordering read judged stale. The insert can
- * still lose its free slot to a concurrent delivery, so a zero-change insert is
- * re-classified from stored evidence instead of being acknowledged as stale: a
- * sender is never told that an event it did not record was accepted.
- */
 async function recordStaleReceipt(
   db: D1Like,
   event: BillingEventEnvelope,
@@ -889,11 +883,6 @@ type DeferredPeriod = { kind: "deferred"; catalogVersionId: string };
  */
 class TransitionRefused extends Error {}
 
-/**
- * A full refund of a period that has not started yet. The statements record
- * the refund and close the matching deferral; the live period and its
- * allowance are untouched, because they belong to a different sale.
- */
 type DeferredPeriodRefund = { kind: "deferredRefund"; statements: D1StatementLike[] };
 
 /**
@@ -994,10 +983,6 @@ function deferredPeriodRefundStatements(
       id: `period-refund-fence:${refundId}`,
       workspaceId: event.workspaceId,
       nowIso,
-      // Two facts must still hold at the write clock: a deferral of this period
-      // is open, so the sale is still a promise, and the period is NOT the live
-      // one. A sibling deferral may keep this open after activation applied
-      // another, so the live check is what routes that case to the live refund.
       conditionSql: `NOT (${OPEN_DEFERRAL_SQL}) OR ${LIVE_PERIOD_SQL}`,
       binds: [event.workspaceId, periodStart, subscriptionRef],
     }),
@@ -1018,8 +1003,6 @@ function deferredPeriodRefundStatements(
       cumulativeAmountCents,
       nowIso,
     ),
-    // Every open deferral of this period is closed at once: a period given back
-    // cannot activate under any of the deliveries that announced it.
     stmt(
       db,
       `UPDATE billing_deferred_events
@@ -1082,16 +1065,11 @@ async function subscriptionTransitionStatements(
           ? null
           : Date.parse(subscription.current_period_start);
 
-      // A period that was fully refunded before it started is given back: a
-      // re-announcement of it may not create the allowance the refund removed.
       const refundedPeriod = await db
         .prepare(`SELECT CASE WHEN ${periodRefundedSql("?1", "?2", "?3")} THEN 1 ELSE 0 END AS refunded`)
         .bind(event.workspaceId, subscriptionRef, periodStart)
         .first<{ refunded: number }>();
       if ((refundedPeriod?.refunded ?? 0) === 1) return "ignored_stale";
-      // An event for a period the tenant has already moved past changes no
-      // subscription state and has no financial effect, even at a higher
-      // sequence: a late delivery must not rewind the live period.
       const olderPeriod = storedStartMs !== null && startMs < storedStartMs;
       if (olderPeriod) return "ignored_stale";
       // A period that has not started yet is DEFERRED, not dropped: acting now
@@ -1316,12 +1294,6 @@ async function subscriptionTransitionStatements(
       if (recordedCents !== null && cumulativeAmountCents <= recordedCents) {
         return "ignored_stale";
       }
-      // A refund must name the period in force on the subscription in force.
-      // Anything else — a replaced subscription, or the previous period of the
-      // same subscription after a renewal — describes money that no longer
-      // belongs to the live period. Except for one case: a period accepted but
-      // not yet started is a real sale this refund gives back, and it must not
-      // be lost — nor may the given-back period ever activate.
       if (subscriptionRef !== activeRef || periodStart !== subscription?.current_period_start) {
         if (
           kind === "full" &&
@@ -1335,13 +1307,8 @@ async function subscriptionTransitionStatements(
         return "ignored_stale";
       }
       const refundedBefore = subscription?.refunded_cents ?? 0;
-      // The cumulative amount is the state, so an earlier cumulative that
-      // arrives after a later one is already accounted for: no second
-      // revocation, and no refusal of a legitimate out-of-order delivery.
       const deltaCents = cumulativeAmountCents - refundedBefore;
       if (kind === "partial" && deltaCents <= 0) return "ignored_stale";
-      // A full refund that claims less than what is already recorded describes
-      // a superseded cumulative, not a state this event can reach.
       if (kind === "full" && cumulativeAmountCents < refundedBefore) return "ignored_stale";
 
       // The period check above is a preparation read. A renewal — including
@@ -1517,9 +1484,6 @@ async function subscriptionTransitionStatements(
 
     case "credit.top_up_purchased": {
       const { purchaseRef, packId, packVersionId, quantity, amountCents } = event.payload;
-      // A distinct delivery reusing a purchaseRef is a conflicting sale, not a
-      // second grant. The fence aborts the batch when a concurrent writer
-      // recorded this purchase between the pre-read and the write.
       statements.push(
         ledgerFence(db, {
           id: `topup-purchase-precedent:${deliveryFrame(event)}`,
@@ -1787,7 +1751,6 @@ export async function applyBillingEvent(
   const event = parsed.event;
   const local = input.localSource !== undefined;
   if (local && event.source !== input.localSource) {
-    // A local writer may only mint the source it owns.
     return { kind: "rejected", code: "source", field: "source" };
   }
   if (input.allowedSource !== undefined && event.source !== input.allowedSource) {
@@ -1807,9 +1770,6 @@ export async function applyBillingEvent(
     .first<{ payload_hash: string; sequence: number }>();
   if (existing !== null) {
     if (existing.payload_hash !== parsed.payloadHash) return { kind: "conflict" };
-    // A recorded period refund changed no subscription fact and wrote no
-    // projection, so its replay has nothing to repair: it is a receipt read,
-    // not a write.
     const periodRefundReplay =
       event.type === "subscription.refunded" &&
       (await db
@@ -1825,9 +1785,6 @@ export async function applyBillingEvent(
     return { kind: "duplicate", sequence: existing.sequence };
   }
 
-  // Version 1 ordered one tenant's events as one stream. Only its stored
-  // replays may still speak it; a new delivery under it would be renumbered by
-  // the source partition, so it is refused before any row exists.
   if (event.version === 1) return { kind: "rejected", code: "version", field: "version" };
 
   if (!(await workspaceExists(db, event.workspaceId))) {
@@ -1835,8 +1792,6 @@ export async function applyBillingEvent(
   }
 
   if (!local) {
-    // The ordering decision is scoped to this delivery's own source stream: a
-    // position in another stream neither blocks nor stales it.
     const order = await db
       .prepare(
         `SELECT COALESCE(MAX(sequence), 0) AS max_seq,
@@ -1847,17 +1802,12 @@ export async function applyBillingEvent(
       .bind(event.workspaceId, event.source, event.sequence)
       .first<{ max_seq: number; occupied: number | null }>();
     if (event.sequence <= (order?.max_seq ?? 0)) {
-      // A free lower slot is recorded once as stale and changes nothing; an
-      // occupied one already belongs to another delivery, so it is a retryable
-      // conflict rather than a second receipt for the same position.
       if (order?.occupied) return { kind: "conflict" };
       return recordStaleReceipt(db, event, parsed.payloadHash, nowIso);
     }
   }
 
   if (event.type === "credit.top_up_purchased") {
-    // A distinct delivery for an already-recorded purchaseRef conflicts before
-    // any preparation; the exact same-sourceEventId replay above is a duplicate.
     const recorded = await db
       .prepare(
         `SELECT 1 AS found FROM billing_topup_purchases WHERE workspace_id = ?1 AND purchase_ref = ?2`,
@@ -1926,12 +1876,6 @@ export async function applyBillingEvent(
       effect = transition.statements;
     }
 
-    // The ordering decision is fenced at the write: the receipt lands only
-    // while no event at or past this sequence exists in this source stream, and
-    // the guard aborts the batch when a concurrent writer took that ordering. A
-    // local event's position comes from the allocation statement in this same
-    // batch, so the guard rolls the allocation back too. Nothing below can
-    // commit an effect without its receipt.
     const openingPosition =
       input.localSource === undefined
         ? null
@@ -1976,10 +1920,6 @@ export async function applyBillingEvent(
       await db.batch(prepared.statements);
       break;
     } catch (err) {
-      // The period-refund fence proves the deferral was still open, so a refusal
-      // means activation committed first. Re-preparing reads the now-live period
-      // and takes the ordinary live-refund branch; the aborted batch left
-      // nothing behind, so the second attempt cannot duplicate an effect.
       const refundPayload =
         prepared.periodRefund && event.type === "subscription.refunded" ? event.payload : null;
       if (
@@ -2019,15 +1959,9 @@ export async function applyBillingEvent(
           return recordStaleReceipt(db, event, parsed.payloadHash, nowIso);
         }
       }
-      // Only the exact persisted identity with the same payload hash is a
-      // duplicate. A lost ordering or slot is a recoverable conflict, so the
-      // sender retries instead of being told a dropped event succeeded.
       const raced = await classifyInboxRace(db, event, parsed.payloadHash, local);
       if (raced !== null) return raced;
       if (event.type === "credit.top_up_purchased") {
-        // The purchase fence aborted this batch because a concurrent delivery
-        // recorded the same purchaseRef first: the loser is a conflict, not a
-        // retryable storage fault, and writes no receipt.
         const recorded = await db
           .prepare(
             `SELECT 1 AS found FROM billing_topup_purchases WHERE workspace_id = ?1 AND purchase_ref = ?2`,
@@ -2451,9 +2385,6 @@ export async function applyDueBillingEvents(
       return "stillDeferred";
     }
 
-    // A transition that no longer belongs to the live period wrote nothing;
-    // the deferral is moot, so it is closed as superseded — never as applied,
-    // because `applied_at` is the evidence a later deferral is judged by.
     if (transition === "ignored_stale") {
       const marked = await stmt(
         db,
@@ -2498,8 +2429,6 @@ export async function applyDueBillingEvents(
         .bind(row.source, row.source_event_id)
         .first<{ applied_at: string | null; superseded_at: string | null }>();
       if (state?.applied_at != null || state?.superseded_at != null) return "none";
-      // The fence fired because the tenant moved on inside this batch's window:
-      // close the deferral as superseded instead of retrying a moot decision.
       const moved = await db
         .prepare(`SELECT CASE WHEN ${SUPERSEDED_SQL} THEN 1 ELSE 0 END AS moved`)
         .bind(

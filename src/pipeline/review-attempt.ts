@@ -2280,7 +2280,6 @@ type BuiltinProxyProvider =
   | { id: string; api: string; models: Array<{ id: string; api: string }> }
   | { id: string; wideScope: true; modelIds: string[] };
 
-/** Describe a bundled omp provider block for proxy-mode models.yml. */
 function builtinProxyProvider(
   runtimeId: string,
   usable: ReadonlyArray<{ api: string; baseUrl: string; models: readonly string[] }>,
@@ -3429,7 +3428,6 @@ function pause(ms: number): Promise<void> {
   return promise;
 }
 
-/** What the paid step hands on; a recovered result also reports what it omitted. */
 type PaidRun = {
   stdout: string;
   stderr: string;
@@ -4093,7 +4091,6 @@ export type RunReviewAttemptInput = {
   runnerAnchor: RunnerBudgetAnchor;
   progress: ReviewAttemptProgress;
   attemptId: string;
-  /** The small control fields persisted with the admission. */
   summary?: ReviewExecutionSummary;
   /** The stored artifact's exact identity: the runner validates it end to end. */
   artifact?: ArtifactRef;

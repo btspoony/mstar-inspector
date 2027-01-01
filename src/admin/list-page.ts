@@ -4,7 +4,6 @@
  * its rows. Validation lives here so the four routes cannot drift.
  */
 
-/** Rows per page when the request names no `limit`. */
 const ADMIN_LIST_LIMIT_DEFAULT = 50;
 
 /** The largest page a caller may request; a bigger `limit` is clamped here. */
@@ -20,7 +19,6 @@ type AdminListParse =
   | { ok: true; query: AdminListQuery }
   | { ok: false; error: string };
 
-/** The `pagination` envelope every list response carries. */
 type AdminPagination = {
   page: number;
   limit: number;

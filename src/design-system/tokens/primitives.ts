@@ -135,7 +135,6 @@ const invariant = {
   "breakpoint-xl": "1280px",
 } as const;
 
-/** Every palette step the source declares: the survivors, plus any transitional step. */
 type PrimitiveColorStep = SurvivorStep | TransitionalStep;
 export type PrimitiveName = PrimitiveColorStep | keyof typeof invariant;
 export type PrimitiveTokens = Readonly<Record<PrimitiveName, string>>;

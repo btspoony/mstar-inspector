@@ -205,7 +205,6 @@ function byteLength(text: string): number {
   return encoder.encode(text).byteLength;
 }
 
-/** The closed `data.result` vocabulary for one marked run. */
 function markedResult(run: MarkedRun): string {
   if (run.kind === "ran") return run.exitCode === 124 ? "timeout_kill" : "ran";
   return run.kind.replace("-", "_");

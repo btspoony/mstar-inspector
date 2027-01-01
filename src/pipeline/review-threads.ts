@@ -633,7 +633,6 @@ async function fetchPrReviews(
 }
 
 
-/** Association lease duration (spec §7.7 step-8 parity: 120s, epoch-fenced). */
 const ASSOCIATION_LEASE_MS = 120_000;
 
 type AssociationRow = {

@@ -126,7 +126,6 @@ export type CollectResult = {
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 
-/** Upper bound for artifact-derived values interpolated into the public release body. */
 const EVIDENCE_VALUE_MAX_LENGTH = 256;
 
 /**

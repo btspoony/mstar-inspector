@@ -1534,7 +1534,6 @@ const SHARED_APP_LIST_SQL = `
    WHERE b.scope = 'shared' AND b.deleted_at IS NULL
    ORDER BY name, b.id`;
 
-/** Create the github_apps / github_app_installations store over one D1 handle. */
 /**
  * The acting-user and App-claimability predicates the callback's target writes
  * carry: a demotion or an App that stopped being reachable between the

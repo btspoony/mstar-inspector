@@ -69,7 +69,6 @@ function parseRate(raw: string): { bps: number } | { problem: "precision" | "dom
   return isByokRateBps(bps) ? { bps } : { problem: "domain" };
 }
 
-/** Basis points back to the decimal the operator reads and types. */
 function decimalRate(bps: number): string {
   const fraction = String(bps % 10_000).padStart(4, "0").replace(/0+$/, "");
   return fraction.length === 0 ? String(Math.floor(bps / 10_000)) : `${Math.floor(bps / 10_000)}.${fraction}`;

@@ -6,7 +6,6 @@ export const DURATION_REPORT_WINDOW_DAYS = 30;
 
 const DAY_MS = 86_400_000;
 
-/** One attempt's four durable boundaries, any of which may be missing. */
 type DurationInterval = {
   enqueuedMs: number | null;
   admittedMs: number;

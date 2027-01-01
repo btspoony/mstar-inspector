@@ -18,10 +18,8 @@ export const TOKEN_USAGE_PATH = "/workspace/review-token-usage.json";
  */
 export const TOKEN_USAGE_MAX_BYTES = 64 * 1024;
 
-/** Bound on the bucket list — a run fans out to a handful of provider/model pairs. */
 const TOKEN_USAGE_MAX_BUCKETS = 64;
 
-/** Bound on the provider/model labels the document may carry. */
 const TOKEN_USAGE_NAME_MAX_CHARS = 128;
 
 /** One (provider, model)'s consumption for the run — counts are non-negative safe integers. */
