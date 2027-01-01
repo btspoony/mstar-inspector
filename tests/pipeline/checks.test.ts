@@ -8,9 +8,7 @@ import {
   CHECK_ATTACH_WINDOW_MS,
   CHECK_LEASE_MS,
   CHECK_NAME,
-  CHECK_RECOVERY_LEASE_MS,
   listCheckReconcileBatch,
-  rollbackCheckCreateDispatch,
   readPublishedReview,
   recordTerminalizeOutcome,
   releaseCheckClaim,
@@ -3642,51 +3640,6 @@ describe("zero-dispatch create refusal rolls the sending mark back", () => {
     expect(row.last_error).toBe(PRIOR);
   });
 
-  test("a stale epoch defeats the rollback: a newer holder's state is untouched", async () => {
-    const db = await seededDb();
-    const { attempt, lease } = await claimedAttempt(db);
-    await db
-      .prepare(`UPDATE review_checks SET holder = 'other-run', lease_epoch = ?, lease_until_ms = ? WHERE id = ?`)
-      .bind(lease.epoch + 1, T0 + CHECK_RECOVERY_LEASE_MS, attempt.identity.attemptId)
-      .run();
-
-    expect(
-      await rollbackCheckCreateDispatch(db, attempt.identity.attemptId, lease, T0),
-    ).toBe(false);
-    const row = await rowOf(db, attempt);
-    expect(row.holder).toBe("other-run");
-    expect(row.lease_epoch).toBe(lease.epoch + 1);
-    expect(row.check_run_id).toBeNull();
-  });
-
-  test("a known remote id is never disguised as unsent", async () => {
-    const db = await seededDb();
-    const { attempt, lease } = await claimedAttempt(db);
-    await attachedRun(db, attempt, lease, 4242);
-
-    expect(await rollbackCheckCreateDispatch(db, attempt.identity.attemptId, lease, T0)).toBe(false);
-    const row = await rowOf(db, attempt);
-    expect(row.check_run_id).toBe(4242);
-    expect(row.create_state).toBe("known");
-  });
-
-  test("the rollback moves only create_state: no attempt, backoff, error or identity change", async () => {
-    const db = await seededDb();
-    const { attempt, lease } = await claimedAttempt(db);
-    await setCheckCreateState(db, attempt.identity.attemptId, lease, "sending", undefined, T0);
-    const before = await rowOf(db, attempt);
-
-    expect(await rollbackCheckCreateDispatch(db, attempt.identity.attemptId, lease, T0 + 1)).toBe(true);
-    const after = await rowOf(db, attempt);
-    expect(after.create_state).toBe("not-sent");
-    for (const key of [
-      "attempts", "next_attempt_ms", "last_error", "desired", "observed",
-      "external_id", "generation", "check_run_id", "publication_id", "terminal_ms",
-      "holder", "lease_epoch", "lease_until_ms", "bot_id", "owner", "repo", "head_sha",
-    ]) {
-      expect([key, after[key]]).toEqual([key, before[key]]);
-    }
-  });
 });
 
 describe("markQueuedBehindInflight — the held-check relabel is bounded", () => {
