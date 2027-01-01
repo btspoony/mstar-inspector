@@ -589,7 +589,7 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
     }
   });
 
-  test("p1 row hierarchy: line 1 #N + title + inline pills, line 2 muted repo · sha7 · @author · time", () => {
+  test("p1 row hierarchy: line 1 #N + title + inline pills, line 2 muted repo · sha7 · @author, time in Updated column", () => {
     const withAuthor = { ...BLOCKED, head_sha: "a4c9f12abcd", author_login: "dana" };
     const mergedAuthored = { ...MERGED_NEEDS_FIXES, author_login: "mika", head_sha: "deadbeef123" };
     const markup = renderToStaticMarkup(
@@ -618,7 +618,8 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
         }
         if (item.author_login) expect(line2.textContent).toContain(`@${item.author_login}`);
         else expect(line2.textContent).not.toContain("@");
-        expect(line2.querySelector('[data-slot="queue-zone-time"]')).not.toBeNull();
+        expect(line2.querySelector('[data-slot="queue-zone-time"]')).toBeNull();
+        expect(rowEl.querySelector('[data-slot="queue-zone-time"]')).not.toBeNull();
       }
       expect(container.querySelector(`[data-row-key="${rowKey(LIVE)}"] [data-slot="queue-reverify"]`)?.textContent)
         .toBe(t("en", "pullRequests.reverifyBadge"));
@@ -694,8 +695,13 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       const verdict = rowEl(BLOCKED).querySelector('[data-slot="queue-verdict"]') as HTMLElement;
       const round = rowEl(BLOCKED).querySelector('[data-slot="queue-round"]') as HTMLElement;
       expect(verdict.textContent).toBe("Blocked");
-      expect(verdict.className).toContain("rounded-(--radius-pill)");
-      expect(verdict.className).toContain("border-(--tone-danger-border)");
+      expect(verdict.className).not.toContain("rounded-(--radius-pill)");
+      expect(verdict.className).not.toContain("border-(--tone-danger-border)");
+      const verdictBadge = verdict.querySelector('[data-slot="status-badge"]') as HTMLElement;
+      expect(verdictBadge).not.toBeNull();
+      expect(verdictBadge.getAttribute("data-strength")).toBe("bare");
+      expect(verdictBadge.getAttribute("data-tone")).toBe("danger");
+      expect(verdictBadge.className).toContain("text-(--tone-danger-fg)");
       expect(round.textContent).toBe("R3");
       expect(round.className).toContain("rounded-(--radius-pill)");
       expect(round.className).toContain("border-(--border-default)");
@@ -1003,7 +1009,8 @@ describe("AC-4 PR Queue hero polish", () => {
         expect(zoneEl.className).toContain("min-w-0");
       }
       expect(rowEl.querySelectorAll(".truncate")).toHaveLength(0);
-      expect(rowEl.className).toContain("flex-wrap");
+      expect(rowEl.className).toContain("grid-cols-[minmax(0,1.38fr)_minmax(210px,1fr)_52px_48px_72px]");
+      expect(rowEl.className).toContain("mobile:grid-cols-[minmax(0,1fr)_auto]");
       expect(rowEl.querySelector('[data-slot="queue-zone-summary"]')?.className).toContain("flex-wrap");
       expect(rowEl.querySelector('[data-slot="queue-line-1"]')?.className).toContain("flex-wrap");
       const titleButton = rowEl.querySelector('[data-slot="queue-line-1"] button') as HTMLButtonElement;

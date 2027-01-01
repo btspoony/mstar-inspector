@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, Search } from "lucide-react";
 import { t } from "../../i18n";
-import type { Locale } from "../../i18n";
-import { Button, Input, Skeleton, cn } from "@design-system";
+import type { DictionaryKey, Locale } from "../../i18n";
+import { Button, Input, Skeleton, StatusBadge, cn } from "@design-system";
 import { EmptyState } from "./state/EmptyState";
 import { SearchableCombobox } from "./SearchableCombobox";
 import { formatRelativeTime } from "../relative-time";
 import { ReviewingBadge } from "../pages/ReviewingBadge";
 import { isShortcutSuppressed } from "../shortcuts";
-import { verdictTone } from "../pages/pullRequestDetailModel";
+import { verdictTone, type ActivityTone } from "../pages/pullRequestDetailModel";
 import { insightsRepoOptions, type PullRequestRow } from "../pages/data";
 import { clearQueueView, patchQueueView, readQueueView } from "../pages/pr-queue-state";
 
@@ -84,18 +84,37 @@ function isButtonTarget(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest("button, a") !== null;
 }
 
-function verdictBadgeClass(verdict: string): string {
-  const tone = verdictTone(verdict);
-  if (tone === "success") {
-    return cn(BG_PILL_BASE, "border-(--tone-success-border) bg-(--tone-success-bg) text-(--tone-success-fg)");
+function verdictToneClass(tone: ActivityTone): string {
+  switch (tone) {
+    case "success":
+      return "text-(--tone-success-fg)";
+    case "danger":
+      return "text-(--tone-danger-fg)";
+    case "warn":
+      return "text-(--tone-warn-fg)";
+    default:
+      return "text-(--text-secondary)";
   }
-  if (tone === "danger") {
-    return cn(BG_PILL_BASE, "border-(--tone-danger-border) bg-(--tone-danger-bg) text-(--tone-danger-fg)");
+}
+
+function consequenceKey(verdict: string): DictionaryKey {
+  switch (verdict.trim().toLowerCase()) {
+    case "blocked":
+      return "pullRequests.consequenceBlocked";
+    case "incomplete":
+      return "pullRequests.consequenceIncomplete";
+    case "needs fixes":
+    case "needs-fixes":
+    case "request_changes":
+    case "fix prompt":
+      return "pullRequests.consequenceNeedsFixes";
+    case "ship it":
+    case "approve":
+    case "pass":
+      return "pullRequests.consequencePassed";
+    default:
+      return "pullRequests.consequencePending";
   }
-  if (tone === "warn") {
-    return cn(BG_PILL_BASE, "border-(--tone-warn-border) bg-(--tone-warn-bg) text-(--tone-warn-fg)");
-  }
-  return NEUTRAL_BG_PILL;
 }
 
 function verdictLabel(locale: Locale, verdict: string): string {
@@ -426,6 +445,23 @@ export function PrQueueStream({
                 aria-label={groupLabel}
                 className="flex min-w-0 flex-col overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)"
               >
+                <div
+                  data-slot="queue-column-header"
+                  role="row"
+                  className="grid min-w-0 grid-cols-[minmax(0,1.38fr)_minmax(210px,1fr)_52px_48px_72px] items-center gap-x-4 border-b border-(--border-subtle) bg-(--surface-raised) px-3.5 py-2 text-xs font-medium whitespace-nowrap text-(--text-muted) mobile:hidden"
+                >
+                  <span role="columnheader">{t(locale, "pullRequests.columnPr")}</span>
+                  <span role="columnheader">{t(locale, "pullRequests.columnVerdict")}</span>
+                  <span role="columnheader" className="text-right">
+                    {t(locale, "pullRequests.columnRound")}
+                  </span>
+                  <span role="columnheader" className="text-right">
+                    {t(locale, "pullRequests.columnScore")}
+                  </span>
+                  <span role="columnheader" className="text-right">
+                    {t(locale, "pullRequests.columnUpdated")}
+                  </span>
+                </div>
                 <div role="rowgroup" aria-label={groupLabel} className="flex min-w-0 flex-col">
                   {group.rows.map((row) => {
                     const key = rowKey(row);
@@ -433,6 +469,7 @@ export function PrQueueStream({
                     const isLive = row.state === "open" && row.reviewing.state === "live";
                     const isUnknown = row.reviewing.state === "unknown";
                     const verdict = row.latest_review?.verdict ?? "";
+                    const tone = verdictTone(verdict);
                     const round = row.latest_review?.round ?? null;
                     const score = row.latest_review?.score;
                     const hasScore = typeof score === "number" && Number.isFinite(score);
@@ -506,13 +543,16 @@ export function PrQueueStream({
                           onOpen(row);
                         }}
                         className={cn(
-                          "flex min-w-0 cursor-pointer flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-(--border-subtle) px-3.5 py-2.5 transition-colors duration-(--duration-fast) ease-(--ease-in-out) last:border-b-0 hover:bg-(--surface-raised) mobile:flex-col mobile:items-stretch mobile:gap-y-1.5",
+                          "grid min-w-0 cursor-pointer grid-cols-[minmax(0,1.38fr)_minmax(210px,1fr)_52px_48px_72px] items-center gap-x-4 gap-y-2 border-b border-(--border-subtle) px-3.5 py-2.5 transition-colors duration-(--duration-fast) ease-(--ease-in-out) last:border-b-0 hover:bg-(--surface-raised) mobile:min-h-11 mobile:grid-cols-[minmax(0,1fr)_auto] mobile:items-start mobile:gap-x-2 mobile:gap-y-1",
                           // orbit-row's ::before hairline would override the ticket-notch top cut.
                           // The transparent 1px border keeps the active row height equal to orbit-row's.
                           isActive ? "orbit-ticket-notch border border-transparent bg-(--surface-raised)" : "orbit-row",
                         )}
                       >
-                        <div data-slot="queue-zone-pr" className="flex min-w-0 flex-1 flex-col mobile:flex-none">
+                        <div
+                          data-slot="queue-zone-pr"
+                          className="flex min-w-0 flex-col mobile:col-start-1 mobile:row-start-1"
+                        >
                           <div
                             data-slot="queue-line-1"
                             className="flex min-w-0 flex-wrap items-center gap-1.5"
@@ -586,53 +626,29 @@ export function PrQueueStream({
                                 <span className="break-all">{`@${author}`}</span>
                               </>
                             ) : null}
-                            {metaSeparator}
-                            <span
-                              data-slot="queue-zone-time"
-                              title={row.last_seen_at}
-                              className="min-w-0 tabular-nums"
-                            >
-                              {formatRelativeTime(row.last_seen_at, locale)}
-                            </span>
                           </div>
                         </div>
-                        <div className="flex min-w-0 flex-wrap items-center gap-2 mobile:w-full mobile:justify-between">
-                          <div
-                            data-slot="queue-zone-summary"
-                            className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs"
+                        <div
+                          data-slot="queue-zone-summary"
+                          className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs mobile:col-span-2 mobile:row-start-2"
+                        >
+                          <span
+                            data-slot="queue-verdict"
+                            data-tone={tone}
+                            className={cn("inline-flex min-w-0 items-center", verdictToneClass(tone))}
                           >
-                            {hasScore && scorePill !== null ? (
-                              <span
-                                data-slot="queue-score"
-                                data-tone={scorePill.tone}
-                                title={t(locale, "pullRequests.scoreLabel")}
-                                className={scorePill.className}
-                              >
-                                {score}
-                              </span>
-                            ) : null}
+                            <StatusBadge tone={tone}>{verdictLabel(locale, verdict)}</StatusBadge>
+                          </span>
+                          {row.failure_count > 0 ? (
                             <span
-                              data-slot="queue-verdict"
-                              className={verdictBadgeClass(verdict)}
+                              data-slot="queue-failures"
+                              title={t(locale, "pullRequests.columnFailures")}
+                              className={cn(BG_PILL_BASE, "border-(--tone-danger-border) bg-(--tone-danger-bg) font-mono tabular-nums text-(--tone-danger-fg)")}
                             >
-                              {verdictLabel(locale, verdict)}
+                              {t(locale, "pullRequests.failureCountBadge", { count: row.failure_count })}
                             </span>
-                            {round !== null ? (
-                              <span data-slot="queue-round" className={`${NEUTRAL_BG_PILL} font-mono tabular-nums`}>
-                                {`R${round}`}
-                              </span>
-                            ) : null}
-                            {row.failure_count > 0 ? (
-                              <span
-                                data-slot="queue-failures"
-                                title={t(locale, "pullRequests.columnFailures")}
-                                className={cn(BG_PILL_BASE, "border-(--tone-danger-border) bg-(--tone-danger-bg) font-mono tabular-nums text-(--tone-danger-fg)")}
-                              >
-                                {t(locale, "pullRequests.failureCountBadge", { count: row.failure_count })}
-                              </span>
-                            ) : null}
-                          </div>
-                          <div data-slot="queue-zone-severity" className="flex min-w-0 items-center">
+                          ) : null}
+                          <span data-slot="queue-zone-severity" className="flex min-w-0 items-center">
                             {severityParts.length > 0 ? (
                               <span
                                 data-slot="queue-severity"
@@ -651,7 +667,45 @@ export function PrQueueStream({
                                 ))}
                               </span>
                             ) : null}
-                          </div>
+                          </span>
+                          <span
+                            data-slot="queue-signal"
+                            className="line-clamp-1 w-full min-w-0 text-(--text-secondary) mobile:line-clamp-none mobile:w-auto"
+                          >
+                            {t(locale, consequenceKey(verdict))}
+                          </span>
+                        </div>
+                        <div
+                          data-slot="queue-zone-round"
+                          className="flex min-w-0 items-center justify-end mobile:col-start-1 mobile:row-start-3 mobile:justify-start"
+                        >
+                          {round !== null ? (
+                            <span data-slot="queue-round" className={`${NEUTRAL_BG_PILL} font-mono tabular-nums`}>
+                              {`R${round}`}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div
+                          data-slot="queue-zone-score"
+                          className="flex min-w-0 items-center justify-end mobile:col-start-2 mobile:row-start-3 mobile:justify-self-end"
+                        >
+                          {hasScore && scorePill !== null ? (
+                            <span
+                              data-slot="queue-score"
+                              data-tone={scorePill.tone}
+                              title={t(locale, "pullRequests.scoreLabel")}
+                              className={scorePill.className}
+                            >
+                              {score}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div
+                          data-slot="queue-zone-time"
+                          title={row.last_seen_at}
+                          className="flex min-w-0 items-center justify-end text-xs whitespace-nowrap tabular-nums text-(--text-faint) mobile:col-start-2 mobile:row-start-1 mobile:justify-self-end"
+                        >
+                          {formatRelativeTime(row.last_seen_at, locale)}
                         </div>
                       </div>
                     );

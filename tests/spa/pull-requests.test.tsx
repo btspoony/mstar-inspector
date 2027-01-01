@@ -243,14 +243,14 @@ describe("reviewing-now indicator on the list row (p1)", () => {
       expect(pill).not.toBeNull();
       expect(pill?.textContent).toBe(t("en", "pullRequests.reverifyBadge"));
       expect(pill?.className).toContain("bg-(--tone-warn-bg)");
-      expect(row.querySelector('[data-slot="status-badge"]')).toBeNull();
+      expect(row.querySelector('[data-slot="queue-inline-reviewing"] [data-slot="status-badge"]')).toBeNull();
       expect(row.querySelector('[data-slot="queue-state-icon"]')).toBeNull();
     }));
 
   test("no live lock paints no Re-verifying pill and no reviewing badge", () =>
     inspectRow({ state: "none" }, (row) => {
       expect(row.querySelector('[data-slot="queue-reverify"]')).toBeNull();
-      expect(row.querySelector('[data-slot="status-badge"]')).toBeNull();
+      expect(row.querySelector('[data-slot="queue-inline-reviewing"] [data-slot="status-badge"]')).toBeNull();
     }));
 
   test("an unreadable inflight read paints unknown — not Re-verifying", () =>
