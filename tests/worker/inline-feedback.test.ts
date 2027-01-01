@@ -507,7 +507,7 @@ describe("handleInlineFeedback", () => {
   });
 
   test("cross-workspace thread is rejected with scope_mismatch and zero writes", async () => {
-    const { db, targetId } = seedThreadFixture();
+    const { db } = seedThreadFixture();
     db.raw
       .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES ('ws-other', 'ws-other', 'Other', ?)")
       .run(NOW);
