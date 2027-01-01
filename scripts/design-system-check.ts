@@ -244,6 +244,9 @@ export function rootsWithoutConsumers(roots: readonly ConsumerRoot[]): string[] 
 const REFERENCE = /var\s*\(\s*--([a-z0-9-]+)[\s,)]/g;
 const SHORTHAND = /[a-z][a-z0-9-]*-\((?:[a-z-]+:)?--([a-z0-9-]+)\)/g;
 const DECLARATION = /(?:^|[;{\s}])(--[a-z0-9-]+)\s*:\s*([^;{}]*)/g;
+// React inline-style objects spell local custom properties as quoted keys. Stop
+// the value at the next property so its `var()` is not read as a self-cycle.
+const QUOTED_DECLARATION = /(?:^|[;{\s,}])["'](--[a-z0-9-]+)["']\s*:\s*([^;,{}\n]*)/g;
 const BLOCK_COMMENT = /\/\*[\s\S]*?\*\//g;
 const HTML_COMMENT = /<!--[\s\S]*?-->/g;
 const STYLE_BLOCK = /(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi;
@@ -307,7 +310,7 @@ export function danglingReferences(file: string, text: string): DanglingReferenc
   const live = withoutComments(file, text);
   const commented = consumerKind(file) === "script" ? scriptCommentSpans(live) : [];
   const local = new Set(
-    [...live.matchAll(DECLARATION)]
+    [...live.matchAll(DECLARATION), ...live.matchAll(QUOTED_DECLARATION)]
       .filter(
         (match) =>
           !commented.some(

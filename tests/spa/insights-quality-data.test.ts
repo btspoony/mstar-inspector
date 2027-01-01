@@ -290,7 +290,7 @@ describe("quality formatting helpers", () => {
 
   test("verdictLine and formatVerdictLabel localize verdict tokens in zh_CN and keep EN concise", () => {
     const summary = { verdict_distribution: [{ verdict: "ship it", count: 24 }, { verdict: "needs fixes", count: 18 }, { verdict: "blocked", count: 3 }, { verdict: "incomplete", count: 1 }] } as InsightsSummary;
-    expect(verdictLine(summary, "zh_CN")).toBe("可合并 24 · 需修复 18 · 阻断 3 · 未完成 1");
+    expect(verdictLine(summary, "zh_CN")).toBe("审查通过 24 · 需修复 18 · 阻断 3 · 未完成 1");
     expect(verdictLine(summary, "en")).toBe("ship it 24 · needs fixes 18 · blocked 3 · incomplete 1");
     expect(formatVerdictLabel("zh_CN", "needs fixes")).toBe("需修复");
   });
