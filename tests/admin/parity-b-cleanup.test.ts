@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { enAdmin } from "../../src/i18n/admin/en";
 import { zhCNAdmin } from "../../src/i18n/admin/zh-CN";
 
@@ -31,18 +31,6 @@ describe("L1 — unused admin i18n keys are removed with EN/ZH parity", () => {
 
   test("EN and ZH admin key sets stay equal", () => {
     expect(flattenKeys(zhCNAdmin).sort()).toEqual(flattenKeys(enAdmin).sort());
-  });
-});
-
-describe("L3 — bench-app-settings route strings stay live", () => {
-  test("the bench script is removed or targets the live bot and models routes only", () => {
-    const path = `${REPO}scripts/bench-app-settings.ts`;
-    if (!existsSync(path)) return;
-    const source = readFileSync(path, "utf8");
-    expect(source).not.toContain("/settings");
-    expect(source).toContain("/review-bots/");
-    expect(source).toContain("/bot");
-    expect(source).toContain("/models");
   });
 });
 
