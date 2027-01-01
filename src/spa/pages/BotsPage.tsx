@@ -498,7 +498,7 @@ export function CreateBotDialog({
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>
-        <Button size="sm" className="mobile:min-h-11" disabled={disabled}>
+        <Button size="sm" className="orbit-capsule mobile:min-h-11" disabled={disabled}>
           {t(locale, "bots.create.open")}
         </Button>
       </DialogTrigger>

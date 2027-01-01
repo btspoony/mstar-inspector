@@ -266,7 +266,7 @@ export function MembersList({
               <Button
                 variant="ghost"
                 size="icon-sm"
-                className="mobile:min-w-11 mobile:min-h-11"
+                className="orbit-capsule mobile:min-w-11 mobile:min-h-11"
                 aria-label={t(locale, "members.actionsMenuLabel", { login: member.github_login })}
               >
                 <MoreHorizontal />
@@ -528,7 +528,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
                 <Button
                   type="button"
                   size="sm"
-                  className="mobile:min-h-11"
+                  className="orbit-capsule mobile:min-h-11"
                   data-slot="members-invite-trigger"
                   onClick={() => {
                     setInviteError(null);
@@ -611,7 +611,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
             {inviteError ? <PageNotice kind={inviteError.kind} message={inviteError.message} /> : null}
             <DialogFooter>
               <DialogClose asChild>
-                <Button type="button" variant="outline" className="mobile:min-h-11" disabled={busy}>
+                <Button type="button" variant="outline" className="orbit-capsule mobile:min-h-11" disabled={busy}>
                   {t(locale, "common.cancel")}
                 </Button>
               </DialogClose>
@@ -659,7 +659,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
               </DialogHeader>
               <DialogFooter>
                 <DialogClose asChild>
-                  <Button variant="outline" className="mobile:min-h-11" disabled={busy}>
+                  <Button variant="outline" className="orbit-capsule mobile:min-h-11" disabled={busy}>
                     {t(locale, "common.cancel")}
                   </Button>
                 </DialogClose>

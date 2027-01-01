@@ -549,7 +549,7 @@ function SaasPlanUsage({
                     type="button"
                     variant="ghost"
                     size="icon-sm"
-                    className="mobile:min-w-11 mobile:min-h-11"
+                    className="orbit-capsule mobile:min-w-11 mobile:min-h-11"
                     aria-label={t(locale, "workspace.planUsageMoreActions")}
                     disabled={busy !== null}
                   >

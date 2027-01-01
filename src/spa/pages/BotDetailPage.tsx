@@ -585,7 +585,7 @@ function BotArchiveSection({
           </DialogHeader>
           <DialogFooter>
             <DialogClose asChild>
-              <Button variant="outline" className="mobile:min-h-11" disabled={busy}>
+              <Button variant="outline" className="orbit-capsule mobile:min-h-11" disabled={busy}>
                 {t(locale, "common.cancel")}
               </Button>
             </DialogClose>
