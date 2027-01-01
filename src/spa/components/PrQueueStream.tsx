@@ -317,10 +317,10 @@ export function PrQueueStream({
                 aria-pressed={stateFilter === id}
                 onClick={() => setStateFilter(id)}
                 className={cn(
-                  "orbit-tab inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md border border-(--border-subtle) px-2 py-1 text-xs whitespace-nowrap transition-colors duration-(--duration-fast) ease-(--ease-in-out) mobile:min-h-11",
+                  "orbit-tab inline-flex h-10 shrink-0 items-center gap-1.5 px-2 py-1 text-xs whitespace-nowrap transition-colors duration-(--duration-fast) ease-(--ease-in-out) mobile:min-h-11",
                   stateFilter === id
-                    ? "border-(--border-strong) bg-(--surface-raised) font-medium text-(--text-primary)"
-                    : "text-(--text-muted) hover:border-(--border-default) hover:text-(--text-primary)",
+                    ? "font-medium text-(--text-primary)"
+                    : "text-(--text-muted) hover:text-(--text-primary)",
                 )}
               >
                 <span>{t(locale, FILTER_LABEL_KEY[id])}</span>
@@ -363,7 +363,7 @@ export function PrQueueStream({
               allLabel={t(locale, "pullRequests.filterRepoAll")}
               ariaLabel={t(locale, "pullRequests.filterRepo")}
               placeholder={t(locale, "pullRequests.filterRepoAll")}
-              className="orbit-picker w-0 min-w-0 flex-1 rounded-full [&>[data-slot=searchable-combobox-trigger]]:rounded-full md:w-52 md:flex-none"
+              className="orbit-picker w-40 min-w-0 shrink-0 rounded-full [&>[data-slot=searchable-combobox-trigger]]:rounded-full md:w-52"
             />
           )}
           {onRefresh === undefined ? null : (
@@ -505,11 +505,11 @@ export function PrQueueStream({
                           onOpen(row);
                         }}
                         className={cn(
-                          "orbit-row flex min-w-0 cursor-pointer flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-(--border-subtle) px-3.5 py-2.5 transition-colors duration-(--duration-fast) ease-(--ease-in-out) last:border-b-0 hover:bg-(--surface-raised)",
+                          "orbit-row flex min-w-0 cursor-pointer flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-(--border-subtle) px-3.5 py-2.5 transition-colors duration-(--duration-fast) ease-(--ease-in-out) last:border-b-0 hover:bg-(--surface-raised) mobile:flex-col mobile:items-stretch mobile:gap-y-1.5",
                           isActive ? "orbit-ticket-notch bg-(--surface-raised)" : "",
                         )}
                       >
-                        <div data-slot="queue-zone-pr" className="flex min-w-0 flex-1 flex-col">
+                        <div data-slot="queue-zone-pr" className="flex min-w-0 flex-1 flex-col mobile:flex-none">
                           <div
                             data-slot="queue-line-1"
                             className="flex min-w-0 flex-wrap items-center gap-1.5"
@@ -588,7 +588,7 @@ export function PrQueueStream({
                             </span>
                           </div>
                         </div>
-                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <div className="flex min-w-0 flex-wrap items-center gap-2 mobile:w-full mobile:justify-between">
                           <div
                             data-slot="queue-zone-summary"
                             className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs"

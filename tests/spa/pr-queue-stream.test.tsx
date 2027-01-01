@@ -653,9 +653,10 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       expect(attentionHeader.querySelector(".animate-pulse")).toBeNull();
 
       for (const chip of container.querySelectorAll("[data-filter]")) {
-        expect(chip.className).toContain("rounded-md");
-        expect(chip.className).toContain("border");
+        expect(chip.className).toContain("orbit-tab");
         expect(chip.className).toContain("px-2");
+        expect(chip.className).not.toContain("rounded-md");
+        expect(chip.className).not.toContain("border");
       }
       const search = container.querySelector('input[type="search"]') as HTMLElement;
       expect(search.className).toContain("h-(--control-h-field)");
