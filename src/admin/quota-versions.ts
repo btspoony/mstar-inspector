@@ -22,10 +22,8 @@ import {
 } from "../store/billing-catalog";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 
-/** One plan of the catalogue, as the create form labels its ceiling field. */
 type QuotaPlan = { id: string; name: string };
 
-/** One row of the operator's version table. */
 type QuotaVersionRow = {
   id: string;
   version: number;
@@ -49,7 +47,6 @@ type QuotaVersionsPayload = {
 
 const PLAN_LIST_SQL = `SELECT id AS id, name AS name FROM plans ORDER BY id ASC`;
 
-/** The plans catalogue, ordered by id (free, pro, unlimited). */
 async function listPlans(db: DashboardD1): Promise<QuotaPlan[]> {
   const res = await db.prepare(PLAN_LIST_SQL).all<QuotaPlan>();
   return res.results;
@@ -99,7 +96,6 @@ export async function listQuotaVersions(db: DashboardD1, now: Date): Promise<Quo
   };
 }
 
-/** The candidate numbers a preview and a publish share. */
 type QuotaCandidate = {
   effectiveFrom: string;
   byokRateBps: number;
@@ -110,7 +106,6 @@ type QuotaImpact = {
   count: number;
   total: number;
   startsOn: string;
-  /** The rate the previewed numbers were computed with. */
   byokRateBps: number;
 };
 
@@ -170,7 +165,6 @@ export async function previewQuotaImpact(
   };
 }
 
-/** The full create request: the candidate numbers plus its pricing fields. */
 type CreateQuotaVersionInput = QuotaCandidate & {
   notes: string | null;
   base: Record<ReviewLevel, number>;
@@ -197,13 +191,6 @@ const AUDIT_INSERT_SQL = `
     (id, actor_login, action, target_type, target_id, detail_json, created_at)
   VALUES (?, ?, 'quota.profile.create', 'quota_profile', ?, ?, ?)`;
 
-/**
- * Publish one profile. The whole write is one `batch`, so a refused statement
- * leaves no profile, no ceiling rows and no audit entry behind. An
- * `effective_from` another profile already holds is the store's own conflict:
- * `UNIQUE (effective_from)` is the authority, and the probe before the batch
- * only turns the loser's error into a named refusal.
- */
 async function createQuotaVersion(
   db: DashboardD1,
   input: CreateQuotaVersionInput,
@@ -321,12 +308,6 @@ function record(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-/**
- * The candidate half of both bodies: the instant a version starts and the
- * ceiling it sets per plan. Every plan of the catalogue must be covered —
- * a profile's plan set is closed and complete (`resolveMonthlyQuota` throws on
- * an absent row, so a missing plan would be a configuration defect).
- */
 function parseQuotaCandidate(body: unknown, planIds: readonly string[]): Parsed<QuotaCandidate> {
   const fields = record(body);
   if (fields === null) return { ok: false, error: "body must be a JSON object" };
@@ -413,12 +394,6 @@ export function parseQuotaNumbers(
   return { ok: true, value: { base: { quick, default: standard, deep }, rpPerCredit, notes } };
 }
 
-/**
- * The preview a publish echoes back. A publish without one is refused
- * (`previewRequired`), and a publish whose echo disagrees with a fresh
- * computation is refused too: a stale count is worse than none, and the
- * operator decides on the number they were shown.
- */
 function parseQuotaImpact(body: unknown): QuotaImpact | null {
   const fields = record(body);
   if (fields === null) return null;

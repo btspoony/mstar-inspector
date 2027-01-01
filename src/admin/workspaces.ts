@@ -4,7 +4,6 @@ import type { DashboardD1, DashboardD1BatchResult } from "../dashboard/users";
 import { officialWorkspaceIdStatement } from "../dashboard/runtime-config-store";
 import { batchCount, pageOffset, type AdminListQuery } from "./list-page";
 
-/** One `GET /_internal_admin/api/workspaces` row (spec §3.3). */
 type AdminWorkspaceRow = {
   id: string;
   name: string;
@@ -24,10 +23,6 @@ const LIST_FROM = `
            ON s.workspace_id = w.id AND s.status = 'active'
     LEFT JOIN plans p ON p.id = COALESCE(s.plan_id, ?2)`;
 
-/**
- * The `q` predicate. `instr` on lowercased columns, never `LIKE`: a wildcard
- * pattern over a long value makes D1 answer `LIKE or GLOB pattern too complex`.
- */
 const searchSql = (ref: string) => `(${ref} = ''
         OR instr(lower(w.name), lower(${ref})) > 0
         OR instr(lower(w.slug), lower(${ref})) > 0
@@ -93,11 +88,6 @@ export async function listWorkspaces(
   };
 }
 
-/**
- * Outcome of {@link setWorkspacePlan}. `unknown_plan` and `unknown_workspace`
- * write nothing: the route turns them into a 400 and a 404, and the caller can
- * tell "the catalogue has no such plan" from "the tenant is gone".
- */
 type SetWorkspacePlanOutcome =
   | { kind: "ok"; planId: string }
   | { kind: "unknown_plan" }
@@ -110,11 +100,6 @@ type SetWorkspacePlanOutcome =
  */
 export const WORKSPACE_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,38}$/;
 
-/**
- * Outcome of {@link setWorkspaceSlug}. `unknown_workspace` writes nothing; the
- * two conflicts are the store's own guards, and the route turns each into a
- * distinct 409 so the operator can tell them apart.
- */
 type SetWorkspaceSlugOutcome =
   | { kind: "ok"; slug: string }
   | { kind: "slug_taken" }

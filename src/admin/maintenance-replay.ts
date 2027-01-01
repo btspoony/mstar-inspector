@@ -28,7 +28,6 @@ import { getMaintenanceMode, reviewRunState } from "../dashboard/runtime-config-
 import type { DashboardD1 } from "../dashboard/users";
 import { redactSecrets } from "../pipeline/redact";
 
-/** The columns replay reads from one failure row (migration 0010 + 0071). */
 type MaintenanceReplayFailureRow = {
   id: string;
   target_id: string | null;
@@ -41,10 +40,8 @@ type MaintenanceReplayFailureRow = {
   maintenance_replay_sent_at: string | null;
 };
 
-/** A live target, bot and workspace the replay job must resolve to. */
 type MaintenanceReplayTarget = { targetId: string; appId: string };
 
-/** Where a replay request stands on its failure row. */
 type MaintenanceReplayState = "requested" | "sent";
 
 /**
@@ -57,7 +54,6 @@ export type MaintenanceReplayOutcome =
   | { kind: "repeat"; state: MaintenanceReplayState }
   | { kind: "refused"; error: MaintenanceReplayRefusal; status: 404 | 409 | 503 };
 
-/** The frozen refusal vocabulary of the replay route. */
 type MaintenanceReplayRefusal =
   | "unknown_failure"
   | "not_maintenance_deferred"
@@ -229,7 +225,6 @@ export async function requestMaintenanceReplay(
   }
 }
 
-/** What one sweep retry did: the send resolved, or there is no live target left. */
 type MaintenanceReplayRetry = "sent" | "target_unavailable";
 
 /**

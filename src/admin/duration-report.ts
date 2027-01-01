@@ -6,7 +6,6 @@ export const DURATION_REPORT_WINDOW_DAYS = 30;
 
 const DAY_MS = 86_400_000;
 
-/** One attempt's four durable boundaries, any of which may be missing. */
 type DurationInterval = {
   enqueuedMs: number | null;
   admittedMs: number;
@@ -23,26 +22,6 @@ type DurationBuckets = {
 
 type DurationPercentiles = { p50Ms: number; p90Ms: number; maxMs: number };
 
-/**
- * Why an admitted attempt is not in the cohort. The reasons are fixed by the
- * plan's §7.9a ruling, and each names a fact this module reads:
- *
- * - `check-open-at-settle` — the attempt froze a Check pair whose row is
- *   missing, still open, or concluded AFTER the instant it claims to have
- *   settled: its end boundary is not proven.
- * - `no-settlement-record` — the attempt settled before migration 0085 added
- *   `settled_effects`, or its record is unreadable, so nothing states what that
- *   settlement discharged. Excluded BY RULE: the delivery-time idempotency key
- *   says what the transporter did, is unobservable after its TTL, and is never
- *   used as a completion witness.
- * - `no-boundary` — no usable start or end instant: no launch row, a pre-0087
- *   row without its queue stamp, no durable result (the settlement's start is
- *   not an outcome), or boundaries that do not run forwards.
- * - `unsettled` — the record itself is not closed: no settlement instant, or a
- *   launch row whose state says no outcome was ever confirmed.
- * - `pre-prepare` — a definite create rejection: the attempt never reached
- *   prepare, so it never had an attempt boundary to measure.
- */
 type DurationExclusionReason =
   | "check-open-at-settle"
   | "no-settlement-record"
@@ -50,7 +29,6 @@ type DurationExclusionReason =
   | "unsettled"
   | "pre-prepare";
 
-/** Every reason, so a caller renders all five counts and never one total. */
 type DurationReportExclusions = Record<DurationExclusionReason, number>;
 
 type DurationReportCutoff = {
@@ -131,8 +109,6 @@ function executionEndOf(row: DurationRow): number | null {
 
 function checkClosedAt(row: DurationRow, settledMs: number): boolean {
   if (row.check_key === null) return true;
-  // The settlement's Check proof, read from the same facts: a locally abandoned
-  // row carries `terminal_ms` but was never concluded remotely.
   return (
     row.check_terminal_ms !== null &&
     row.check_recovery_state !== null &&
@@ -153,9 +129,6 @@ export async function readReviewDurationReport(
   input: { nowMs: number; capMs: number | null },
 ): Promise<DurationReport> {
   const startMs = input.nowMs - DURATION_REPORT_WINDOW_DAYS * DAY_MS;
-  // The settlement record is judged by a subquery over its own JSON tree: only a
-  // TOP-LEVEL array is that record, so an empty `[]` still counts while an
-  // object, a scalar or malformed text answers 0 instead of failing the read.
   const rows = await db
     .prepare(
       `SELECT h.state AS handoff_state, h.enqueued_ms, h.created_ms, h.settling_ms, h.settled_ms,

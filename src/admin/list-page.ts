@@ -1,13 +1,5 @@
-/**
- * The Admin console's large-table paging contract (D16): every list route
- * accepts `page`, `limit` and `q`, and answers a `pagination` envelope beside
- * its rows. Validation lives here so the four routes cannot drift.
- */
-
-/** Rows per page when the request names no `limit`. */
 const ADMIN_LIST_LIMIT_DEFAULT = 50;
 
-/** The largest page a caller may request; a bigger `limit` is clamped here. */
 const ADMIN_LIST_LIMIT_MAX = 200;
 
 /** The longest accepted `q`; longer queries are a 400, never truncated. */
@@ -20,7 +12,6 @@ type AdminListParse =
   | { ok: true; query: AdminListQuery }
   | { ok: false; error: string };
 
-/** The `pagination` envelope every list response carries. */
 type AdminPagination = {
   page: number;
   limit: number;
@@ -29,10 +20,11 @@ type AdminPagination = {
 };
 
 /**
- * Parse `page` / `limit` / `q` off the request. `page` and `limit` must be
- * decimal digits; `limit` is clamped to {@link ADMIN_LIST_LIMIT_MAX}; `q` is
- * trimmed and bounded. An invalid value is refused with the sentence the 400
- * carries, so the console can show it.
+ * Parse `page` / `limit` / `q` off the request (the Admin console's large-table
+ * paging contract, D16). `page` and `limit` must be decimal digits; `limit` is
+ * clamped to {@link ADMIN_LIST_LIMIT_MAX}; `q` is trimmed and bounded. An
+ * invalid value is refused with the sentence the 400 carries, so the console
+ * can show it. Validation lives here so the four routes cannot drift.
  */
 export function parseAdminListQuery(
   get: (name: string) => string | undefined,

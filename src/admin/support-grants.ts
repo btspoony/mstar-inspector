@@ -5,11 +5,6 @@ import {
   type SupportGrantRow,
 } from "../dashboard/operator-store";
 
-/**
- * Outcome of {@link createSupportGrant}. `unknown_workspace` writes nothing:
- * the console can tell a stale id from a malformed request instead of letting
- * the foreign key fail as a 500.
- */
 type CreateSupportGrantOutcome =
   | { kind: "ok"; grant: SupportGrantRow }
   | { kind: "unknown_workspace" };
@@ -52,7 +47,6 @@ export async function createSupportGrant(
   return { kind: "ok", grant };
 }
 
-/** Outcome of {@link revokeSupportGrant}; `not_found` writes nothing. */
 type RevokeSupportGrantOutcome =
   | { kind: "ok"; workspaceId: string }
   | { kind: "not_found" };
