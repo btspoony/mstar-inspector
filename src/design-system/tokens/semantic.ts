@@ -26,6 +26,43 @@ const commonSemantics = {
   "spacing-16": "64px",
   "spacing-24": "96px",
 
+  // Dawn Brass v1.0 canonical roles: family/size/line/tracking only; weight is
+  // applied at the call site, never baked into a role token.
+  "typo-display-24-family": v("font-display"),
+  "typo-display-24-size": "24px",
+  "typo-display-24-line": "30px",
+  "typo-display-24-tracking": "-0.02em",
+  "typo-title-16-family": v("font-sans"),
+  "typo-title-16-size": "16px",
+  "typo-title-16-line": "24px",
+  "typo-title-16-tracking": "-0.01em",
+  "typo-body-14-family": v("font-sans"),
+  "typo-body-14-size": "14px",
+  "typo-body-14-line": "21px",
+  "typo-body-14-tracking": "0",
+  "typo-dense-13-family": v("font-sans"),
+  "typo-dense-13-size": "13px",
+  "typo-dense-13-line": "18px",
+  "typo-dense-13-tracking": "0",
+  "typo-meta-12-family": v("font-sans"),
+  "typo-meta-12-size": "12px",
+  "typo-meta-12-line": "16px",
+  "typo-meta-12-tracking": "0",
+  "typo-micro-11-family": v("font-sans"),
+  "typo-micro-11-size": "11px",
+  "typo-micro-11-line": "14px",
+  "typo-micro-11-tracking": "0.02em",
+  "typo-numeral-28-family": v("font-display"),
+  "typo-numeral-28-size": "28px",
+  "typo-numeral-28-line": "30px",
+  "typo-numeral-28-tracking": "-0.02em",
+  "typo-mono-12-family": v("font-mono"),
+  "typo-mono-12-size": "12px",
+  "typo-mono-12-line": "18px",
+  "typo-mono-12-tracking": "0",
+
+  // Deprecated compatibility aliases kept at their current values while
+  // downstream pages migrate to the canonical roles above.
   "typo-heading-32-family": v("font-sans"),
   "typo-heading-32-size": "32px",
   "typo-heading-32-weight": "600",
@@ -117,17 +154,17 @@ export const reducedMotionDurations: Readonly<Record<string, string>> = {
 };
 
 const darkSemantics = {
-  "surface-recessed": "#08101c",
+  "surface-recessed": "#070b12",
   "surface-page": v("background-100"),
-  "surface-shell": "#111d2f",
+  "surface-shell": "#090e17",
   "surface-raised": v("background-200"),
-  "surface-card": "#111d2f",
+  "surface-card": "#131b29",
   "surface-inset": v("gray-200"),
   "surface-overlay": v("background-300"),
 
-  "surface-scrim": "#0b1524ad",
+  "surface-scrim": "#05080fc2",
 
-  "border-subtle": "#1f3046",
+  "border-subtle": "#1d2738",
   "border-default": v("gray-alpha-400"),
   "border-strong": v("gray-alpha-500"),
 
@@ -140,8 +177,8 @@ const darkSemantics = {
   "tone-neutral-border": v("gray-alpha-400"),
   "tone-neutral-fg": v("gray-900"),
   "tone-neutral-solid": v("gray-700"),
-  "tone-accent-bg": "#24213f",
-  "tone-accent-border": "#5a548c",
+  "tone-accent-bg": "#1f1d38",
+  "tone-accent-border": "#4f4a7e",
   "tone-accent-fg": v("brand-700"),
   "tone-accent-solid": "#ede5d3",
   "tone-success-bg": v("green-100"),
@@ -170,10 +207,10 @@ const darkSemantics = {
   "chart-5-mark": v("blue-700"),
   "chart-6-mark": v("purple-700"),
 
-  "brand-mark-navy": "#111d2f",
-  "brand-mark-gold": "#ebcb84",
-  "on-brand": "#0b1524",
-  "on-danger-solid": "#0b1524",
+  "brand-mark-navy": "#090e17",
+  "brand-mark-gold": "#e5c06e",
+  "on-brand": "#090e17",
+  "on-danger-solid": "#090e17",
   "focus-ring": v("blue-700"),
 
   "shadow-card": "0 1px 2px #02061766, 0 2px 8px #02061733",
@@ -184,16 +221,16 @@ type SemanticColorName = keyof typeof darkSemantics;
 export type SemanticName = SemanticColorName | keyof typeof commonSemantics;
 
 const lightSemantics: Readonly<Record<SemanticColorName, string>> = {
-  "surface-recessed": "#eae4d8",
+  "surface-recessed": "#f2f0ea",
   "surface-page": v("background-100"),
-  "surface-shell": "#efeae0",
+  "surface-shell": "#ece9e2",
   "surface-raised": v("background-200"),
-  "surface-card": v("background-200"),
+  "surface-card": v("background-300"),
   "surface-inset": v("gray-200"),
   "surface-overlay": v("background-300"),
-  "surface-scrim": "#13233a52",
+  "surface-scrim": "#121e3052",
 
-  "border-subtle": "#ddd6c7",
+  "border-subtle": "#e3dfd7",
   "border-default": v("gray-alpha-400"),
   "border-strong": v("gray-alpha-500"),
 
@@ -207,9 +244,9 @@ const lightSemantics: Readonly<Record<SemanticColorName, string>> = {
   "tone-neutral-fg": v("gray-700"),
   "tone-neutral-solid": v("gray-600"),
   "tone-accent-bg": "#ecebf7",
-  "tone-accent-border": "#b9b6e0",
+  "tone-accent-border": "#b8b5de",
   "tone-accent-fg": v("brand-700"),
-  "tone-accent-solid": "#13233a",
+  "tone-accent-solid": "#121e30",
   "tone-success-bg": v("green-100"),
   "tone-success-border": v("green-300"),
   "tone-success-fg": v("green-800"),
@@ -236,10 +273,10 @@ const lightSemantics: Readonly<Record<SemanticColorName, string>> = {
   "chart-5-mark": v("blue-700"),
   "chart-6-mark": v("purple-700"),
 
-  "brand-mark-navy": "#0b1524",
-  "brand-mark-gold": "#946a1c",
-  "on-brand": "#faf7f0",
-  "on-danger-solid": "#faf7f0",
+  "brand-mark-navy": "#121e30",
+  "brand-mark-gold": "#865a0d",
+  "on-brand": "#faf9f6",
+  "on-danger-solid": "#faf9f6",
   "focus-ring": v("blue-700"),
 
   "shadow-card": "0 1px 2px #10192814, 0 2px 8px #1019280f",

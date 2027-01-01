@@ -218,16 +218,16 @@ describe("resolution", () => {
     const dark = resolveTheme("dark");
     const light = resolveTheme("light");
     expect(dark.component["button-primary-bg"]).toBe("#ede5d3");
-    expect(dark.component["button-primary-fg"]).toBe("#0b1524");
-    expect(light.component["button-primary-bg"]).toBe("#13233a");
-    expect(light.component["button-primary-fg"]).toBe("#faf7f0");
-    expect(dark.semantic["tone-accent-fg"]).toBe("#bdb6ee");
+    expect(dark.component["button-primary-fg"]).toBe("#090e17");
+    expect(light.component["button-primary-bg"]).toBe("#121e30");
+    expect(light.component["button-primary-fg"]).toBe("#faf9f6");
+    expect(dark.semantic["tone-accent-fg"]).toBe("#b8b0ee");
     expect(light.semantic["tone-accent-fg"]).toBe("#474889");
-    expect(dark.semantic["brand-mark-gold"]).toBe("#ebcb84");
-    expect(light.semantic["brand-mark-gold"]).toBe("#946a1c");
-    expect(dark.semantic["brand-mark-navy"]).toBe("#111d2f");
-    expect(light.semantic["brand-mark-navy"]).toBe("#0b1524");
-    expect(dark.semantic["focus-ring"]).toBe("#ada3f5");
+    expect(dark.semantic["brand-mark-gold"]).toBe("#e5c06e");
+    expect(light.semantic["brand-mark-gold"]).toBe("#865a0d");
+    expect(dark.semantic["brand-mark-navy"]).toBe("#090e17");
+    expect(light.semantic["brand-mark-navy"]).toBe("#121e30");
+    expect(dark.semantic["focus-ring"]).toBe("#b8b0ee");
     expect(light.semantic["focus-ring"]).toBe("#4f4fa8");
     for (const { component, semantic } of [dark, light]) {
       expect(component["button-primary-border"]).toBe(component["button-primary-bg"]);
@@ -249,11 +249,12 @@ describe("resolution", () => {
     }
   });
 
-  test("surface-overlay is distinct from surface-card so hover and overlay states remain visible", () => {
-    for (const theme of THEMES) {
-      const { semantic } = resolveTheme(theme);
-      expect(semantic["surface-overlay"], `${theme} overlay vs card`).not.toBe(semantic["surface-card"]);
-    }
+  test("surface-overlay is distinct from surface-card in dark; Dawn Brass light sets both to white", () => {
+    const dark = resolveTheme("dark").semantic;
+    const light = resolveTheme("light").semantic;
+    expect(dark["surface-overlay"], "dark overlay vs card").not.toBe(dark["surface-card"]);
+    expect(light["surface-card"]).toBe("#ffffff");
+    expect(light["surface-overlay"]).toBe("#ffffff");
   });
 });
 
@@ -318,21 +319,21 @@ describe("chart fill/mark split", () => {
   });
 });
 
-describe("v0.8 surface and hairline ladder", () => {
-  test("recessed, surface and border tokens resolve to the inspector.mstar.page ladder", () => {
+describe("Dawn Brass v1.0 surface and hairline ladder", () => {
+  test("recessed, surface and border tokens resolve to the design-spec table", () => {
     const dark = resolveTheme("dark").semantic;
     const light = resolveTheme("light").semantic;
     const expected: Record<string, readonly [string, string]> = {
-      "surface-recessed": ["#08101c", "#eae4d8"],
-      "surface-page": ["#0b1524", "#f6f3ec"],
-      "surface-shell": ["#111d2f", "#efeae0"],
-      "surface-card": ["#111d2f", "#fffdf8"],
-      "surface-raised": ["#17263b", "#fffdf8"],
-      "surface-inset": ["#1e2e45", "#e3ddd0"],
-      "surface-overlay": ["#20324b", "#ece7dc"],
-      "border-subtle": ["#1f3046", "#ddd6c7"],
-      "border-default": ["#2e3f57", "#ccc4b3"],
-      "border-strong": ["#3d5270", "#b3aa96"],
+      "surface-recessed": ["#070b12", "#f2f0ea"],
+      "surface-page": ["#0e1420", "#faf9f6"],
+      "surface-shell": ["#090e17", "#ece9e2"],
+      "surface-card": ["#131b29", "#ffffff"],
+      "surface-raised": ["#192334", "#f4f2ec"],
+      "surface-inset": ["#1b2638", "#e6e2d9"],
+      "surface-overlay": ["#1f2b3f", "#ffffff"],
+      "border-subtle": ["#1d2738", "#e3dfd7"],
+      "border-default": ["#2b384d", "#cfc9bc"],
+      "border-strong": ["#3d4f6a", "#b4ac9c"],
     };
     for (const [name, [darkHex, lightHex]] of Object.entries(expected)) {
       expect(dark[name], `dark ${name}`).toBe(darkHex);

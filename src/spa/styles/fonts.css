@@ -11,10 +11,11 @@
  * --font-mono as a system-stack preference only; no mono binary is bundled.
  *
  * font-display: swap keeps first paint on the system stack (no invisible
- * text). The declared unicode-range excludes CJK codepoints, so zh text
- * never selects this face and never triggers a download — zh text falls back
- * to the system CJK entries of --font-sans (PingFang SC / Hiragino Sans GB /
- * Microsoft YaHei; do not bundle CJK).
+ * text). The face serves --font-display only; body text stays on the system
+ * --font-sans stack. The declared unicode-range excludes CJK codepoints, so
+ * zh text never selects this face and never triggers a download — zh text
+ * falls back to the system CJK entries of --font-display / --font-sans
+ * (PingFang SC / Hiragino Sans GB / Microsoft YaHei; do not bundle CJK).
  *
  * Imported by src/spa/main.tsx alongside tokens.css/shadcn-theme.css; the file
  * stays first only to keep @font-face at the top of the emitted CSS.

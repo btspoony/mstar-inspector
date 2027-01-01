@@ -739,7 +739,10 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
 describe("DESIGN.md self-hosted Outfit typeface", () => {
   const FONTS_CSS = new URL("../../src/spa/styles/fonts.css", import.meta.url);
   const FONT_DIR = fileURLToPath(new URL("../../src/spa/assets/fonts/", import.meta.url));
-  const OUTFIT_STACK = '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+  const SANS_STACK =
+    'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif';
+  const DISPLAY_STACK =
+    '"Outfit", "Avenir Next", system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
   const MONO_STACK = '"JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
   const VENDORED = ["outfit-latin-variable.woff2"];
 
@@ -770,24 +773,28 @@ describe("DESIGN.md self-hosted Outfit typeface", () => {
     }
   });
 
-  test("the Outfit and mono stacks are identical at all three value sites", async () => {
+  test("the Dawn Brass type stacks are identical at all three value sites", async () => {
     const fm = await loadFrontmatter();
     const css = await Bun.file(TOKENS_CSS).text();
     const { errorPage } = await import("../../src/dashboard/views");
 
     for (const [name, fields] of Object.entries(fm.typography)) {
-      if (name === "mono-13") continue;
-      expect(fields.fontFamily, name).toBe(OUTFIT_STACK);
+      const stack = /^(?:display|numeral)-/.test(name)
+        ? DISPLAY_STACK
+        : name.startsWith("mono")
+          ? MONO_STACK
+          : SANS_STACK;
+      expect(fields.fontFamily, name).toBe(stack);
     }
-    expect(fm.typography["mono-13"]!.fontFamily).toBe(MONO_STACK);
 
     const rootProps = cssCustomProperties(extractBlock(css, ":root {"));
-    expect(rootProps["font-sans"]).toBe(OUTFIT_STACK);
+    expect(rootProps["font-sans"]).toBe(SANS_STACK);
+    expect(rootProps["font-display"]).toBe(DISPLAY_STACK);
     expect(rootProps["font-mono"]).toBe(MONO_STACK);
 
     const html = errorPage("boom");
     const style = html.slice(html.indexOf("<style>"), html.indexOf("</style>"));
-    expect(style.match(/--font-sans: ([^;]+);/)?.[1]).toBe(OUTFIT_STACK);
+    expect(style.match(/--font-sans: ([^;]+);/)?.[1]).toBe(SANS_STACK);
   });
 
   test("vendored binaries are real woff2, inside the 150KB budget, with the OFL license", () => {
