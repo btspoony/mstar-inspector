@@ -1,18 +1,3 @@
-/**
- * The tenant billing face: the Credits/subscription read, the commercial
- * catalog, and the three subscription commands.
- *
- * Every handler runs behind the workspace tenant gate, so `requireMember` is
- * the only session question here; commands add the existing manager rule.
- * Self-hosted answers the tenant 404 before any billing read or gateway work —
- * that deployment has no commercial system, no Credits and no gateway.
- *
- * A command never writes entitlement: it claims the CLIENT's intent key in
- * `billing_gateway_commands` before the send, sends one signed generic request,
- * and records the answer, so a retry replays instead of charging twice.
- * Subscription, payment, cancellation and refund state arrives only through
- * canonical events (Tasks 5/10), never from this module.
- */
 import type {
   BillingEntryKind,
   BillingGatewayCommandPayload,
@@ -48,7 +33,6 @@ import {
 } from "./runtime-config-store";
 import { base64urlDecode, base64urlEncode } from "./session";
 
-/** How many lot summaries and ledger entries one read returns. */
 const LOT_SUMMARY_LIMIT = 25;
 const LEDGER_LIMIT = 50;
 
@@ -62,7 +46,6 @@ export const LEDGER_HISTORY_SQL = `SELECT id, lot_id, kind, amount_micros, creat
           ORDER BY created_at DESC, id DESC
           LIMIT ?2`;
 
-/** Default and maximum `limit` of the keyset-paginated tenant ledger. */
 const BILLING_LEDGER_DEFAULT_LIMIT = 50;
 const BILLING_LEDGER_MAX_LIMIT = 100;
 
@@ -116,7 +99,6 @@ function encodeBillingLedgerCursor(cursor: BillingLedgerCursor): string {
   return `v1.${base64urlEncode(textEncoder.encode(JSON.stringify(cursor)))}`;
 }
 
-/** `v1.base64url({createdAt,id})` with an RFC3339 instant and a non-empty id, or null. */
 function decodeBillingLedgerCursor(value: string): BillingLedgerCursor | null {
   if (!value.startsWith("v1.")) return null;
   const bytes = base64urlDecode(value.slice(3));
@@ -270,7 +252,6 @@ function encodeBillingLotsCursor(cursor: BillingLotsCursor): string {
   return `v1.${base64urlEncode(textEncoder.encode(JSON.stringify(cursor)))}`;
 }
 
-/** `v1.base64url({sequence})` with a positive safe integer sequence, or null. */
 function decodeBillingLotsCursor(value: string): BillingLotsCursor | null {
   if (!value.startsWith("v1.")) return null;
   const bytes = base64urlDecode(value.slice(3));
@@ -542,9 +523,6 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
   }
 
   const now = new Date();
-  // Free's shared-bot capability follows the live runtime switch; a clean read
-  // freezes a change as a new immutable catalog version before the quote is
-  // read. A degraded read cannot prove the switch, so it appends nothing.
   const freeSharedBot = await getFreeSharedBotAllowed(member.db);
   const freeSharedBotAllowed = freeSharedBot.value;
   const materialized = freeSharedBot.degraded
@@ -562,8 +540,6 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
     quoteBillingCatalog(member.db, quoteAt),
     quoteTopupPacks(member.db, quoteAt),
   ]);
-  // Pro's App capability is the live operator setting admission enforces; the
-  // frozen catalogue column is deliberately not what this plan sells today.
   const proApps = quotes.some((quote) => quote.planId === PRO_PLAN_ID)
     ? (await getProAppLimit(member.db)).value
     : null;
@@ -592,21 +568,6 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
   });
 }
 
-/**
- * The intent key a command is claimed under.
- *
- * A command is a financial request, so a retry must not become a second one.
- * The browser names its INTENT: the same key resubmitted is the same request,
- * and a genuinely new action uses a new key. The claim is durable and keyed by
- * `(workspace, kind, intent_key)` in `billing_gateway_commands`, whose derived
- * `command_id` carries all three — so the primary key IS the atomic claim and
- * two simultaneous requests cannot both win it.
- *
- * `request_hash` is the hex SHA-256 of the CLIENT payload — never of the
- * signed browser handoff, whose catalog snapshot the server re-resolves. An
- * identical retry reuses the original persisted request; a different payload
- * under the same key is a conflict instead of a second command.
- */
 const INTENT_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
 
 type CommandRow = {
@@ -614,13 +575,6 @@ type CommandRow = {
   request: string;
 };
 
-/**
- * The canonical command identity of one claim.
- *
- * The workspace is part of the id because the same intent key in two tenants
- * names two different intents, and `command_id` is the primary key: without the
- * tenant a second workspace's first command would replay the first one's answer.
- */
 function commandIdOf(workspaceId: string, kind: string, intentKey: string): string {
   return `${workspaceId}:${kind}:${intentKey}`;
 }

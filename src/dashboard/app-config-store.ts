@@ -409,7 +409,6 @@ export type ProviderMirrorEntry = {
     baseUrl: string | null;
     models: readonly string[];
   }[];
-  /** Discoverable only: the vendor's native protocols are not declarable. */
   catalogOnly?: true;
 };
 
@@ -958,10 +957,6 @@ function verifiedModelsForKeys(
   evidence: readonly AppProviderModelsRow[],
   keys: readonly Pick<AppProviderKeyRow, "provider" | "key_id">[],
 ): VerifiedModels[] {
-  // Group by the runtime id so evidence and key rows still intersect across a
-  // retired/new product-id pair, but REPORT the stored product id: the model
-  // dropdown must offer the id a chain is stored under (opencode, gemini, …),
-  // never the internal omp id.
   const byRuntime = new Map<string, Map<string, string[]>>();
   for (const row of evidence) {
     const runtime = runtimeProviderId(row.provider);
@@ -1033,7 +1028,6 @@ export function botSetupConfigsStatements(
   botIds: readonly string[],
 ): AppConfigStatement[] {
   const ids = [...new Set(botIds)];
-  // D1's bind ceiling applies to parameters, not entries in a JSON array.
   const selected = "IN (SELECT value FROM json_each(?))";
   const bind = JSON.stringify(ids);
   return [
@@ -1127,8 +1121,6 @@ async function storedKeyProviderFor(
     .prepare(`SELECT DISTINCT provider FROM bot_provider_keys WHERE bot_id = ? ORDER BY provider ASC`)
     .bind(appId)
     .all<{ provider: string }>();
-  // Compare by the CANONICAL runtime id: a stored `gemini` key collides with a
-  // custom `google` declaration (and vice versa).
   for (const row of rows.results) {
     if (runtimeProviderId(row.provider) === canonical) return row.provider;
   }
@@ -1884,9 +1876,6 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         .bind(appId, decl.provider_id)
         .first<{ provider_id: string; base_url: string; api: string }>();
       const isNew = stored === null;
-      // Re-checked here (not only in the route) so a declaration write racing
-      // a legacy key/chain write still fails closed. Chain references matter on
-      // CREATE only; an UPDATE is the declaration's own chain.
       const legacyCollision = await findLegacyProviderCollision(
         db,
         appId,
@@ -2207,10 +2196,6 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         .bind(appId)
         .all<CustomProviderKeyJoinRow>();
       const pools = new Map<string, { decl: Omit<CustomProviderConsumerConfig, "api_keys">; keys: AppProviderKeyRow[] }>();
-      // A legacy key pool is the collision that actually merges credentials; a
-      // chain naming the declaration is how the custom provider is used, so it
-      // does not block the read. Canonical ids are compared, so a custom
-      // `google` declaration meets a stored legacy `gemini` pool.
       const canonicalKeyProviders = new Map<string, string>();
       if (res.results.some((row) => isLegacyRuntimeClaimedId(row.provider_id))) {
         const keyRows = await db
@@ -2223,10 +2208,6 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         }
       }
       for (const row of res.results) {
-        // A declaration sharing the builtin's runner id (or a retired id that
-        // still has a legacy key pool) would merge the two credentials and let
-        // the runner silently resolve to whichever definition wins. Fail closed
-        // here — before any decryption — so the run never starts.
         if (Object.values(PROVIDER_RUNTIME_IDS).includes(row.provider_id)) {
           throw new Error(
             `custom provider ${JSON.stringify(row.provider_id)} collides with a built-in provider's runtime id — remove or rename this stored declaration before reviews can run`,

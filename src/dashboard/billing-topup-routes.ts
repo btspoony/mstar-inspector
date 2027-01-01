@@ -1,12 +1,3 @@
-/**
- * The tenant Top-Up checkout face.
- *
- * Same guards as the subscription commands plus Top-Up eligibility (Free and
- * active Pro may buy; Unlimited and paid past-due past grace may not). The
- * client supplies identity, quantity, intent key and an optional same-workspace
- * return path; price, Credits and pack version come only from the server-side
- * pack snapshot pinned into the command journal.
- */
 import type { BillingGatewayCommandPayload } from "../contracts/billing";
 import { isPaidRowEntitledAt } from "../contracts/billing";
 import { isFlagEnabled } from "../admin/flags";
@@ -23,12 +14,6 @@ import {
 import { dispatchCommand, intentKeyOf } from "./billing-routes";
 import { isFreeTierPlan, UNLIMITED_PLAN_ID } from "./entitlement";
 
-/**
- * Validate the optional return path. It must be a same-origin, same-workspace
- * `/dashboard/<encoded ref>/...` path: no scheme/host, no protocol-relative
- * prefix, no backslash, no CR/LF (raw or percent-encoded), and no `..` segment
- * (raw or percent-encoded). Returns the normalized path or null.
- */
 function validReturnPath(
   value: unknown,
   workspaceRef: string,

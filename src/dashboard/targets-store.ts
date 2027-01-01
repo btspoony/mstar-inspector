@@ -75,7 +75,6 @@ export type ReviewTargetRow = {
   review_trigger_mode: ReviewTriggerMode;
   review_level: string | null;
   check_min_score: number;
-  /** Joined from the target's live workspace; present on getForExecution rows. */
   workspace_check_min_score?: number | null;
   workspace_default_review_trigger_mode?: string | null;
   workspace_default_review_level?: string | null;
@@ -179,14 +178,7 @@ export type CreateTargetInput = {
   repoOwner: string;
   repoName: string;
   createdBy: string;
-  /**
-   * The installation that admitted this repository during the caller's walk —
-   * the write-time legacy branch is bound to IT, so a binding of another
-   * installation never admits it. The add-repository route always passes it; a
-   * null (tests, legacy callers) simply cannot reach the legacy branch.
-   */
   installationId?: number | null;
-  /** Deployment mode, so the write's plan gate reads the same tier rule as the route. */
   mode: DeploymentMode;
 };
 
@@ -382,33 +374,12 @@ export function targetPlanOrPlatformGate(workspace: string, app: string, selfHos
 
 const TARGET_PLAN_OR_PLATFORM_GATE = targetPlanOrPlatformGate("?2", "?3", "?8");
 
-/**
- * The admission rule stated INSIDE the store's own create (`?2` workspace,
- * `?3` App, `?4` repo, `?9` installation — CREATE_TARGET_SQL's numbering):
- * App ownership, or a live legacy binding OF THE REPOSITORY'S OWN
- * INSTALLATION; a retired workspace admits nothing on either branch. A
- * KNOWN-REMOVED current installation refuses both (its repository list is
- * gone; a live or not-yet-seen installation keeps admitting).
- *
- * An installation ATTACHMENT alone never admits a NEW target: it proves the
- * installation is visible, not that its repositories are this workspace's.
- * `allowAttachment` is the repository-admin-proven write (`createAdmittedTarget`
- * with `repositoryProven`): the route proved the repository with GitHub, and
- * the attachment of that same installation is the fact that keeps a forged
- * repository id from landing — still subject to the removal tombstone.
- *
- * The one-live-holder rule is the DUPLICATE gate's: it matches by App and
- * repository (or owner/name), never by workspace, so it already covers a row
- * another workspace holds.
- */
 function targetAdmissionGate(
   workspace: string,
   app: string,
   installation: string,
   allowAttachment: boolean,
 ): string {
-  // One parenthesized unit: callers splice it after AND / NOT, and the
-  // multi-line body must never leak its internal AND NOT beyond the NOT.
   const branches = [
     `EXISTS (SELECT 1 FROM app_workspaces aw
              JOIN workspaces ow ON ow.id = aw.workspace_id AND ow.deleted_at IS NULL
@@ -433,20 +404,12 @@ function targetAdmissionGate(
 const TARGET_ADMISSION_GATE = targetAdmissionGate("?2", "?3", "?9", false);
 const PROVEN_ADMISSION_GATE = targetAdmissionGate("?2", "?3", "?9", true);
 
-/**
- * The identities a revival may match: the numeric repository id, or a legacy
- * row that predates `repo_id` and matches by owner/name case-insensitively.
- * A re-add of a name-only repository must keep its original row, history and
- * policy; ambiguity (more than one removed candidate) refuses instead of
- * guessing.
- */
 function legacyRevivalSql(alias: string, owner: string, name: string): string {
   return `(${alias}.repo_id IS NULL
             AND ${alias}.repo_owner = ${owner} COLLATE NOCASE
             AND ${alias}.repo_name = ${name} COLLATE NOCASE)`;
 }
 
-/** The legacy name-only count for this workspace/App/repository identity. */
 function legacyRevivalCountSql(
   alias: string,
   workspace: string,
@@ -494,21 +457,6 @@ function createTargetInsertSql(guard: string | null, proven: boolean): string {
      AND ${guard}`}`;
 }
 
-/**
- * The revival half of creation: the newest row this workspace removed for the
- * same repository becomes live again, so its reviews, pull requests, findings
- * and failures keep their `target_id` — removal is a detach, not a delete.
- * Names and the write stamp refresh; the policy columns
- * (`follow_workspace_defaults`, the review gates) and `created_at`/`created_by`
- * stay, because they are the record a re-add must not rewrite. The duplicate,
- * plan and admission gates are the INSERT's, restated inside the UPDATE
- * (transition numbering `?1` workspace, `?2` App, `?3` repo, `?4` owner,
- * `?5` name, `?6` installation).
- *
- * Self-hosted is a literal here: the plan gate's other operand is a bound
- * integer in the INSERT, and this statement carries only the values revival
- * needs.
- */
 function createTargetReviveSql(selfHosted: boolean, guard: string | null, proven: boolean): string {
   return `
   UPDATE review_targets
@@ -559,13 +507,6 @@ export function createTargetStatements<S extends TargetsStoreStatement>(
   db: { prepare(query: string): { bind(...values: unknown[]): S } },
   input: CreateTargetInput,
   guard: CreateTargetWriteGuard | null = null,
-   /**
-   * The caller proved this repository with GitHub's repository-admin answer, so
-   * an attachment of the named installation also admits it (owner and legacy
-   * binding still admit, and a KNOWN-REMOVED installation still refuses). The
-   * proof itself is the route's; the attachment is what keeps a forged
-   * repository id out of a workspace that holds no installation of it.
-   */
   options: { repositoryProven?: boolean } = {},
 ): { write: [S, S]; classify: S } {
   const proven = options.repositoryProven === true;
@@ -615,13 +556,6 @@ export function createTargetStatements<S extends TargetsStoreStatement>(
   };
 }
 
-/**
- * Classifies a zero-change insert in the same batch: an already-existing row is
- * a duplicate; otherwise the failed gate says which rule failed — the request
- * is not the platform App, or it is but the platform App is no longer visible
- * here. Reaching neither means the statement and this classifier disagree — a
- * bug, never a user-facing outcome.
- */
 function createTargetClassifySql(proven: boolean): string {
   return `
   SELECT (?2 = 1
@@ -673,19 +607,12 @@ export function classifyCreateTargetFacts(facts: CreateTargetFacts | undefined):
     throw new Error("targets-store: create changed no row and left no classification");
   }
   if (facts.duplicate === 1) return { outcome: "duplicate" };
-  // Two removed rows could both be the intended legacy target: refuse rather
-  // than guess which history/policy to keep.
   if (facts.legacy_ambiguous === 1) return { outcome: "legacy_ambiguous" };
   if (facts.plan_open !== 1) {
-    // One precedence with the route's pre-check: no platform App, then a
-    // platform App this workspace cannot use, then the wrong App.
     if (facts.platform_exists !== 1) return { outcome: "platform_app_unavailable" };
     if (facts.platform_visible !== 1) return { outcome: "platform_app_not_installed" };
     if (facts.is_platform !== 1) return { outcome: "platform_app_required" };
   }
-  // The admission gate answers last, the same order the route refuses in: the
-  // free/platform pre-check runs before its walk, so a workspace that is
-  // both off-plan and unadmitted hears the plan verdict first.
   if (facts.unclaimed === 1) return { outcome: "repo_unclaimed" };
   throw new Error("targets-store: create changed no row although every guard held");
 }
@@ -987,9 +914,6 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
   return {
     async create(input: CreateTargetInput): Promise<CreateTargetOutcome> {
       const { write, classify } = createTargetStatements(db, input);
-      // Revival, the insert and the classifier run in ONE batch, so a plan
-      // change during the caller's GitHub walk cannot slip between a check and
-      // the write.
       const results = await db.batch([...write, classify]);
       const written = write.reduce(
         (total, _statement, index) => total + (results[index]?.meta.changes ?? 0),
@@ -1207,11 +1131,6 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       return res.results;
     },
 
-    /**
-     * The live targets ONE workspace holds on this App. The add-repository
-     * dialog's "already added" answer is workspace-scoped, so its route reads
-     * this instead of every workspace's rows.
-     */
     async listLiveByWorkspaceBot(appId: string, workspaceId: string): Promise<ReviewTargetRow[]> {
       const res = await db
         .prepare(
@@ -1224,19 +1143,6 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       return res.results;
     },
 
-    /**
-     * The READ half of delivery resolution: pick the candidate target for
-     * `repo` and say what identity binding it still needs, writing NOTHING.
-     * The webhook resolver runs the delivery admission (`canUseRepo`) between
-     * this read and `bindRepoIdentity`, so an unauthorized delivery can never
-     * write an identity onto a row — not even the all-null placeholder's.
-     * Candidates: the live row holding `repo.id` (binding "none" when the
-     * names already match, "rename" to refresh them), else the one live row
-     * matching owner/name with `repo_id IS NULL` ("claim"; two candidates
-     * refuse), else — with an id only — the bot's single all-null row
-     * ("claim"). A null-id payload resolves a null-identity candidate only and
-     * never claims (R2).
-     */
     async selectByRepo(
       botId: string,
       repo: { id: number | null; owner: string; name: string },
@@ -1284,18 +1190,6 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       return { target: placeholders.results[0]!, binding: "claim" };
     },
 
-    /**
-     * The WRITE half of delivery resolution, run only after the resolver's
-     * delivery admission passed: apply the binding `selectByRepo` named, under
-     * the same uniqueness checks the one-shot resolver used AND the full
-     * admission predicate re-checked at the write itself — a known-removal
-     * (or a detached installation) landing between the check and the write finds
-     * the UPDATE already guarded and binds nothing. A lost race (zero
-     * changes) answers null so the caller drops the delivery like a miss
-     * instead of attributing it. The all-NULL placeholder is stricter than the
-     * rest: it takes an identity only under standing admission (owner or live
-     * legacy binding), exactly like the read that admitted the delivery.
-     */
     async bindRepoIdentity(
       botId: string,
       candidate: { target: ReviewTargetRow; binding: "none" | "rename" | "claim" },
@@ -1303,11 +1197,6 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       installationId: number | null,
     ): Promise<ReviewTargetRow | null> {
       const { target, binding } = candidate;
-      // The admission predicate's placeholders continue each statement's own
-      // numbering: rename binds ?1-3, so it reads ?4-6; the placeholder claim
-      // already binds ?1-7 and reads ?8-10 for its standing admission; the
-      // name-only claim binds ?1-5 and reads ?6-8. (app, installation,
-      // workspace) in that order.
       const admissionBind = [botId, installationId, target.workspace_id];
       if (binding === "none") return target;
       if (binding === "rename") {
@@ -1479,7 +1368,6 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
             : REVIEW_CONFIG_OVERRIDE_BITS[key];
       }
       if (config.follow !== undefined) {
-        // The legacy global switch states the mask outright and wins over bits.
         assignments.unshift("review_config_override_mask = ?");
         values.unshift(config.follow === 1 ? 0 : REVIEW_CONFIG_OVERRIDE_ALL);
       } else if (setBits !== 0 || clearBits !== 0) {
@@ -1497,22 +1385,6 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       return res.meta.changes > 0;
     },
 
-    /**
-     * Detach, not delete: in ONE batch the live workspace target is
-     * soft-deleted, and the live row IS the ownership fact — there is no
-     * second claim surface to release. The installation association
-     * (`workspace_installations`), the App chain and every historical
-     * review/PR/finding/failure row stay: they keep `target_id` for the
-     * revival a re-add performs.
-     *
-     * The guard lives INSIDE the batch: the soft-delete re-checks that the
-     * actor still holds a live owner/admin membership, so a demotion between
-     * the route's check and this write changes zero rows, and it requires the
-     * row's `updated_at` to still equal the caller's lookup stamp, so a detach
-     * followed by a revival between lookup and batch also changes zero rows.
-     * The probe names a zero-change refusal as `forbidden` (lost authority)
-     * vs `not_found` (already gone or superseded).
-     */
     async remove(
       workspaceId: string,
       targetId: string,

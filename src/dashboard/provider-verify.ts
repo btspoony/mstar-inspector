@@ -1,49 +1,3 @@
-/**
- * note: Provider-key verification for the provider-first settings flow
- * (spec v1.1-dashboard-platform §6.1/6.2) — dashboard side.
- *
- * The settings save route verifies a freshly typed key BEFORE anything is
- * stored: built-in providers hit their list-models endpoint (or a documented
- * auth probe when no models endpoint exists), custom providers probe the
- * declared base URL, and only a successful probe returns `ok` with THAT KEY's
- * model list to record as evidence (bot_provider_models). Verification is
- * outbound-only with
- * the as-typed key (never stored, never logged); storage afterwards goes
- * through the existing secretbox envelope (src/dashboard/secretbox.ts).
- *
- * Validation-only: every request is a GET to a models/identity endpoint.
- * Nothing here may POST to a chat-completion (or any inference) endpoint — a
- * key check never spends a model, and the review sandbox is the only place
- * inference happens. A provider with no key-rejecting models/usage endpoint
- * stays `unsupported` (console-managed) rather than gaining a chat probe.
- *
- * Boundary (architect decision Q2): this module imports NOTHING from
- * pipeline/review code. The endpoint map is keyed by the dashboard's own
- * PROVIDER_IDS mirror (src/dashboard/app-config-store.ts) and parity-locked
- * by tests — the pipeline's PROVIDERS envName mapping (runner injection
- * surface) is irrelevant here. Built-in specs come from the vendored omp
- * catalog contract: the sole builtin (OpenCode) has no omp
- * `validate "models-endpoint"` rule, so it keeps one documented entry. Every
- * other Provider is a template row and is verified through its custom
- * declaration's base URL, never here.
- *
- * Failure reasons are structured and documented per case:
- *   - `invalid_key`        401/403 — the provider refused the key (a 403 billing
- *                          refusal is still "this key cannot do this")
- *   - `quota_exhausted`    402, or any other non-2xx whose body names
- *                          credits/quota/billing — the provider's ACCOUNT is
- *                          spent; the key itself may still be valid
- *   - `rate_limited`       429 — the provider throttled the request; the key was
- *                          NOT judged. A 429 body cannot separate a spend fault
- *                          from a plain throttle (`RESOURCE_EXHAUSTED` and
- *                          "Quota exceeded" are both), so the status alone
- *                          decides and the copy names both causes
- *   - `unreachable`        network failure / timeout (10s AbortSignal.timeout)
- *   - `unexpected_response` the provider answered but not with a successful,
- *                           parseable verification response
- *   - `unsupported_provider` no endpoint mapping AND no probeable host
- *                           (per-resource-host providers — see the table)
- */
 
 import { PROVIDER_IDS_BUILTIN } from "../contracts/provider-catalog.generated";
 import { type CustomProviderApi } from "./app-config-store";
@@ -65,7 +19,6 @@ export type VerifyFailureReason =
   | "unexpected_response"
   | "unsupported_provider";
 
-/** Verification outcome: ok + cached models, or a structured failure. */
 type VerifyResult =
   | { ok: true; models: string[] }
   | { ok: false; reason: VerifyFailureReason };
@@ -95,7 +48,6 @@ export type VerifyDeps = {
  */
 export const verifyFetch: VerifyDeps["fetch"] = (...args) => globalThis.fetch(...args);
 
-/** Custom-provider declaration face (subset of AppCustomProvider, spec §6.1). */
 type CustomVerifyInput = {
   baseUrl: string;
   api: CustomProviderApi;
@@ -104,16 +56,6 @@ type CustomVerifyInput = {
 
 type VerifyAuth = "bearer" | "x-api-key" | "x-goog-api-key";
 
-/**
- * One provider's verification spec:
- *   - `models`  — GET the provider's authenticated list-models endpoint and
- *                 parse the model list (the verified-keys cache data source)
- *   - `probe`   — GET an identity/usage endpoint; any 2xx proves the key;
- *                 models stay [] (probe-only → empty dropdown + syntax-only
- *                 member validation, spec §6.2/§6.3)
- *   - `unsupported` — no key-rejecting models/usage endpoint exists, so the
- *                 key stays console-managed (never an inference probe)
- */
 type ProviderVerifySpec =
   | { kind: "models"; url: string; auth: VerifyAuth; anthropicVersion?: boolean; keyRejecting?: true }
   | { kind: "probe"; url: string; auth: VerifyAuth; keyRejecting?: true }
@@ -508,15 +450,6 @@ export function modelIdsForProtocol(entries: readonly ModelListEntry[], api: Cus
   return entries.filter((entry) => entryServesProtocol(entry, api)).map((entry) => entry.id);
 }
 
-/**
- * One declared provider's model vocabulary, as its own endpoint states it.
- * `entries` keep the provider's own spelling (never normalized: one provider
- * may serve `org/Model` ids on its chat endpoint and bare ids on its messages
- * endpoint, and either form is correct where it is correct). `endpoints` is the
- * provider's own `supported_endpoints` claim, or null when it states none.
- * `keyless` marks a failure raised by a request that carried NO credential, so
- * the caller can tell "this endpoint needs a key" from "the key was rejected".
- */
 type ModelListEntry = { id: string; endpoints: readonly string[] | null };
 type ModelListFetchResult =
   | { ok: true; entries: ModelListEntry[] }

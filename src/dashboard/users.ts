@@ -6,7 +6,6 @@ export type DashboardUserRow = {
   role: "admin" | "member";
   created_at: string;
   invited_by: string | null;
-  /** Nullable migration 0176 column; present on every row read from the table. */
   github_created_at?: string | null;
 };
 
@@ -184,10 +183,6 @@ export async function isLoginRemoved(db: DashboardD1, login: string): Promise<bo
   return row !== null;
 }
 
-/**
- * Refused while the user is the last owner of any live workspace, carried by
- * every statement of the removal batch so a refusal writes nothing anywhere.
- */
 const SOLE_OWNER_GUARD = `
   NOT EXISTS (
     SELECT 1 FROM workspace_members m
@@ -220,8 +215,6 @@ async function removeUser(db: DashboardD1, id: string, removedBy: string | null)
     db
       .prepare(`DELETE FROM workspace_members WHERE user_id = ? AND ${SOLE_OWNER_GUARD}`)
       .bind(id, id),
-    // Rollback-only artifact (migration 0131, runtime-unused since 0168) whose
-    // claimed_by FK would otherwise block the users-row delete.
     db
       .prepare(`DELETE FROM installation_repo_claims WHERE claimed_by = ? AND ${SOLE_OWNER_GUARD}`)
       .bind(id, id),

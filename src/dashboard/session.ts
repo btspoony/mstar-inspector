@@ -36,7 +36,6 @@ const LAST_WORKSPACE_KIND = "last-workspace";
  * strict legacy key set `{login, name?, iat, exp}` (span-bounded).
  */
 export type SessionPayload = {
-  /** Absent only on a legacy cookie minted before the marker existed. */
   kind?: "session";
   login: string;
   name?: string;
@@ -140,12 +139,6 @@ export async function createSessionValue(
   return signValue(JSON.stringify(payload), secret);
 }
 
-/**
- * The keys a pre-`kind` session could carry. A legacy token must use ONLY these:
- * every other same-secret payload (setup intent, bind state, manifest state,
- * first-instance marker) has different keys or its own `kind`, so this shape
- * check cannot widen into accepting one of them.
- */
 const LEGACY_SESSION_KEYS: Record<string, true> = {
   login: true,
   name: true,
@@ -187,7 +180,6 @@ export async function readSessionValue(
   if (payload.kind === SESSION_KIND) return payload as SessionPayload;
   if ("kind" in payload) return null;
 
-  // Legacy shape: the previous issuer wrote exactly these keys and nothing else.
   const keys = Object.keys(payload);
   if (!keys.every((key) => LEGACY_SESSION_KEYS[key] === true)) return null;
   if (typeof payload.iat !== "number") return null;

@@ -44,7 +44,6 @@ export const MANIFEST_STATE_MAX_AGE_SEC = 600;
 export const MANIFEST_HOLD_MAX_AGE_SEC = 600;
 const GITHUB_MANIFEST_CREATE_URL = "https://github.com/settings/apps/new";
 
-/** The App's user-authorization redirect — GitHub refuses authorize without it. */
 const APP_USER_AUTHORIZATION_CALLBACK_PATH = "/dashboard/oauth/app-callback";
 
 /**
@@ -101,7 +100,6 @@ type ManifestPayload = {
     checks: "write";
   };
 };
-/** Manifest App name prefix; GitHub rejects App names over 34 characters. */
 const APP_NAME_PREFIX = "mstar-inspector-";
 const GITHUB_APP_NAME_MAX_LENGTH = 34;
 
@@ -220,9 +218,7 @@ export type ManifestConversion = {
   slug: string | null;
   pem: string;
   webhook_secret: string;
-  /** The App's public OAuth identifier — stored plainly, never a secret. */
   client_id: string;
-  /** OAuth client secret — sealed by the commit, never logged or returned. */
   client_secret: string;
 };
 
@@ -367,12 +363,6 @@ export async function encryptHoldValue(payload: ManifestHoldPayload, secret: str
   return base64urlEncode(value);
 }
 
-/**
- * The hold cookie exactly as the callback sends it, with the browser budget
- * checked on the COMPLETE `Set-Cookie` value: name, encrypted payload and
- * attributes. `too_large` is a refusal, not a truncation — a silently shortened
- * cookie would fail to decrypt at the commit and strand the flow.
- */
 type ManifestHoldCookie =
   | { kind: "ok"; cookie: string; bytes: number }
   | { kind: "too_large"; bytes: number };
