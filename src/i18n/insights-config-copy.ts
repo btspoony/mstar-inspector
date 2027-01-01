@@ -6,6 +6,10 @@ const enCopy = {
       openQueue: "Open filtered PR queue for {repo}",
       openQueueAll: "Open filtered PR queue",
     },
+    kpi: {
+      zeroDelta: "+0",
+      vsPrev: "vs previous",
+    },
   },
   targets: {
     columnApp: "App",
@@ -58,6 +62,10 @@ const zhCopy: CopyShape<typeof enCopy> = {
     hotspots: {
       openQueue: "打开 {repo} 的筛选 PR 队列",
       openQueueAll: "打开筛选 PR 队列",
+    },
+    kpi: {
+      zeroDelta: "+0",
+      vsPrev: "较上一周期",
     },
   },
   targets: {

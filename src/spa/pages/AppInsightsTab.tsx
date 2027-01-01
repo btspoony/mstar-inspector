@@ -421,15 +421,19 @@ const KPI_STRIP_CLASS =
   "grid auto-rows-fr gap-px border-y border-(--border-subtle) bg-(--border-subtle)";
 const KPI_CELL_CLASS =
   "flex h-full flex-col items-center justify-center bg-(--surface-page) px-(--spacing-4) py-3 text-center";
+const KPI_META_CLASS =
+  "typo-meta-12 text-(length:--typo-meta-12-size) leading-(--typo-meta-12-line) tracking-(--typo-meta-12-tracking) text-(--text-muted)";
 
-/** Dawn Brass hairline KPI cell: monochrome, label + numeral value, breakdown in hover `title`. */
+/** Dawn Brass hairline KPI cell: monochrome, label + numeral value + neutral delta, breakdown in hover `title`. */
 function KpiCard({
+  locale,
   slot,
   label,
   value,
   title,
   ariaLabel,
 }: {
+  locale: SpaBoot["locale"];
   slot: string;
   label: string;
   value: string | number;
@@ -438,14 +442,19 @@ function KpiCard({
 }) {
   return (
     <div data-slot={slot} title={title} aria-label={ariaLabel} className={KPI_CELL_CLASS}>
-      <span className="typo-meta-12 text-(length:--typo-meta-12-size) leading-(--typo-meta-12-line) tracking-(--typo-meta-12-tracking) text-(--text-muted)">
-        {label}
-      </span>
+      <span className={KPI_META_CLASS}>{label}</span>
       <span
         data-slot="metric-value"
         className="typo-numeral-28 mt-1 font-display font-semibold text-(length:--typo-numeral-28-size) leading-(--typo-numeral-28-line) tracking-(--typo-numeral-28-tracking) tabular-nums text-(--text-primary)"
       >
         {value}
+      </span>
+      <span
+        data-slot="kpi-delta"
+        title={tc(locale, "insights.kpi.vsPrev")}
+        className={cn(KPI_META_CLASS, "mt-0.5 tabular-nums")}
+      >
+        {tc(locale, "insights.kpi.zeroDelta")}
       </span>
     </div>
   );
@@ -549,6 +558,7 @@ function InsightsCardTable<T>({
 function ChartCard({
   locale,
   title,
+  subtitle,
   filename,
   csvRows,
   tooltip,
@@ -556,6 +566,7 @@ function ChartCard({
 }: {
   locale: SpaBoot["locale"];
   title: string;
+  subtitle?: string;
   filename: string;
   csvRows: readonly (readonly (string | number | null | undefined)[])[];
   tooltip?: string;
@@ -564,8 +575,15 @@ function ChartCard({
   const csvLabel = t(locale, "insights.downloadCsv");
   return (
     <section className={PANEL_PAD_CLASS} title={tooltip}>
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <h3 className="text-xs font-semibold text-(--text-primary)">{title}</h3>
+      <div className="mb-2 flex items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <h3 className="text-xs font-semibold text-(--text-primary)">{title}</h3>
+          {subtitle !== undefined ? (
+            <p data-slot="chart-subtitle" className={KPI_META_CLASS}>
+              {subtitle}
+            </p>
+          ) : null}
+        </div>
         <button
           type="button"
           data-slot="chart-csv"
@@ -687,6 +705,7 @@ export function TokenUsageCharts({
         {kpis.map((cell) => (
           <KpiCard
             key={cell.label}
+            locale={locale}
             slot="token-usage-kpi"
             label={cell.label}
             value={cell.value}
@@ -904,6 +923,7 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
         {kpis.map((cell) => (
           <KpiCard
             key={cell.label}
+            locale={locale}
             slot="insights-kpi"
             label={cell.label}
             value={cell.value}
@@ -934,6 +954,7 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
         <ChartCard
           locale={locale}
           title={t(locale, "insights.trend")}
+          subtitle={trendSummary}
           filename="insights-trend.csv"
           csvRows={trendCsvRows}
           tooltip={trendSummary}
@@ -1326,6 +1347,7 @@ export function QualityMetricsSection({
         {kpis.map((cell) => (
           <KpiCard
             key={cell.label}
+            locale={locale}
             slot="insights-quality-kpi"
             label={cell.label}
             value={cell.value}

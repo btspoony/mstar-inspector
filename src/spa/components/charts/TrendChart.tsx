@@ -1,4 +1,4 @@
-import { Bar as RBar, BarChart as RBarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
+import { CartesianGrid, Line, LineChart as RLineChart, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
 import { CHART_FRAME_HEIGHT } from "./chartMetrics";
 import { chartClasses } from "./chartSlots";
@@ -20,7 +20,7 @@ const AXIS_H = 20;
 const Y_AXIS_W = 28;
 
 const REVIEWS = chartClasses(5);
-const FINDINGS = chartClasses(3);
+const FINDINGS = chartClasses(1);
 
 export function TrendChart({
   points,
@@ -37,7 +37,7 @@ export function TrendChart({
 
   return (
     <div ref={containerRef}>
-      <RBarChart
+      <RLineChart
         data={points}
         width={width}
         height={CHART_H}
@@ -45,7 +45,7 @@ export function TrendChart({
         className="chart-frame"
         style={{ width: "100%", height: "auto" }}
         role="img"
-        {...{ "aria-label": ariaLabel }}
+        {...{ "aria-label": ariaLabel, "data-chart": "trend" }}
         title={ariaLabel}
       >
         <CartesianGrid vertical={false} strokeDasharray="3 3" />
@@ -69,15 +69,27 @@ export function TrendChart({
           labelStyle={{ color: "var(--text-primary)", fontWeight: 500 }}
           itemStyle={{ color: "var(--text-secondary)" }}
         />
-        <RBar dataKey="reviews" name={seriesLabels.reviews} className={REVIEWS.fill} radius={[4, 4, 0, 0]} isAnimationActive={false} />
-        <RBar
-          dataKey="findings"
-          name={seriesLabels.findings}
-          className={FINDINGS.fill}
-          radius={[4, 4, 0, 0]}
+        <Line
+          type="monotone"
+          dataKey="reviews"
+          name={seriesLabels.reviews}
+          className={REVIEWS.stroke}
+          strokeWidth={2}
+          dot={{ r: 3, strokeWidth: 2 }}
+          activeDot={{ r: 4 }}
           isAnimationActive={false}
         />
-      </RBarChart>
+        <Line
+          type="monotone"
+          dataKey="findings"
+          name={seriesLabels.findings}
+          className={FINDINGS.stroke}
+          strokeWidth={2}
+          dot={{ r: 3, strokeWidth: 2 }}
+          activeDot={{ r: 4 }}
+          isAnimationActive={false}
+        />
+      </RLineChart>
       <div className="chart-legend">
         <span className="chart-legend-item">
           <span className={`chart-legend-swatch ${REVIEWS.swatch}`} aria-hidden="true" />

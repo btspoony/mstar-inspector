@@ -97,10 +97,11 @@ describe("TrendChart render (recharts face)", () => {
     { week: "2026-08-24", reviews: 3, findings: 4 },
   ];
 
-  test("renders an svg role=img with the aria-label, the dual-series legend, and swatches matching bar fills", async () => {
+  test("renders an svg role=img with the aria-label, the dual-series legend, and swatches matching line strokes", async () => {
     const html = await trendChart(weeks);
     expect(html).toContain('role="img"');
     expect(html).toContain('aria-label="Weekly trend"');
+    expect(html).toContain('data-chart="trend"');
     expect(html).toContain("<title>Weekly trend</title>");
     const reviews = html.indexOf(">Reviews</span>");
     const findings = html.indexOf(">Findings</span>");
@@ -113,24 +114,32 @@ describe("TrendChart render (recharts face)", () => {
     expect(reviews).toBeLessThan(secondSwatch);
     expect(secondSwatch).toBeLessThan(findings);
     expect(resolveDeclared(swatches[0]!, "background-color")).toBe("var(--chart-5)");
-    expect(resolveDeclared(swatches[1]!, "background-color")).toBe("var(--chart-3)");
-    const fills = new Set(seriesClasses(html).map((classes) => resolveDeclared(classes, "fill")));
-    expect(fills).toEqual(new Set(["var(--chart-5)", "var(--chart-3)"]));
-    for (const [swatch, slot] of [[swatches[0]!, 5], [swatches[1]!, 3]] as const) {
+    expect(resolveDeclared(swatches[1]!, "background-color")).toBe("var(--chart-1)");
+    const strokeClasses = [...html.matchAll(/<g class="recharts-layer recharts-line (chart-stroke-[0-9]+)"/g)].map(
+      (match) => match[1]!,
+    );
+    expect(strokeClasses).toEqual(["chart-stroke-5", "chart-stroke-1"]);
+    const strokes = new Set(strokeClasses.map((classes) => resolveDeclared(classes, "stroke")));
+    expect(strokes).toEqual(new Set(["var(--chart-5)", "var(--chart-1)"]));
+    for (const [swatch, slot] of [[swatches[0]!, 5], [swatches[1]!, 1]] as const) {
       expect(resolveDeclared(swatch, "background-color")).toBe(
         resolveDeclared(chartClasses(slot).fill, "fill"),
       );
     }
   });
 
-  test("each week carries the two grouped series bars (2 weeks × 2 series)", async () => {
-    expect((await trendChart(weeks)).split("<path").length - 1).toBe(4);
+  test("each series renders one line curve with its token stroke class and no bars", async () => {
+    const html = await trendChart(weeks);
+    expect(html).not.toContain("recharts-rectangle");
+    expect(html.split('class="recharts-curve recharts-line-curve"').length - 1).toBe(2);
   });
 
-  test("a non-zero bar height tracks the value scale (proportion face, F-01 class)", async () => {
-    expect(await trendChart(weeks)).toMatch(
-      new RegExp(`<path [^>]*class="recharts-rectangle ${chartClasses(3).fill}"[^>]*height="142"`),
-    );
+  test("line curves track the value scale (proportion face, F-01 class)", async () => {
+    const html = await trendChart(weeks);
+    const curves = [...html.matchAll(/<path name="(Reviews|Findings)" class="recharts-curve recharts-line-curve"[^>]*d="([^"]+)"/g)];
+    expect(curves.map((match) => match[1])).toEqual(["Reviews", "Findings"]);
+    expect(new Set(curves.map((match) => match[2])).size).toBe(2);
+    for (const match of curves) expect(match[2]).toContain("L");
   });
 
   test("date labels are the pinned M/D format in every locale (2026-09-16 user-feedback pin)", async () => {
@@ -169,9 +178,9 @@ describe("TrendChart render (recharts face)", () => {
     expect(html).toContain("Findings");
   });
 
-  test("a single week renders both series (no division blowups)", async () => {
+  test("a single week renders both series dots (no division blowups)", async () => {
     const html = await trendChart([{ week: "2026-08-17", reviews: 2, findings: 1 }]);
-    expect(html.split("<path").length - 1).toBe(2);
+    expect(html.split("<circle").length - 1).toBe(2);
     expect(html).toContain("8/17");
   });
 
@@ -550,9 +559,10 @@ describe("chart sources keep the no-raw-hex token discipline (global constraint)
 describe("the closed chart vocabulary shares one fill token per slot (D14)", () => {
   test("every slot's fill and legend swatch both read --chart-{n}", () => {
     for (const slot of CHART_SLOTS) {
-      const { fill, swatch } = chartClasses(slot);
+      const { fill, swatch, stroke } = chartClasses(slot);
       expect(resolveDeclared(fill, "fill"), fill).toBe(`var(--chart-${slot})`);
       expect(resolveDeclared(swatch, "background-color"), swatch).toBe(`var(--chart-${slot})`);
+      expect(resolveDeclared(stroke, "stroke"), stroke).toBe(`var(--chart-${slot})`);
       expect(resolveDeclared(swatch, "background-color")).toBe(resolveDeclared(fill, "fill"));
     }
     expect(CHARTS_CSS).toContain("font-variant-numeric: tabular-nums");
