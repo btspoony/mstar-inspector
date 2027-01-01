@@ -218,7 +218,6 @@ describe("workspace-bot-pr-policy helpers and store", () => {
       isBotLoginAllowed("dependabot[bot]", { mode: "all", allowlist: [] }, "inspector-bot"),
     ).toBe(true);
 
-    // DEFAULT_BOT_PR_POLICY and its allowlist array are frozen.
     expect(Object.isFrozen(DEFAULT_BOT_PR_POLICY)).toBe(true);
     expect(Object.isFrozen(DEFAULT_BOT_PR_POLICY.allowlist)).toBe(true);
   });

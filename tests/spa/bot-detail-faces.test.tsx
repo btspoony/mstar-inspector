@@ -1,5 +1,5 @@
 /**
- * Task 8: ONE bot route, two faces. These pins mount `BotDetailPage` against a
+ * ONE bot route, two faces. These pins mount `BotDetailPage` against a
  * stubbed network and assert the face contract end to end:
  *
  *   owner    — 概览/配置 tabs, the full config machinery, pricing and archive;
@@ -8,6 +8,7 @@
  *   unshared — the multiplier is ×1, disabled, with the shared-only note;
  *   archived — the banner to both faces, restore for the owner, a locked
  *              config face, and nothing at all for the consumer.
+ * See docs/specs/feature/app-detail-visibility.md.
  */
 import { describe, expect, test } from "bun:test";
 import type { Element as DomElement, HTMLElement as DomHTMLElement, Window } from "happy-dom";

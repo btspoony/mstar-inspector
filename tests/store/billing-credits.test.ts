@@ -151,7 +151,6 @@ function debitInput(overrides: Partial<CreditDebitInput> = {}): CreditDebitInput
   };
 }
 
-/** Compose the debit and run its statements as one batch, like Task 8 will. */
 async function runDebit(database: TestD1, input: CreditDebitInput) {
   const prepared = await creditDebitStatements(database, input);
   if (prepared.statements.length > 0) await database.batch(prepared.statements);

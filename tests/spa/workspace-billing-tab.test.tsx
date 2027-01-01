@@ -788,8 +788,6 @@ describe("WorkspaceSettingsPage billing integration", () => {
   });
 });
 
-// Dynamic import of WorkspaceBillingProvider avoids breaking pre-existing billing-tab tests
-// at the Task 1 red baseline while src/spa/workspace-billing.tsx does not yet exist.
 describe("WorkspaceBillingTab Top-Up context integration, Past Due and cancellation", () => {
   async function mountUnderProvider(options: {
     locale?: "en" | "zh_CN";

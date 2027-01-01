@@ -180,10 +180,6 @@ function directReadFiles(): string[] {
     .sort();
 }
 
-// Post-split truth: every one of these files' review_bots reads moved to
-// github_apps (Tasks 3–4 converted the publishing/ops trees); grep finds zero
-// remaining references in any of them. The bot table is read by the store
-// alone — the allowlist is the proof, not a leftover.
 const MAINTENANCE_SITES: Record<string, number> = {
   // `readBotMultiplier` prices a review from a bot the caller may not own: a
   // SHARED bot's stored factor is intentionally readable across tenants. The

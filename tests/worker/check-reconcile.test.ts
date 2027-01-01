@@ -787,10 +787,6 @@ describe("a launch whose paid result is durable but whose Check is still open (I
   });
 });
 
-// note: ---------------------------------------------------------------------------
-// Proof-based terminal conclusions for an expired attempt
-// ---------------------------------------------------------------------------
-
 describe("expired attempt → terminal conclusion from persisted proof (spec §7.9)", () => {
   test("a normal publication whose applied review meets the gate concludes success and marks observed", async () => {
     const db = seededDb();
@@ -7184,8 +7180,6 @@ describe("owed Check reconciliation (§7.2)", () => {
     db.raw
       .prepare("UPDATE check_recovery_owed SET next_attempt_ms = ? WHERE trigger_id = 'comment:9001'")
       .run(clock);
-    // Replay: the same linked terminal row is resumed and the correction is
-    // actually sent from the proof.
     const pushed: CheckConclusion[] = [];
     const fetchStub = stubFetch();
     try {

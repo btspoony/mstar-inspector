@@ -609,9 +609,10 @@ describe("F2-2 — the RP domain is enforced AT THE CHARGE, on every path", () =
   test("a stored multiplier past the WRITE bound still charges at its price", async () => {
     const db = createMigratedTestD1();
     seedUsageBot(db);
-    // 1001 is outside what a NEW bot may be priced with, and its price
-    // (6 × 1001) is representable. The bound is a write bound: a row priced
-    // before it existed must meter, not lose the spend.
+    // BOT_MULTIPLIER_MAX + 1 is outside what a NEW bot may be priced with, and
+    // its price (6 × (BOT_MULTIPLIER_MAX + 1)) is representable. The bound is a
+    // write bound: a row priced before it existed must meter, not lose the spend.
+    // See docs/specs/feature/app-detail-visibility.md.
     expect(
       await chargeUsage(db, {
         ...USAGE,
@@ -723,8 +724,9 @@ describe("F2-2 — the RP domain is enforced AT THE CHARGE, on every path", () =
     const db = createMigratedTestD1();
     seedUsageBot(db);
     // The shipped v1 profile's deep weight (6) at the largest multiplier is
-    // 6,000 RP: a whole number inside the ceiling domain, so it must CHARGE.
-    // The guard refuses only what no ceiling could bound.
+    // 6 × BOT_MULTIPLIER_MAX (60 RP): a whole number inside the ceiling domain,
+    // so it must CHARGE. The guard refuses only what no ceiling could bound.
+    // See docs/specs/feature/app-detail-visibility.md.
     expect(
       await chargeUsage(db, { ...USAGE, executionToken: "max-pair", multiplier: BOT_MULTIPLIER_MAX, level: "deep" }),
     ).toEqual({ charged: true });

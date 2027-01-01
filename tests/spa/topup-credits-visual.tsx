@@ -352,7 +352,6 @@ const prDetailProps = {
   prKey: PR_KEY,
   prRef: { owner: "synth", repo: "web", number: PR_NUMBER },
   onBack: () => {},
-  // Added by Task 4 (optional props on PullRequestDetail):
   deploymentMode,
   planId: effectivePlanId,
   canManage,

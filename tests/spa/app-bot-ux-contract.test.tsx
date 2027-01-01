@@ -1,9 +1,9 @@
 /**
- * Task 10: the ADR acceptance criteria that only hold ACROSS surfaces.
+ * The ADR acceptance criteria that only hold ACROSS surfaces.
  *
- * Each screen already pins its own face (Tasks 5–9). This suite pins the rules
- * that are only true when you read the App faces, the bot faces and the bots
- * list together:
+ * Each screen already pins its own face. This suite pins the rules that are
+ * only true when you read the App faces, the bot faces and the bots list
+ * together:
  *
  *   1. relation → face   the same App renders differently for its installer and its creator
  *   2. tab sets          creator exactly three, every other face none
@@ -15,6 +15,7 @@
  *
  * Fixtures are built locally and minimally on purpose: importing another test's
  * fixture would let one file's shape silently redefine this contract.
+ * See docs/specs/feature/app-detail-visibility.md.
  */
 import { describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
