@@ -219,7 +219,7 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
     );
   }
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-6 mobile:gap-2 mobile:[&_[data-slot=page-header]]:sr-only">
       {search.pr === "" ? (
         <PageHeader
           title={t(locale, "pullRequests.queueTitle")}

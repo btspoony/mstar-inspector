@@ -26,6 +26,8 @@ const TARGETS = [...SPA_TARGETS, ...PRIMITIVE_TARGETS];
 const ARBITRARY_COLOUR = /\[(#[0-9a-fA-F]{3,8})/g;
 const ARBITRARY_GEOMETRY = /\[(\d+px|calc\(|color-mix\()/g;
 const DOCUMENTED_MEASURE = /max-w-\[(?:1280|880|960|720)px\]/g;
+// Locked OD-004 detail contract requires max-[700px]:grid-cols-2 on ScoreEvidenceStrip.
+const DOCUMENTED_BREAKPOINT = /max-\[700px\]/g;
 const HEX_OUTSIDE_FN = /#[0-9a-fA-F]{3,8}\b/g;
 const FN_SPAN = /\b(?:rgba|hsl)a?\([^)]*\)/g;
 const PALETTE_UTILITY = new RegExp(PALETTE_UTILITY_SOURCE, "g");
@@ -41,7 +43,11 @@ const COLOUR_RULES: GuardRule[] = [
 ];
 
 const PAGE_RULES: GuardRule[] = [
-  { label: "arbitrary-value", re: ARBITRARY_GEOMETRY, strip: DOCUMENTED_MEASURE },
+  {
+    label: "arbitrary-value",
+    re: ARBITRARY_GEOMETRY,
+    strip: new RegExp(`${DOCUMENTED_MEASURE.source}|${DOCUMENTED_BREAKPOINT.source}`, "g"),
+  },
   ...COLOUR_RULES,
 ];
 

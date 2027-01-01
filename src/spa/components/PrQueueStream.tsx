@@ -301,13 +301,13 @@ export function PrQueueStream({
   );
 
   return (
-    <div ref={rootRef} data-slot="pr-queue-stream" data-overflow-probe className="flex min-w-0 flex-col gap-4">
-      <div data-overflow-probe className="flex flex-wrap items-center justify-between gap-2.5 max-[850px]:gap-2">
+    <div ref={rootRef} data-slot="pr-queue-stream" data-overflow-probe className="flex min-w-0 flex-col gap-4 mobile:gap-2">
+      <div data-overflow-probe className="flex flex-wrap items-center justify-between gap-2.5 mobile:gap-1">
         {suppressResults ? null : (
           <div
             role="group"
             aria-label={t(locale, "pullRequests.columnState")}
-            className="flex flex-wrap items-center gap-1 max-[850px]:w-full max-[850px]:flex-nowrap max-[850px]:overflow-x-auto"
+            className="flex flex-wrap items-center gap-1 mobile:w-full mobile:flex-nowrap mobile:overflow-x-auto"
           >
             {STATE_FILTERS.map((id) => (
               <button
@@ -317,7 +317,7 @@ export function PrQueueStream({
                 aria-pressed={stateFilter === id}
                 onClick={() => setStateFilter(id)}
                 className={cn(
-                  "orbit-tab inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md border border-(--border-subtle) px-2 py-1 text-xs whitespace-nowrap transition-colors duration-(--duration-fast) ease-(--ease-in-out) max-[850px]:min-h-11",
+                  "orbit-tab inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md border border-(--border-subtle) px-2 py-1 text-xs whitespace-nowrap transition-colors duration-(--duration-fast) ease-(--ease-in-out) mobile:min-h-11",
                   stateFilter === id
                     ? "border-(--border-strong) bg-(--surface-raised) font-medium text-(--text-primary)"
                     : "text-(--text-muted) hover:border-(--border-default) hover:text-(--text-primary)",
@@ -331,7 +331,7 @@ export function PrQueueStream({
             ))}
           </div>
         )}
-        <div className="flex w-full flex-wrap items-center gap-2 max-[850px]:flex-nowrap md:w-auto">
+        <div className="flex w-full flex-wrap items-center gap-2 mobile:flex-nowrap md:w-auto">
           {suppressResults ? null : (
             <>
               <span className="hidden text-xs text-(--text-faint) 2xl:inline">
@@ -406,7 +406,7 @@ export function PrQueueStream({
               key={group.id}
               data-group={group.id}
               aria-label={groupLabel}
-              className="flex min-w-0 flex-col gap-2"
+              className="flex min-w-0 flex-col gap-2 mobile:gap-1"
             >
               <div className="flex items-center gap-2 px-0.5 text-xs font-semibold tracking-wide text-(--text-muted) uppercase">
                 {group.id === "reviewing" ? (
