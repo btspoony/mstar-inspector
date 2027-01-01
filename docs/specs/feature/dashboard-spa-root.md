@@ -45,7 +45,7 @@ The Inspector SPA serves a minimal Dawn Brass Atelier Hero landing page on the b
   - `data-slot="home-hero"` on its root element;
   - a Dawn Brass + L3b delivery summary card (`data-slot="home-summary-card"`) on `surface-card` with a hairline border: the L3b `Logo` alongside `home.summary.title`, a `home.summary.description` paragraph, and a three-item list (`home.summary.items.review.*`, `home.summary.items.fixPrompt.*`, `home.summary.items.insights.*`) describing review, Fix Prompt, and quality-insights capabilities. All strings come from localized i18n in English and Chinese; there is no `home-hero-score`, `94 / 100` score, progress bar, gray-dot/gray-bar placeholder skeleton, or fabricated live metric;
   - the brand `Logo` plus the `nav.brand` wordmark;
-  - one concise localized subtitle (`home.subtitle`, English and Chinese variants);
+  - the localized hero heading (`home.title`, decoupled from `login.title`, with no subtitle above the CTA);
   - one primary CTA `<a href="/dashboard">` labeled `Enter Dashboard →` (`en`) or `进入 Dashboard →` (`zh_CN`);
   - a Dark/Light theme toggle that updates `document.documentElement.dataset.theme` and persists `light` | `dark` under the primary key `localStorage["mstar-theme"]` while mirroring the legacy `localStorage["mstar.dashboard.theme"]` key, plus a ZH/EN locale toggle posting `locale` to `/dashboard/locale` and writing `localStorage["mstar-locale"]` (`"zh"` | `"en"`).
 - Styling uses semantic design tokens (`--surface-page`, `--text-primary`, `--text-secondary`, `--border-subtle`) and standard Tailwind classes only; `dark:` variants, literal hex colors, and arbitrary pixel geometry are disallowed.

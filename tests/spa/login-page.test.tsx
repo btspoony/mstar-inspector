@@ -36,16 +36,14 @@ describe("LoginPage R-LOGIN face and real auth behavior", () => {
     const cases = [
       {
         locale: "en",
-        title: "Score and Secure your delivery",
-        subtitle: "Autonomously reviews and secures every pull request with your own models.",
+        title: "Sign in to Console",
         cta: "Sign in with GitHub",
         trust: "Read-only sandbox · Cross-round re-check · Your own models",
         footer: "Sign in with GitHub to create a workspace or join a team.",
       },
       {
         locale: "zh_CN",
-        title: "量化并守护每次交付",
-        subtitle: "使用自选模型，全自动审查并把关每一次 Pull Request。",
+        title: "登录控制台",
         cta: "使用 GitHub 登录",
         trust: "只读隔离沙箱 · 自动跨轮复验 · 自选模型",
         footer: "使用 GitHub 账号创建工作区或加入团队。",
@@ -60,13 +58,15 @@ describe("LoginPage R-LOGIN face and real auth behavior", () => {
         const text = win.document.body.textContent ?? "";
         expect(win.document.body.textContent).toContain("Morning Star Inspector");
         expect(text).toContain(item.title);
-        expect(text).toContain(item.subtitle);
         expect(text).toContain(item.trust);
         expect(text).toContain(item.footer);
         expect(text).not.toContain("—");
+        const heading = win.document.querySelector("h1");
         expect(win.document.querySelector("h1, h2, [data-slot='card-title']")?.textContent).toBe(item.title);
 
         const form = win.document.querySelector('form[action="/dashboard/login"]');
+        expect(heading?.nextElementSibling).toBe(form!);
+        expect(heading?.parentElement?.querySelectorAll("p")).toHaveLength(1);
         expect(form?.getAttribute("method")?.toLowerCase()).toBe("post");
         const submit = form?.querySelector('button[type="submit"]');
         expect(submit?.textContent).toBe(item.cta);

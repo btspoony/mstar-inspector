@@ -138,15 +138,13 @@ function expectedCopyFor(group: LaunchV2ScenarioName, locale: Locale) {
   const rLogin =
     locale === "zh_CN"
       ? {
-          title: "量化并守护每次交付",
-          subtitle: "使用自选模型，全自动审查并把关每一次 Pull Request。",
+          title: group === "login" ? "登录控制台" : "自动化研发的验证回路",
           primary: group === "login" ? "使用 GitHub 登录" : "进入控制台",
           trust: "只读隔离沙箱 · 自动跨轮复验 · 自选模型",
           footer: "使用 GitHub 账号创建工作区或加入团队。",
         }
       : {
-          title: "Score and Secure your delivery",
-          subtitle: "Autonomously reviews and secures every pull request with your own models.",
+          title: group === "login" ? "Sign in to Console" : "The verification loop for code",
           primary: group === "login" ? "Sign in with GitHub" : "Enter Dashboard",
           trust: "Read-only sandbox · Cross-round re-check · Your own models",
           footer: "Sign in with GitHub to create a workspace or join a team.",
@@ -422,9 +420,22 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                 let sheenVerified = false;
                 if (exp.group === "login" || exp.group === "home") {
                   const r = exp.rLogin;
-                  for (const line of [r.title, r.subtitle, r.primary, r.trust, r.footer]) {
+                  for (const line of [r.title, r.primary, r.trust, r.footer]) {
                     if (!visibleText.includes(line)) problems.push(`missing R-LOGIN copy: ${line}`);
                     if (line.includes("—")) problems.push(`em-dash in R-LOGIN copy: ${line}`);
+                  }
+                  const heading = doc.querySelector("h1");
+                  if (heading?.textContent?.trim() !== r.title) {
+                    problems.push(`h1="${heading?.textContent?.trim()}" expected="${r.title}"`);
+                  }
+                  const ctaTarget =
+                    exp.group === "login"
+                      ? doc.querySelector('form[action="/dashboard/login"]')
+                      : doc.querySelector('[data-slot="home-hero"] a[href="/dashboard"]');
+                  if (!ctaTarget || heading?.nextElementSibling !== ctaTarget) {
+                    problems.push(
+                      `${exp.group} h1 must be directly followed by its ${exp.group === "login" ? "login form" : "CTA"} (no subtitle paragraph)`,
+                    );
                   }
                   let hero: HTMLElement | null =
                     exp.group === "home" ? doc.querySelector<HTMLElement>('[data-slot="home-hero"]') : null;

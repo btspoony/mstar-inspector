@@ -159,17 +159,14 @@ export const en = {
   },
   login: {
     heading: "Sign in",
-    title: "Score and Secure your delivery",
-    description:
-      "Autonomously reviews and secures every pull request with your own models.",
+    title: "Sign in to Console",
     signIn: "Sign in with GitHub",
     trust: "Read-only sandbox · Cross-round re-check · Your own models",
     openAccess: "Sign in with GitHub to create a workspace or join a team.",
   },
   home: {
     documentTitle: "Home",
-    subtitle:
-      "Autonomously reviews and secures every pull request with your own models.",
+    title: "The verification loop for code",
     enterDashboard: "Enter Dashboard",
     summary: {
       title: "From review to verified fix",

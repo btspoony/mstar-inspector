@@ -55,8 +55,7 @@ export function HomePage({ boot }: { boot: SpaBoot }) {
             <Logo />
             <span className="text-base font-semibold tracking-tight">{t(locale, "nav.brand")}</span>
           </div>
-          <h1 className="text-balance text-2xl font-semibold tracking-tight sm:text-3xl">{t(locale, "login.title")}</h1>
-          <p className="max-w-2xl text-base text-(--text-secondary)">{t(locale, "home.subtitle")}</p>
+          <h1 className="text-balance text-2xl font-semibold tracking-tight sm:text-3xl">{t(locale, "home.title")}</h1>
           <Button asChild size="lg">
             <a href="/dashboard">{t(locale, "home.enterDashboard")}</a>
           </Button>
