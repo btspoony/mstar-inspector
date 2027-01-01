@@ -536,8 +536,6 @@ export const en = {
   targets: {
     heading: "Repositories",
     subtitle: "Connected repositories.",
-    metricReviews: "Reviews",
-    metricReviews7d: "Reviews · last 7 days",
     columnRepository: "Repository",
     columnState: "State",
     columnReviews: "Reviews",
@@ -715,7 +713,6 @@ export const en = {
     appsReadFailed: "Could not read this workspace's applications — adding a repository is unavailable for now.",
   },
   botSettings: {
-    shareTitle: "Share this bot",
     shareCopy:
       "Let other workspaces use this bot on their own repositories. Its credentials and model chains stay configured here.",
     shareAction: "Share",
@@ -1705,8 +1702,6 @@ export const en = {
     installationsId: "Installation ID",
     installationsLastSync: "Last sync",
     installationsWorkspaces: "Workspaces",
-    installationsState: "State (live only)",
-    installationsLive: "Live",
     noInstallations: "No installations yet.",
     metricKeys: "Keys",
     addToChain: "Add to chain",

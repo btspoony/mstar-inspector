@@ -37,15 +37,6 @@ describe("dictionary parity", () => {
   });
 
   test("no main i18n key is dead: every key is referenced by tracked source or tests", () => {
-    // Dead dictionary entries awaiting production cleanup (no caller anywhere).
-    // Exempt them explicitly rather than faking a reference in a test.
-    const KNOWN_DEAD_KEYS: Record<string, true> = {
-      "targets.metricReviews": true,
-      "targets.metricReviews7d": true,
-      "botSettings.shareTitle": true,
-      "settings.installationsState": true,
-      "settings.installationsLive": true,
-    };
     const roots = ["src", "tests", "scripts", "packages"];
     const files: string[] = [];
     const walk = (dir: string): void => {
@@ -77,7 +68,6 @@ describe("dictionary parity", () => {
     }
 
     const dead = collectKeys(en).filter((key) => {
-      if (KNOWN_DEAD_KEYS[key]) return false;
       if (corpus.includes(`"${key}"`)) return false;
       if (corpus.includes(`'${key}'`)) return false;
       if (corpus.includes(`\`${key}\``)) return false;
