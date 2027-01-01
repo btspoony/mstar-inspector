@@ -37,7 +37,7 @@ Every `POST /mcp` request with a well-formed Bearer header re-authenticates from
 6. Parse and normalize the token's `scopes_json` array to the known scopes (`mcp:read` / `mcp:write`; a legacy stored `["read"]` normalizes to read-only `mcp:read`); an empty, malformed or unknown-scope array rejects the token.
 7. After the Plan entitlement gate passes (below), best-effort update `last_used_at` when it is unset or at least 60 seconds old (`LAST_USED_THROTTLE_MS = 60_000`); a failed touch write never fails authentication. Rejected `403` requests do not update `last_used_at`.
 
-On success, the authenticated context carries `workspaceId` (from the token row), `tokenId`, and `scopes` (the normalized `mcp:read` / `mcp:write` array; minted tokens default to `["mcp:read"]`).
+On success, the authenticated context carries `workspaceId` (from the token row), `tokenId`, and `scopes` (the normalized `mcp:read` / `mcp:write` array; manually minted tokens default to `["mcp:read"]`, while OAuth-issued tokens carry the approved request scope array, which defaults to `mcp:read mcp:write`).
 
 ### Storage and schema
 
@@ -51,7 +51,7 @@ Migration `0181_workspace_mcp_tokens.sql` creates `workspace_mcp_tokens` with a 
 | `secret_enc` | AES-256-GCM secretbox envelope under AAD `workspace_mcp_tokens.secret_enc:<id>` |
 | `token_hash` | SHA-256 hex of the plaintext secret; `UNIQUE` |
 | `fingerprint` | Metadata display fingerprint `sha256:<first 12 hex chars of SHA-256>` |
-| `scopes_json` | JSON array of normalized scopes (`mcp:read` and/or `mcp:write`); minted tokens default to `["mcp:read"]`, and a legacy stored `["read"]` normalizes to `mcp:read` |
+| `scopes_json` | JSON array of normalized scopes (`mcp:read` and/or `mcp:write`); manually minted tokens default to `["mcp:read"]`, OAuth-issued tokens carry the approved request scope array (default `mcp:read mcp:write`), and a legacy stored `["read"]` normalizes to `mcp:read` |
 | `created_by`, `created_at` | Creator GitHub login and ISO creation timestamp |
 | `last_used_at` | Last successful authentication timestamp (throttled updates), or `NULL` |
 | `revoked_at`, `revoked_by` | Revocation timestamp and revoker GitHub login when revoked, else `NULL` |
