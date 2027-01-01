@@ -6,11 +6,6 @@
  */
 export type WorkerLogLevel = "info" | "warn" | "error";
 
-/**
- * Emit one structured object to the Worker log sink. Diagnostic only: a failing
- * sink never escapes into a decision path. Workers Logs indexes an object's
- * fields and documents `console.log` as its level-info method.
- */
 export function writeWorkerLog(
   level: WorkerLogLevel,
   fields: Record<string, unknown>,
@@ -18,9 +13,12 @@ export function writeWorkerLog(
 ): void {
   const record = msg === undefined ? fields : { ...fields, msg };
   try {
+    // `console.log` is the level-info method Workers Logs documents; `info`
+    // and `log` land in the same dataset level.
     if (level === "error") console.error(record);
     else if (level === "warn") console.warn(record);
     else console.log(record);
   } catch {
+    // Never let a diagnostic sink failure escape into a decision path.
   }
 }
