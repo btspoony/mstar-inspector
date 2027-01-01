@@ -208,6 +208,9 @@ describe("QualityMetricsSection static render", () => {
         expect(container.querySelectorAll('[data-slot="unverifiable-reason-row"]')).toHaveLength(3);
 
         // Hotspot columns: file | findings | must_fix (fallback open).
+        expect(
+          container.querySelector('[data-slot="insights-quality-hotspots"] a[href]')?.getAttribute("class") ?? "",
+        ).toContain("mobile:inline-flex mobile:min-h-11 mobile:items-center");
         expect(rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr')).toEqual([
           ["src/a.ts", "5", "2"],
           ["src/b.ts", "3", "0"],
@@ -573,11 +576,15 @@ describe("AppInsightsTab workspace switch isolation", () => {
       expect(header?.querySelector('[data-slot="page-header-subtitle"]')?.textContent).toContain(
         "Throughput, hotspots, and model costs.",
       );
-      expect(header?.querySelector('[data-slot="insights-window-segment"]')).not.toBeNull();
+      expect(header?.getAttribute("class") ?? "").toContain("mobile:flex-col mobile:items-stretch");
+      const segment = header?.querySelector('[data-slot="insights-window-segment"]');
+      expect(segment?.getAttribute("class") ?? "").toContain("max-w-full flex-wrap");
+      expect(header?.querySelector("div.ml-auto")?.getAttribute("class") ?? "").toContain("mobile:w-full");
       const combo = header?.querySelector('[data-slot="searchable-combobox"]');
       expect(combo?.getAttribute("class") ?? "").toContain(
         "[&_[data-slot=searchable-combobox-trigger]]:rounded-(--radius-pill)",
       );
+      expect(combo?.getAttribute("class") ?? "").toContain("mobile:w-full");
       const tablist = region?.querySelector('[role="tablist"]');
       expect(tablist).not.toBeNull();
       expect(tablist?.parentElement?.querySelector('[data-slot="insights-window-segment"]')).toBeNull();

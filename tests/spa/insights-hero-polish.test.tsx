@@ -182,6 +182,11 @@ describe("AC-6 Quality Insights hero polish", () => {
       expect(costChart.querySelector('[data-slot="chart-csv"]')?.parentElement?.firstElementChild?.textContent).toContain(
         "Cost",
       );
+      const csvHeader = costChart.querySelector('[data-slot="chart-csv"]')?.parentElement;
+      expect(csvHeader?.getAttribute("class") ?? "").toContain("flex min-w-0 flex-wrap items-center gap-2");
+      expect(csvHeader?.parentElement?.getAttribute("class") ?? "").toContain(
+        "flex-wrap items-start justify-between gap-2",
+      );
       const costBars = [...costChart.querySelectorAll("path.recharts-rectangle")];
       expect(costBars.length).toBeGreaterThan(0);
       for (const bar of costBars) expect(bar.getAttribute("class")).toContain("chart-fill-1");

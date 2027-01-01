@@ -142,7 +142,7 @@ export function AppInsightsTab({
         data-slot="insights-window-segment"
         role="group"
         aria-label={t(locale, "insights.windowSegment")}
-        className="inline-flex items-center gap-0.5 rounded-(--radius-pill) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
+        className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-(--radius-pill) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
       >
         {INSIGHTS_WINDOWS.map((days) => {
           const active = search.window === days;
@@ -172,7 +172,7 @@ export function AppInsightsTab({
           ariaLabel={t(locale, "insights.filterRepo")}
           placeholder={t(locale, "insights.filterRepoAll")}
           disabled={repoSelectDisabled}
-          className="w-56 max-w-full [&_[data-slot=searchable-combobox-trigger]]:rounded-(--radius-pill)"
+          className="w-56 max-w-full mobile:w-full [&_[data-slot=searchable-combobox-trigger]]:rounded-(--radius-pill)"
         />
       ) : null}
     </>
@@ -188,7 +188,7 @@ export function AppInsightsTab({
         {title !== undefined ? (
           <div
             data-slot="insights-header"
-            className="flex flex-wrap items-start justify-between gap-3"
+            className="flex flex-wrap items-start justify-between gap-3 mobile:flex-col mobile:items-stretch"
           >
             <div className="flex min-w-0 flex-col gap-1.5">
               <h1
@@ -203,7 +203,7 @@ export function AppInsightsTab({
                 </p>
               ) : null}
             </div>
-            <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-2">
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-2 mobile:ml-0 mobile:w-full mobile:justify-start">
               {filterControls}
             </div>
           </div>
@@ -514,7 +514,7 @@ function KpiCard({
 function ChartLegend({ items }: { items: readonly { label: string; swatch: string }[] }) {
   if (items.length === 0) return null;
   return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
       {items.map((item) => (
         <span key={item.label} className="chart-legend-item">
           <span className={`chart-legend-swatch ${item.swatch}`} aria-hidden="true" />
@@ -643,9 +643,9 @@ function ChartCard({
   return (
     <section className={PANEL_PAD_CLASS} title={tooltip}>
       <div className="mb-2 flex flex-col gap-1">
-        <div className="flex items-start justify-between gap-2">
+        <div className="flex flex-wrap items-start justify-between gap-2">
           <h3 className="text-xs font-semibold text-(--text-primary)">{title}</h3>
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             {legend !== undefined ? legend : null}
             <button
               type="button"
@@ -1371,7 +1371,7 @@ export function QualityMetricsSection({
             href={hotspotQueueHref(row)}
             aria-label={label}
             title={label}
-            className="font-mono text-(--text-primary) underline-offset-2 hover:underline"
+            className="font-mono text-(--text-primary) underline-offset-2 hover:underline mobile:inline-flex mobile:min-h-11 mobile:items-center"
           >
             {row.file_path}
           </a>
