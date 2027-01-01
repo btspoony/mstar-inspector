@@ -217,7 +217,6 @@ type CheckEventContext = {
   queue: DiagnosticQueue;
 };
 
-/** One pass's diagnostic queue, allocated with its context. */
 function checkEventContext(
   db: D1Like,
   waitUntil?: (promise: Promise<unknown>) => void,
