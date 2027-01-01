@@ -126,7 +126,6 @@ async function handleMcpRequest(c: McpContext): Promise<Response> {
   const method = rawBody.method;
   const params = rawBody.params;
 
-  // JSON-RPC notifications carry no id and never receive a response body.
   if (!hasId) {
     return new Response(null, { status: 202 });
   }
