@@ -27,12 +27,10 @@ export const STEP_RESULT_SAFETY_BYTES = 128 * 1024;
  */
 export const RUNNER_DOCUMENT_MAX_BYTES = MAX_RUNNER_INPUT_FILE_BYTES;
 
-/** JSON room one model id needs beyond the id itself (quotes, separators, a label). */
 const MODEL_ID_JSON_OVERHEAD_BYTES = 64;
 
 const PROVIDER_ENTRY_OVERHEAD_BYTES = 512;
 
-/** The document's own fixed members: worktree path, deadline, nonce, seats, recheck budget. */
 const RUNNER_DOCUMENT_FRAMING_RESERVE_BYTES = 4 * 1024;
 
 export const CUSTOM_PROVIDER_MAX_BYTES =
@@ -51,7 +49,6 @@ export function documentFitsTransport(artifactBytes: number, providerConfigBytes
   );
 }
 
-/** This module's payload for the degraded-cap warn, relayed by the consumer's log channel. */
 type ReviewAttemptCapLogFields = {
   event: "review_attempt_cap_degraded";
   degraded_reason?: DegradedReason;
@@ -199,9 +196,6 @@ export function attemptPostRunnerReserveMs(checkBudgets: { terminalizeMs: number
   return postRunnerReserveMs(checkBudgets?.terminalizeMs ?? CHECK_TERMINALIZE_DEFAULT);
 }
 
-/** The single runner-budget derivation inputs; `deadlineMs` is the attempt's
- * FROZEN absolute deadline, never re-derived here. Pure — the caller supplies
- * every instant. */
 type ReviewBudgetInputs = {
   roundStartMs: number;
   deadlineMs: number;
@@ -209,7 +203,6 @@ type ReviewBudgetInputs = {
   level: ReviewLevel;
 };
 
-/** The derived round clock and the windows other owners bill from it. */
 type ReviewBudget = {
   roundEndMs: number;
   reserveMs: number;
@@ -230,27 +223,17 @@ export type RunnerBudgetAnchor = {
   limitedBy: LimitedBy;
 };
 
-/** A spent cutoff: the exhausted window, never a fabricated positive timeout. */
 type RunnerBudgetRefusal = {
   kind: "exhausted";
   remainingMs: number;
 };
 
-/**
- * A request above the tier maximum: refused inside the ONE derivation, never
- * silently clamped to the table.
- */
 type RunnerBudgetOversize = {
   kind: "oversized";
   requestedBudgetMs: number;
   tierMaxMs: number;
 };
 
-/**
- * A malformed explicit request: non-finite or non-positive, refused at the
- * shared entry BEFORE the tier bound and the cutoff math — a `NaN` request
- * must never ride the comparisons into an `allocated` with a `NaN` deadline.
- */
 type RunnerBudgetInvalid = {
   kind: "invalid";
   requestedBudgetMs: number;
@@ -258,12 +241,6 @@ type RunnerBudgetInvalid = {
 
 type RunnerBudgetOutcome = RunnerBudgetAnchor | RunnerBudgetRefusal | RunnerBudgetOversize | RunnerBudgetInvalid;
 
-/**
- * The size facts of the SELECTED numstat (full or incremental, read once for
- * the seat partition and passed through unchanged): `changedLines` is the
- * textual adds+deletions sum; `workUnits` counts one unit per changed line,
- * minimum one per file. `null` is a known-unknown size, never a zero.
- */
 type ReviewDiffSize = {
   changedLines: number;
   workUnits: number;
@@ -315,18 +292,12 @@ export function parseNumstatSize(
   return { changedLines, workUnits };
 }
 
-/**
- * A computed request: the tier ceiling at every size, carrying the measured
- * `workUnits`; its `requestedBudgetMs` feeds `anchorRunnerBudget`, where the
- * ONE tier clamp lives.
- */
 type RunnerBudgetRequest = {
   kind: "requested";
   requestedBudgetMs: number;
   workUnits: number | null;
 };
 
-/** The size-aware request, or the reused `invalid` refusal on malformed size input. */
 type RunnerBudgetRequestOutcome = RunnerBudgetRequest | RunnerBudgetInvalid;
 
 
