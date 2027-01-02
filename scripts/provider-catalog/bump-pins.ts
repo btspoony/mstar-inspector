@@ -9,7 +9,7 @@
  * the pins by hand (the image cannot import the module, and the runner's
  * manifest installs separately):
  *
- *   - `package.json` + `bun.lock`             root engine (caret) + omp (exact)
+ *   - `package.json` + `bun.lock`             root engine (keeps its range shape) + omp (exact)
  *   - `packages/runner/package.json` + `bun.lock`  exact engine + omp the image installs
  *   - `src/contracts/sandbox-images.ts`       HARNESS_VERSION + harnessRef literals
  *   - `sandbox-image/cli-global/package.json` + `bun.lock`  the CLI pin
@@ -121,8 +121,8 @@ export function installedVersion(dir: string, packageName: string): string | nul
 }
 
 /** One package the bumped tree must actually install. `caret` — the root
- *  manifest keeps a `^` range, so there the installed version may exceed the
- *  pin; the runner's pin is exact. */
+ *  manifest preserves its current engine range shape, so a caret range there
+ *  may install beyond the pin; the runner's pin is exact. */
 export type Expected = { name: string; version: string; caret: boolean };
 
 function versionTriple(value: string): number[] | null {
@@ -218,6 +218,7 @@ export function planEdits(
   date = new Date().toISOString().slice(0, 10),
 ): PinEdit[] {
   const edits: PinEdit[] = [];
+  const engineCaret = from.engine.startsWith("^") ? "^" : "";
   const engineFrom = from.engine.replace(/^\^/, "");
   if (to.omp !== undefined && to.omp !== from.omp) {
     for (const file of ["package.json", "packages/runner/package.json"]) {
@@ -240,8 +241,8 @@ export function planEdits(
   if (engineMoves && refMoves) {
     edits.push({
       file: "package.json",
-      from: `"@mstar-harness/engine": "^${engineFrom}"`,
-      to: `"@mstar-harness/engine": "^${to.engine}"`,
+      from: `"@mstar-harness/engine": "${engineCaret}${engineFrom}"`,
+      to: `"@mstar-harness/engine": "${engineCaret}${to.engine}"`,
     });
     edits.push({
       file: "packages/runner/package.json",
@@ -278,8 +279,9 @@ export function planEdits(
 }
 
 /** The versions ONE manifest's bumped tree must actually install, with the
- *  range shape that manifest now carries (the root keeps `^` on the engine, the
- *  runner pins exactly) — so each directory is verified against its own file. */
+ *  range shape that manifest now carries (the root preserves its current engine
+ *  range shape, the runner pins exactly) — so each directory is verified against
+ *  its own file. */
 export function expectedInstalls(edits: PinEdit[], manifest: string): Expected[] {
   const expected: Expected[] = [];
   for (const edit of edits) {

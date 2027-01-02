@@ -197,9 +197,17 @@ const SOLE_OWNER_GUARD = `
              WHERE o.workspace_id = m.workspace_id AND o.role = 'owner') <= 1
   )`;
 
+/** Migration 0181 adds `workspace_mcp_tokens`; pre-cutover schemas lack it. */
+async function hasWorkspaceMcpTokensTable(db: DashboardD1): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'workspace_mcp_tokens'")
+    .first();
+  return row !== null;
+}
+
 async function removeUser(db: DashboardD1, id: string, removedBy: string | null): Promise<boolean> {
   const nowIso = new Date().toISOString();
-  const results = await db.batch([
+  const statements = [
     db
       .prepare(
         `INSERT INTO removed_logins (github_login, removed_at, removed_by)
@@ -217,15 +225,21 @@ async function removeUser(db: DashboardD1, id: string, removedBy: string | null)
            FROM users WHERE id = ? AND ${SOLE_OWNER_GUARD}`,
       )
       .bind(crypto.randomUUID(), removedBy, nowIso, id, id),
-    db
-      .prepare(
-        `UPDATE workspace_mcp_tokens
-            SET revoked_at = ?, revoked_by = 'system:user-removed'
-          WHERE revoked_at IS NULL
-            AND lower(created_by) = lower((SELECT github_login FROM users WHERE id = ?))
-            AND ${SOLE_OWNER_GUARD}`,
-      )
-      .bind(nowIso, id, id),
+  ];
+  if (await hasWorkspaceMcpTokensTable(db)) {
+    statements.push(
+      db
+        .prepare(
+          `UPDATE workspace_mcp_tokens
+              SET revoked_at = ?, revoked_by = 'system:user-removed'
+            WHERE revoked_at IS NULL
+              AND lower(created_by) = lower((SELECT github_login FROM users WHERE id = ?))
+              AND ${SOLE_OWNER_GUARD}`,
+        )
+        .bind(nowIso, id, id),
+    );
+  }
+  statements.push(
     db
       .prepare(`DELETE FROM workspace_members WHERE user_id = ? AND ${SOLE_OWNER_GUARD}`)
       .bind(id, id),
@@ -235,7 +249,8 @@ async function removeUser(db: DashboardD1, id: string, removedBy: string | null)
       .prepare(`DELETE FROM installation_repo_claims WHERE claimed_by = ? AND ${SOLE_OWNER_GUARD}`)
       .bind(id, id),
     db.prepare(`DELETE FROM users WHERE id = ? AND ${SOLE_OWNER_GUARD}`).bind(id, id),
-  ]);
+  );
+  const results = await db.batch(statements);
   return results[results.length - 1]!.meta.changes > 0;
 }
 
@@ -293,25 +308,31 @@ export async function deleteWorkspaceMember(
 ): Promise<boolean> {
   const guard = notSoleOwner(workspaceId, userId);
   const nowIso = new Date().toISOString();
-  const results = await db.batch([
-    db
-      .prepare(
-        `UPDATE workspace_mcp_tokens
-            SET revoked_at = ?, revoked_by = 'system:member-removed'
-          WHERE workspace_id = ? AND revoked_at IS NULL
-            AND lower(created_by) = lower((SELECT github_login FROM users WHERE id = ?))
-            AND EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ?)
-            AND ${guard.sql}`,
-      )
-      .bind(nowIso, workspaceId, userId, workspaceId, userId, ...guard.params),
+  const statements: DashboardD1Statement[] = [];
+  if (await hasWorkspaceMcpTokensTable(db)) {
+    statements.push(
+      db
+        .prepare(
+          `UPDATE workspace_mcp_tokens
+              SET revoked_at = ?, revoked_by = 'system:member-removed'
+            WHERE workspace_id = ? AND revoked_at IS NULL
+              AND lower(created_by) = lower((SELECT github_login FROM users WHERE id = ?))
+              AND EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ?)
+              AND ${guard.sql}`,
+        )
+        .bind(nowIso, workspaceId, userId, workspaceId, userId, ...guard.params),
+    );
+  }
+  statements.push(
     db
       .prepare(
         `DELETE FROM workspace_members
           WHERE workspace_id = ? AND user_id = ? AND ${guard.sql}`,
       )
       .bind(workspaceId, userId, ...guard.params),
-  ]);
-  return results[1]!.meta.changes > 0;
+  );
+  const results = await db.batch(statements);
+  return results[results.length - 1]!.meta.changes > 0;
 }
 
 /**
@@ -344,23 +365,27 @@ export async function updateWorkspaceMemberRole(
     return result.meta.changes > 0;
   }
   const nowIso = new Date().toISOString();
-  const results = await db.batch([
-    db
-      .prepare(
-        `UPDATE workspace_mcp_tokens
-            SET revoked_at = ?, revoked_by = 'system:role-demoted'
-          WHERE workspace_id = ? AND revoked_at IS NULL
-            AND lower(created_by) = lower((SELECT github_login FROM users WHERE id = ?))
-            AND EXISTS (
-              SELECT 1 FROM workspace_members
-               WHERE workspace_id = ? AND user_id = ? AND role <> 'member'
-            )
-            AND ${guard.sql}`,
-      )
-      .bind(nowIso, workspaceId, userId, workspaceId, userId, ...guard.params),
-    updateStmt,
-  ]);
-  return results[1]!.meta.changes > 0;
+  const statements: DashboardD1Statement[] = [];
+  if (await hasWorkspaceMcpTokensTable(db)) {
+    statements.push(
+      db
+        .prepare(
+          `UPDATE workspace_mcp_tokens
+              SET revoked_at = ?, revoked_by = 'system:role-demoted'
+            WHERE workspace_id = ? AND revoked_at IS NULL
+              AND lower(created_by) = lower((SELECT github_login FROM users WHERE id = ?))
+              AND EXISTS (
+                SELECT 1 FROM workspace_members
+                 WHERE workspace_id = ? AND user_id = ? AND role <> 'member'
+              )
+              AND ${guard.sql}`,
+        )
+        .bind(nowIso, workspaceId, userId, workspaceId, userId, ...guard.params),
+    );
+  }
+  statements.push(updateStmt);
+  const results = await db.batch(statements);
+  return results[results.length - 1]!.meta.changes > 0;
 }
 
 /**
