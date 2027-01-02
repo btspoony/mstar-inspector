@@ -9,7 +9,8 @@
  *   - :root = themes.dark (console default; unset renders dark in every
  *     browser, the OS preference is not consulted)
  *   - :root[data-theme="light"] = themes.light (stored manual choice, set
- *     pre-paint by the inline bootstrap in src/spa/index.html from
+ *     pre-paint by the inline bootstrap in src/spa/index.html from the
+ *     primary localStorage["mstar-theme"], falling back to the legacy
  *     localStorage["mstar.dashboard.theme"])
  *   - :root[data-surface="ops"] = the D15 operator variant: the accent tone is
  *     withheld whole, never a second component set

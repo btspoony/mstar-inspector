@@ -834,6 +834,13 @@ describe("deploy.yml action and secret scope guards", () => {
       expect([name, secretsOf(byName(name))]).toEqual([name, [...keys].sort()]);
 
     expectSecrets("Verify Cloudflare account", ["CLOUDFLARE_API_TOKEN"]);
+    expectSecrets("Assert required secrets are set", [
+      "OAUTH_CLIENT_SECRET",
+      "DASHBOARD_SESSION_SECRET",
+      "DASHBOARD_ENCRYPTION_KEY",
+      "R2_PRESIGN_ACCESS_KEY_ID",
+      "R2_PRESIGN_SECRET_ACCESS_KEY",
+    ]);
     expectSecrets("Apply D1 migrations (remote)", ["CLOUDFLARE_API_TOKEN"]);
     expectSecrets("Re-run App attribution repair (workspace-backfill.sql, idempotent)", ["CLOUDFLARE_API_TOKEN"]);
     expectSecrets("Assert zero orphan Apps (pre-deploy gate)", ["CLOUDFLARE_API_TOKEN"]);
@@ -861,6 +868,7 @@ describe("deploy.yml action and secret scope guards", () => {
     expect(secretSteps).toEqual(
       [
         "Verify Cloudflare account",
+        "Assert required secrets are set",
         "Apply D1 migrations (remote)",
         "Re-run App attribution repair (workspace-backfill.sql, idempotent)",
         "Assert zero orphan Apps (pre-deploy gate)",

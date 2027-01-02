@@ -2,7 +2,12 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { describe, expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
+import { ChainsSection } from "../../src/spa/pages/SettingsPage";
+import { WorkspaceMcpTokensRow } from "../../src/spa/pages/WorkspaceMcpTokensRow";
+import type { BotConfigSections } from "../../src/spa/pages/data";
 import { PALETTE_UTILITY_SOURCE } from "../helpers/tailwind-palette";
 
 const REPO = new URL("../../", import.meta.url).pathname;
@@ -297,21 +302,45 @@ describe("visual discipline guard", () => {
   });
 
   test("WorkspaceMcpTokensRow renders on unified SettingsCard surfaces", () => {
-    const source = readFileSync(join(SPA_DIR, "pages/WorkspaceMcpTokensRow.tsx"), "utf8");
-    expect(source).toContain("<SettingsCard");
-    expect(source).not.toContain("<FlowSection");
+    const markup = renderToStaticMarkup(
+      createElement(WorkspaceMcpTokensRow, { locale: "en", workspaceRef: null }),
+    );
+    expect(markup).toContain('data-slot="settings-card"');
+    expect(markup).not.toContain('data-slot="flow-section"');
   });
 
-  test("ChainsSection uses p1 recessed chain items with inline SettingsRow editors and no tab shells", () => {
-    const source = readFileSync(join(SPA_DIR, "pages/SettingsPage.tsx"), "utf8");
-    const body = source.slice(source.indexOf("function ChainsSection"), source.indexOf("function SeatsSection"));
-    expect(body).toContain('data-slot="flow-section"');
-    expect(body).toContain('data-slot="model-chain-item"');
-    expect(body).toContain("<SettingsRow");
-    expect(body).toContain("bg-(--surface-recessed)");
-    expect(body).not.toContain("divide-y divide-(--border-subtle)");
-    expect(body).not.toContain("<SectionCard tier");
-    expect(body).not.toContain("<Tabs");
+  test("ChainsSection renders p1 recessed chain items with inline SettingsRow editors and no tab shells", () => {
+    const payload = {
+      model_chain: "openai/o3, openai/gpt-4o",
+      model_chains: [
+        {
+          name: "deep",
+          chain: "openai/o3, openai/gpt-4o",
+          is_default: false,
+          created_at: "t",
+          updated_at: "t",
+        },
+      ],
+    } as unknown as BotConfigSections;
+    const markup = renderToStaticMarkup(
+      createElement(ChainsSection, {
+        locale: "en",
+        payload,
+        groups: [{ provider: "openai", source: "verified", selectors: ["openai/o3"] }],
+        onSettings: async () => ({ kind: "success" as const, message: "Saved" }),
+        onCreateDraft: async () => ({ kind: "success" as const, message: "Created" }),
+        onRemoveChain: () => {},
+        notice: null,
+        onOutcome: () => {},
+      }),
+    );
+    expect(markup).toContain('data-slot="flow-section"');
+    expect(markup).toContain('data-slot="model-chain-item"');
+    expect(markup).toContain('data-slot="settings-row"');
+    expect(markup).toContain("bg-(--surface-recessed)");
+    expect(markup).not.toContain("divide-y divide-(--border-subtle)");
+    expect(markup).not.toContain("data-tier=");
+    expect(markup).not.toContain('data-slot="tabs"');
   });
 
   test("src/spa sources never reference prefers-color-scheme (Dawn Brass theme comes from data-theme)", () => {

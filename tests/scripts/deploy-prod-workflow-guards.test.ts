@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
+import { guardMasksFailure } from "./helpers";
 
 const REPO_ROOT = join(import.meta.dir, "..", "..");
 
@@ -84,6 +85,7 @@ describe("deploy-prod.yml guards", () => {
     const gsteps = guard.steps as Step[];
     expect(gsteps).toHaveLength(1);
     expect(gsteps[0]!["continue-on-error"]).toBeUndefined();
+    expect(guardMasksFailure(guard)).toBe(false);
   });
 
   test("guard-tag-ref script: tag ref exits 0, branch ref exits non-zero with the ::error:: text", () => {
@@ -99,24 +101,14 @@ describe("deploy-prod.yml guards", () => {
     expect(branch.stdout.toString() + branch.stderr.toString()).toContain("deploys a tag");
   });
 
-  test("mutation: `continue-on-error: true` on the guard step must fail the absence pin", () => {
-    const src = readFileSync(join(REPO_ROOT, ".github", "workflows", WORKFLOW), "utf8");
-    const mutated = src.replace(
-      "      - name: Assert the run is on a tag\n",
-      "      - name: Assert the run is on a tag\n        continue-on-error: true\n",
+  test("guard predicate rejects `continue-on-error: true` on the guard job or step", () => {
+    const guard = wf.jobs["guard-tag-ref"] as { "continue-on-error"?: boolean; steps: Step[] };
+    expect(guardMasksFailure(guard)).toBe(false);
+    const maskedStep = guard.steps.map((step, index) =>
+      index === 0 ? { ...step, "continue-on-error": true } : step,
     );
-    expect(mutated).not.toBe(src);
-    const dir = mkdtempSync(join(tmpdir(), "coe-"));
-    try {
-      const path = join(dir, "deploy-prod.yml");
-      writeFileSync(path, mutated);
-      const proc = Bun.spawnSync(["python3", "-c", PY_DUMP, path], { stdout: "pipe", stderr: "pipe" });
-      expect(proc.exitCode).toBe(0);
-      const mwf = JSON.parse(proc.stdout.toString());
-      expect((mwf.jobs["guard-tag-ref"].steps as Step[])[0]!["continue-on-error"]).toBe(true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    expect(guardMasksFailure({ ...guard, steps: maskedStep })).toBe(true);
+    expect(guardMasksFailure({ ...guard, "continue-on-error": true })).toBe(true);
   });
 
   test("production approval requires the tag guard and successful shards", () => {

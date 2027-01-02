@@ -6,6 +6,11 @@ import { zhCN } from "../../src/i18n/zh-CN";
 import { LOCALE_COOKIE, LOCALES, resolveLocale, serializeLocaleCookie, type Locale } from "../../src/i18n/resolve";
 import { isDictionaryKey, t, type DictionaryKey } from "../../src/i18n/t";
 import { NAV_ITEMS } from "../../src/i18n/nav";
+import {
+  insightsConfigCopy,
+  tc,
+  type InsightsConfigCopyKey,
+} from "../../src/i18n/insights-config-copy";
 
 function collectKeys(node: Record<string, unknown>, prefix = ""): string[] {
   const out: string[] = [];
@@ -26,12 +31,23 @@ describe("dictionary parity", () => {
     const enKeys = collectKeys(en).sort();
     const zhKeys = collectKeys(zhCN).sort();
     expect(zhKeys).toEqual(enKeys);
+    expect(collectKeys(insightsConfigCopy.zh_CN).sort()).toEqual(
+      collectKeys(insightsConfigCopy.en).sort(),
+    );
     for (const [locale, dict] of [
       ["en", en],
       ["zh_CN", zhCN],
     ] as const) {
       for (const key of collectKeys(dict)) {
         expect(t(locale, key as DictionaryKey).trim().length, `${locale} ${key}`).toBeGreaterThan(0);
+      }
+    }
+    for (const locale of LOCALES) {
+      for (const key of collectKeys(insightsConfigCopy.en)) {
+        expect(
+          tc(locale, key as InsightsConfigCopyKey).trim().length,
+          `${locale} copy ${key}`,
+        ).toBeGreaterThan(0);
       }
     }
   });
@@ -55,7 +71,11 @@ describe("dictionary parity", () => {
     };
     for (const root of roots) walk(root);
 
-    const dictionaries = ["src/i18n/en.ts", "src/i18n/zh-CN.ts"];
+    const dictionaries = [
+      "src/i18n/en.ts",
+      "src/i18n/zh-CN.ts",
+      "src/i18n/insights-config-copy.ts",
+    ];
     const sources = files
       .filter((file) => !dictionaries.includes(file))
       .map((file) => readFileSync(file, "utf8"));
@@ -67,7 +87,10 @@ describe("dictionary parity", () => {
       }
     }
 
-    const dead = collectKeys(en).filter((key) => {
+    const allKeys = [
+      ...new Set([...collectKeys(en), ...collectKeys(insightsConfigCopy.en)]),
+    ];
+    const dead = allKeys.filter((key) => {
       if (corpus.includes(`"${key}"`)) return false;
       if (corpus.includes(`'${key}'`)) return false;
       if (corpus.includes(`\`${key}\``)) return false;

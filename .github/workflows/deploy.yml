@@ -171,6 +171,22 @@ jobs:
           test -n "$CLOUDFLARE_ACCOUNT_ID"   # account id is a variable — must be configured
           bunx wrangler whoami    # token/账户名佐证，输出进 run log（人工核对账户）
 
+      # PURE preflight — no mutation. Hoisted before the remote D1 migration
+      # so a missing staging credential reds the run before the database is
+      # touched. The `wrangler secret bulk` WRITES stay after this check; this
+      # step only asserts the values are non-empty.
+      - name: Assert required secrets are set
+        env:
+          OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
+          DASHBOARD_SESSION_SECRET: ${{ secrets.DASHBOARD_SESSION_SECRET }}
+          DASHBOARD_ENCRYPTION_KEY: ${{ secrets.DASHBOARD_ENCRYPTION_KEY }}
+          R2_PRESIGN_ACCESS_KEY_ID: ${{ secrets.R2_PRESIGN_ACCESS_KEY_ID }}
+          R2_PRESIGN_SECRET_ACCESS_KEY: ${{ secrets.R2_PRESIGN_SECRET_ACCESS_KEY }}
+        run: |
+          : "${OAUTH_CLIENT_ID:?required}" "${OAUTH_CLIENT_SECRET:?required}" \
+            "${DASHBOARD_SESSION_SECRET:?required}" "${DASHBOARD_ENCRYPTION_KEY:?required}" \
+            "${R2_PRESIGN_ACCESS_KEY_ID:?required}" "${R2_PRESIGN_SECRET_ACCESS_KEY:?required}"
+
       # D1 work runs BEFORE the first `wrangler secret bulk`: that command
       # creates and deploys a Worker version, so the migration + the abort gate
       # must already be satisfied (they need only the API token, not the
@@ -249,9 +265,6 @@ jobs:
           R2_PRESIGN_ACCESS_KEY_ID: ${{ secrets.R2_PRESIGN_ACCESS_KEY_ID }}
           R2_PRESIGN_SECRET_ACCESS_KEY: ${{ secrets.R2_PRESIGN_SECRET_ACCESS_KEY }}
         run: |
-          : "${OAUTH_CLIENT_ID:?required}" "${OAUTH_CLIENT_SECRET:?required}" \
-            "${DASHBOARD_SESSION_SECRET:?required}" "${DASHBOARD_ENCRYPTION_KEY:?required}" \
-            "${R2_PRESIGN_ACCESS_KEY_ID:?required}" "${R2_PRESIGN_SECRET_ACCESS_KEY:?required}"
           jq -n '{GITHUB_OAUTH_CLIENT_ID: env.OAUTH_CLIENT_ID,
                   GITHUB_OAUTH_CLIENT_SECRET: env.OAUTH_CLIENT_SECRET,
                   DASHBOARD_SESSION_SECRET: env.DASHBOARD_SESSION_SECRET,
@@ -356,6 +369,13 @@ jobs:
           grep -oE 'sha256:[0-9a-f]{64}' digest_refs.txt | sort -u > digest_candidates.txt || true
           count=$(wc -l < digest_candidates.txt | tr -d ' ')
           if [ "$count" -eq 0 ]; then
+            # A deploy that pushed no container prints no digest and says so
+            # literally; record the unchanged marker and exit 0. A push that
+            # printed no digest is still a fail-loud evidence gap.
+            if grep -qF "No changes to be made" deploy.log; then
+              echo "unchanged (no push in this deploy)" > image_digest.txt
+              exit 0
+            fi
             echo "::error::no image digest for worker mstar-inspector in deploy.log (expected registry.cloudflare.com/<account>/mstar-inspector…@sha256:<64hex>) — log tail follows"
             tail -40 deploy.log
             exit 1
