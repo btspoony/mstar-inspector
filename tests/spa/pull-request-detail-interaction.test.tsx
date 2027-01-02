@@ -844,7 +844,10 @@ describe("pull request detail (mounted)", () => {
     const zero = scene({ findings: page([]), reviews: page(REVIEWS), failures: page([]) });
     const zeroMounted = await mountDetailView(zero);
     try {
-      expect(zeroMounted.fetches.filter((url) => url.includes("/findings?"))).toHaveLength(0);
+      const zeroFindingsReads = zeroMounted.fetches.filter((url) => url.includes("/findings?"));
+      expect(zeroFindingsReads).toHaveLength(1);
+      expect(zeroFindingsReads[0]).toContain("limit=10");
+      expect(zeroFindingsReads.some((url) => url.includes("limit=50"))).toBe(false);
       expect(zeroMounted.container.querySelector('[data-slot="round-convergence-matrix"]')).toBeNull();
       expect(zeroMounted.container.querySelector('[data-slot="convergence-unavailable"]')).toBeNull();
     } finally {
@@ -862,6 +865,50 @@ describe("pull request detail (mounted)", () => {
       expect(matrix!.textContent ?? "").toContain("Use a parameterized query");
     } finally {
       await complete.unmount();
+    }
+  });
+
+  test("convergence renders resolved findings even when counts.findings is zero", async () => {
+    const resolved: PullRequestFinding[] = [
+      {
+        finding_id: "resolved-1",
+        severity: "must-fix",
+        title: "Resolved first",
+        file_path: "",
+        line: null,
+        body: "",
+        review_round: 1,
+        state: "addressed",
+        last_seen_round: 2,
+      },
+      {
+        finding_id: "resolved-2",
+        severity: "should-fix",
+        title: "Resolved second",
+        file_path: "",
+        line: null,
+        body: "",
+        review_round: 2,
+        state: "dismissed",
+        last_seen_round: 3,
+      },
+    ];
+    const built = scene({ findings: page(resolved) });
+    const sceneValue: DetailScene = {
+      ...built,
+      detail: { ...built.detail, counts: { ...built.detail.counts, findings: 0, must_fix: 0 } },
+    };
+    const { container, fetches, unmount } = await mountDetailView(sceneValue);
+    try {
+      const matrix = container.querySelector('[data-slot="round-convergence-matrix"]');
+      expect(matrix).not.toBeNull();
+      const text = matrix!.textContent ?? "";
+      expect(text).toContain("Resolved first");
+      expect(text).toContain("Resolved second");
+      expect(text).toContain(t("en", "pullRequests.convergenceResolved", { resolved: 2, total: 2 }));
+      expect(fetches.some((url) => url.includes("/findings?") && url.includes("limit=50"))).toBe(false);
+    } finally {
+      await unmount();
     }
   });
 

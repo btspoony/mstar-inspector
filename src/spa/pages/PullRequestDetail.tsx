@@ -616,16 +616,15 @@ export function PullRequestDetail({
       findings.status === "ok" && page !== null && findings.severity === "" && findings.offset === 0
         ? page
         : null;
-    if (detailFindingsCount === 0) {
-      setConvergence({ status: "ready", items: [] });
-      return;
-    }
     if (unfilteredFirst !== null && unfilteredFirst.total <= unfilteredFirst.items.length) {
       setConvergence({ status: "ready", items: unfilteredFirst.items });
       return;
     }
     if (detailFindingsCount === null && unfilteredFirst === null) return;
     if (unfilteredFirst === null && (findings.status === "idle" || findings.status === "loading")) {
+      if (findings.status === "idle" && findings.page === null) {
+        ensureFindings({ offset: 0, severity: "" });
+      }
       return;
     }
     let cancelled = false;
