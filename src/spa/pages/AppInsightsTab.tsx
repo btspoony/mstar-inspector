@@ -172,7 +172,7 @@ export function AppInsightsTab({
           ariaLabel={t(locale, "insights.filterRepo")}
           placeholder={t(locale, "insights.filterRepoAll")}
           disabled={repoSelectDisabled}
-          className="w-56 max-w-full mobile:w-full [&_[data-slot=searchable-combobox-trigger]]:rounded-(--radius-pill)"
+          className="w-56 max-w-full mobile:w-auto mobile:min-w-0 mobile:flex-1 [&_[data-slot=searchable-combobox-trigger]]:rounded-(--radius-pill)"
         />
       ) : null}
     </>
@@ -188,7 +188,7 @@ export function AppInsightsTab({
         {title !== undefined ? (
           <div
             data-slot="insights-header"
-            className="flex flex-wrap items-start justify-between gap-3 mobile:flex-col mobile:items-stretch"
+            className="flex flex-wrap items-start justify-between gap-3"
           >
             <div className="flex min-w-0 flex-col gap-1.5">
               <h1
@@ -203,7 +203,7 @@ export function AppInsightsTab({
                 </p>
               ) : null}
             </div>
-            <div className="ml-auto flex flex-wrap items-center justify-end gap-2 mobile:ml-0 mobile:w-full mobile:justify-start">
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-2 mobile:ml-0 mobile:w-full mobile:flex-nowrap mobile:justify-start">
               {filterControls}
             </div>
           </div>
@@ -222,7 +222,7 @@ export function AppInsightsTab({
             className={
               isTargetScope
                 ? "flex max-w-full flex-wrap items-center gap-0.5 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
-                : cn(tabsListVariants({ variant: "line" }), "group/tabs max-w-full flex-nowrap overflow-x-auto border-b-0")
+                : cn(tabsListVariants({ variant: "line" }), "group/tabs max-w-full flex-nowrap overflow-x-auto border-b-0 mobile:gap-0.5")
             }
           >
           {INSIGHTS_SECTIONS.map((section, index) => {
@@ -261,7 +261,7 @@ export function AppInsightsTab({
                           ? "bg-(--surface-raised) font-semibold text-(--text-primary)"
                           : "text-(--text-muted) hover:text-(--text-primary)",
                       )
-                    : cn(tabsTriggerClasses, "shrink-0 whitespace-nowrap")
+                    : cn(tabsTriggerClasses, "shrink-0 whitespace-nowrap mobile:px-2! mobile:text-xs!")
                 }
               >
                 {t(locale, `insights.section.${section}`)}
@@ -471,7 +471,7 @@ const PANEL_PAD_CLASS = `flex h-full min-w-0 flex-col ${PANEL_CLASS} p-3.5`;
 const KPI_STRIP_CLASS =
   "grid auto-rows-fr gap-px border-y border-(--border-subtle) bg-(--border-subtle)";
 const KPI_CELL_CLASS =
-  "flex h-full flex-col items-center justify-center bg-(--surface-page) px-(--spacing-4) py-3 text-center";
+  "flex h-full flex-col items-start justify-center bg-(--surface-page) px-(--spacing-4) py-3 text-start";
 const KPI_META_CLASS =
   "typo-meta-12 text-(length:--typo-meta-12-size) leading-(--typo-meta-12-line) tracking-(--typo-meta-12-tracking) text-(--text-muted)";
 
@@ -483,6 +483,7 @@ function KpiCard({
   value,
   title,
   ariaLabel,
+  hideBaseline = false,
 }: {
   locale: SpaBoot["locale"];
   slot: string;
@@ -490,6 +491,7 @@ function KpiCard({
   value: string | number;
   title?: string;
   ariaLabel?: string;
+  hideBaseline?: boolean;
 }) {
   return (
     <div data-slot={slot} title={title} aria-label={ariaLabel} className={KPI_CELL_CLASS}>
@@ -500,7 +502,7 @@ function KpiCard({
       >
         {value}
       </span>
-      <div className="mt-0.5 flex flex-wrap items-center justify-center gap-1">
+      <div className="mt-0.5 flex flex-wrap items-center justify-start gap-1">
         <span
           data-slot="kpi-delta"
           title={tc(locale, "insights.kpi.vsPrev")}
@@ -508,12 +510,14 @@ function KpiCard({
         >
           {tc(locale, "insights.kpi.zeroDelta")}
         </span>
-        <span
-          data-slot="kpi-delta-baseline"
-          className={cn(KPI_META_CLASS, "text-(--text-muted)")}
-        >
-          {tc(locale, "insights.kpi.vsPrev")}
-        </span>
+        {hideBaseline ? null : (
+          <span
+            data-slot="kpi-delta-baseline"
+            className={cn(KPI_META_CLASS, "text-(--text-muted)")}
+          >
+            {tc(locale, "insights.kpi.vsPrev")}
+          </span>
+        )}
       </div>
     </div>
   );
@@ -797,6 +801,7 @@ export function TokenUsageCharts({
             value={cell.value}
             title={cell.title}
             ariaLabel={cell.ariaLabel}
+            hideBaseline={usage.total.total === 0}
           />
         ))}
       </div>
@@ -1236,16 +1241,7 @@ export function CalibrationSummary({
   );
 }
 
-const CATEGORY_BAR_CLASSES = [
-  "bg-(--chart-4)",
-  "bg-(--chart-3)",
-  "bg-(--chart-5)",
-  "bg-(--chart-6)",
-  "bg-(--chart-2)",
-  "bg-(--chart-1)",
-] as const;
-
-/** Category horizontal progress bars (p1 `.ctr` face). */
+/** Category horizontal progress bars (p2 monochrome `.hbf` face). */
 function CategoryBars({
   locale,
   rows,
@@ -1256,7 +1252,7 @@ function CategoryBars({
   const maxCount = Math.max(1, ...rows.map((row) => row.count));
   return (
     <ul className="flex flex-col gap-2.5">
-      {rows.map((row, index) => {
+      {rows.map((row) => {
         const label = formatCategoryLabel(locale, row.category);
         const pct = Math.round((row.count / maxCount) * 100);
         return (
@@ -1265,10 +1261,7 @@ function CategoryBars({
             <span className="h-2 flex-1 overflow-hidden rounded-(--radius-pill) bg-(--surface-recessed)">
               <span
                 data-slot="category-bar-fill"
-                className={cn(
-                  "block h-full rounded-(--radius-pill)",
-                  CATEGORY_BAR_CLASSES[index % CATEGORY_BAR_CLASSES.length],
-                )}
+                className="block h-full rounded-(--radius-pill) bg-(--chart-1)"
                 style={{ width: `${pct}%` }}
               />
             </span>

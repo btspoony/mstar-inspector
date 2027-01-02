@@ -245,10 +245,10 @@ describe("TokenUsageSection", () => {
         const cells = [...page.container.querySelectorAll('[data-slot="token-usage-kpi"]')];
         expect(cells).toHaveLength(4);
         for (const cell of cells) {
-          expect(cell.className).toContain("items-center");
-          expect(cell.className).toContain("text-center");
+          expect(cell.className).toContain("items-start");
+          expect(cell.className).toContain("text-start");
           expect(cell.className).toContain("px-(--spacing-4)");
-          for (const banned of ["items-start", "text-left", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
+          for (const banned of ["items-center", "text-center", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
             expect(cell.className).not.toContain(banned);
           }
         }

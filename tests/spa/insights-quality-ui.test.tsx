@@ -289,10 +289,10 @@ describe("QualityMetricsSection static render", () => {
       const cells = [...strip.querySelectorAll('[data-slot="insights-quality-kpi"]')];
       expect(cells).toHaveLength(4);
       for (const cell of cells) {
-        expect(cell.className).toContain("items-center");
-        expect(cell.className).toContain("text-center");
+        expect(cell.className).toContain("items-start");
+        expect(cell.className).toContain("text-start");
         expect(cell.className).toContain("px-(--spacing-4)");
-        for (const banned of ["items-start", "text-left", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
+        for (const banned of ["items-center", "text-center", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
           expect(cell.className).not.toContain(banned);
         }
       }
@@ -422,10 +422,10 @@ describe("AppInsightsTab quality_metrics wiring", () => {
       const cells = [...strip.querySelectorAll('[data-slot="insights-kpi"]')];
       expect(cells).toHaveLength(3);
       for (const cell of cells) {
-        expect(cell.className).toContain("items-center");
-        expect(cell.className).toContain("text-center");
+        expect(cell.className).toContain("items-start");
+        expect(cell.className).toContain("text-start");
         expect(cell.className).toContain("px-(--spacing-4)");
-        for (const banned of ["items-start", "text-left", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
+        for (const banned of ["items-center", "text-center", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
           expect(cell.className).not.toContain(banned);
         }
       }
@@ -592,15 +592,17 @@ describe("AppInsightsTab workspace switch isolation", () => {
       expect(header?.querySelector('[data-slot="page-header-subtitle"]')?.textContent).toContain(
         "Throughput, hotspots, and model costs.",
       );
-      expect(header?.getAttribute("class") ?? "").toContain("mobile:flex-col mobile:items-stretch");
+      expect(header?.getAttribute("class") ?? "").not.toContain("mobile:flex-col");
       const segment = header?.querySelector('[data-slot="insights-window-segment"]');
       expect(segment?.getAttribute("class") ?? "").toContain("max-w-full flex-wrap");
-      expect(header?.querySelector("div.ml-auto")?.getAttribute("class") ?? "").toContain("mobile:w-full");
+      const controls = header?.querySelector("div.ml-auto")?.getAttribute("class") ?? "";
+      expect(controls).toContain("mobile:w-full");
+      expect(controls).toContain("mobile:flex-nowrap");
       const combo = header?.querySelector('[data-slot="searchable-combobox"]');
       expect(combo?.getAttribute("class") ?? "").toContain(
         "[&_[data-slot=searchable-combobox-trigger]]:rounded-(--radius-pill)",
       );
-      expect(combo?.getAttribute("class") ?? "").toContain("mobile:w-full");
+      expect(combo?.getAttribute("class") ?? "").toContain("mobile:flex-1");
       const tablist = region?.querySelector('[role="tablist"]');
       expect(tablist).not.toBeNull();
       expect(tablist?.parentElement?.querySelector('[data-slot="insights-window-segment"]')).toBeNull();
