@@ -1153,6 +1153,8 @@ export function PullRequestDetailView({
           severity: severityOption === undefined ? activeSeverity : t(locale, severityOption.labelKey),
         });
   const latestReview = detail.latest_review;
+  const latestRound =
+    typeof latestReview?.round === "number" && latestReview.round > 0 ? latestReview.round : null;
   const [copyOutcome, setCopyOutcome] = useState<Readonly<Record<string, "copied" | "failed">>>({});
   const copyTimers = useRef<Record<string, ReturnType<typeof setTimeout> | undefined>>({});
   const mounted = useRef(false);
@@ -1427,6 +1429,17 @@ export function PullRequestDetailView({
             <span data-slot="pr-updated" className="text-(--text-muted)" title={pr.last_seen_at}>
               {formatRelativeTime(pr.last_seen_at, locale)}
             </span>
+            {latestRound === null ? null : (
+              <>
+                <span aria-hidden="true" className="text-(--text-faint)">·</span>
+                <span
+                  data-slot="pr-round"
+                  className="font-mono text-xs tabular-nums text-(--text-muted)"
+                >
+                  R{latestRound}
+                </span>
+              </>
+            )}
             <StatusBadge tone={pill.tone} strength="soft">{pill.label}</StatusBadge>
             <ReviewingBadge locale={locale} reviewing={pr.reviewing} />
           </div>

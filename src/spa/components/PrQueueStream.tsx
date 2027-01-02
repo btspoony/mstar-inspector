@@ -320,7 +320,7 @@ export function PrQueueStream({
   );
 
   return (
-    <div ref={rootRef} data-slot="pr-queue-stream" data-overflow-probe className="flex min-w-0 flex-col gap-4 mobile:gap-1">
+    <div ref={rootRef} data-slot="pr-queue-stream" data-overflow-probe className="flex min-w-0 flex-col gap-4 mobile:gap-0">
       <div data-overflow-probe className="flex flex-wrap items-center justify-between gap-2.5 mobile:gap-1">
         {suppressResults ? null : (
           <div
@@ -393,7 +393,6 @@ export function PrQueueStream({
               aria-label={t(locale, "pullRequests.refreshAria")}
               disabled={loading || refreshing}
               onClick={onRefresh}
-              className="mobile:hidden"
             >
               <RefreshCw aria-hidden="true" />
             </Button>
@@ -426,9 +425,9 @@ export function PrQueueStream({
               key={group.id}
               data-group={group.id}
               aria-label={groupLabel}
-              className="flex min-w-0 flex-col gap-2 mobile:gap-1"
+              className="flex min-w-0 flex-col gap-2 mobile:gap-0"
             >
-              <div className="flex items-center gap-2 px-0.5 text-xs font-semibold tracking-wide text-(--text-muted) uppercase mobile:sr-only">
+              <div className="flex items-center gap-2 px-0.5 text-xs font-semibold tracking-wide text-(--text-muted) uppercase mobile:py-0 mobile:text-(length:--typo-micro-11-size) mobile:leading-3">
                 {group.id === "reviewing" ? (
                   <span
                     aria-hidden="true"

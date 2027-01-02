@@ -58,6 +58,7 @@ export function DecisionBrief({
   const verdictLabel = localizedVerdictLabel(locale, verdict);
   const blocked = verdict.trim().toLowerCase() === "blocked";
   const override = p6OverrideActive(verdict, score, gate);
+  const round = typeof review?.round === "number" && review.round > 0 ? review.round : null;
   const confidence = review === null ? null : confidenceLabel(locale, review);
   const lowConfidence = review !== null && confidenceIsLow(review);
   const calibration = review === null ? null : calibrationLabel(locale, review);
@@ -74,6 +75,14 @@ export function DecisionBrief({
             {verdictLabel}
           </StatusBadge>
           <ScoreGateBar locale={locale} review={review} gateMinScore={gateMinScore} />
+          {round === null ? null : (
+            <span
+              data-slot="decision-round"
+              className="font-mono text-xs tabular-nums text-(--text-muted)"
+            >
+              R{round}
+            </span>
+          )}
         </div>
         <div data-slot="pr-detail-actionbar" className="flex flex-wrap items-center gap-2">
           {actionSlot}

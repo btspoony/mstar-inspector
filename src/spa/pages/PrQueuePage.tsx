@@ -219,7 +219,7 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
     );
   }
   return (
-    <div className="flex flex-col gap-6 mobile:gap-2 mobile:[&_[data-slot=page-header]]:hidden">
+    <div className="flex flex-col gap-6 mobile:gap-0 mobile:[&_[data-slot=page-header]]:hidden">
       {search.pr === "" ? (
         <>
           <PageHeader
