@@ -1405,7 +1405,7 @@ export function QualityMetricsSection({
             href={hotspotQueueHref(row)}
             aria-label={label}
             title={label}
-            className="typo-meta-12 text-(length:--typo-meta-12-size) leading-(--typo-meta-12-line) tracking-(--typo-meta-12-tracking) text-(--text-muted) underline-offset-2 hover:text-(--text-primary) hover:underline mobile:inline-flex mobile:items-center mobile:min-h-11"
+            className="typo-meta-12 font-mono text-(length:--typo-meta-12-size) leading-(--typo-meta-12-line) tracking-(--typo-meta-12-tracking) text-(--text-muted) underline-offset-2 hover:text-(--text-primary) hover:underline mobile:inline-flex mobile:items-center mobile:min-h-11"
           >
             {`${tc(locale, "insights.hotspots.viewQueue")} →`}
           </a>
