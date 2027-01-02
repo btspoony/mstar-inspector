@@ -902,7 +902,7 @@ never a literal.
 
 `border-subtle` (dividers inside a surface: dark `#1f3046`, light `#ddd6c7`) →
 `border-default` (the standard hairline: dark `#2e3f57`, light `#ccc4b3`) →
-`border-strong` (emphasis edges, secondary-button outline: dark `#3d5270`,
+`border-strong` (emphasis edges: dark `#3d5270`,
 light `#b3aa96`). In v0.8 all three are **opaque solid steps**, never alpha
 washes: dark hairlines are solid midnight slate that stay crisp on `#111d2f`
 cards without the milky haze of ivory alpha, and light hairlines are solid warm

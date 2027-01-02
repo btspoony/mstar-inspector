@@ -121,10 +121,12 @@ describe("orbit-notch CSS grammar in shadcn-theme.css", () => {
     expect(FUSED_MEDIA).toMatch(/border-right:\s*0\b/);
     expect(FUSED_MEDIA).toContain("var(--orbit-fill-nav-tab)");
     expect(FUSED_MEDIA).toContain("var(--orbit-rim-nav-tab)");
-    const navFillLines = THEME_CSS.split("\n").filter((line) => line.includes("--orbit-fill-nav:"));
-    expect(navFillLines.length).toBeGreaterThan(0);
-    for (const line of navFillLines) {
-      expect(line).not.toContain("--surface-raised");
+    const navFillDecls = [...THEME_CSS.matchAll(/--orbit-fill-nav(?:-tab)?\s*:\s*([^;]+);/g)].map(
+      (match) => match[1] ?? "",
+    );
+    expect(navFillDecls).toHaveLength(4);
+    for (const value of navFillDecls) {
+      expect(value).not.toContain("--surface-raised");
     }
   });
 
