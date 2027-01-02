@@ -547,6 +547,7 @@ function InsightsCardTable<T>({
   empty,
   footerCells,
   footnote,
+  warmRowHover = false,
 }: {
   dataSlot?: string;
   title?: string;
@@ -556,6 +557,7 @@ function InsightsCardTable<T>({
   empty: ReactNode;
   footerCells?: readonly ReactNode[];
   footnote?: ReactNode;
+  warmRowHover?: boolean;
 }) {
   return (
     <section data-slot={dataSlot} className={`overflow-hidden ${PANEL_CLASS}`}>
@@ -588,13 +590,14 @@ function InsightsCardTable<T>({
               {rows.map((row) => (
                 <tr
                   key={rowKey(row)}
-                  className="border-b border-(--border-subtle) transition-colors last:border-b-0 hover:bg-(--surface-inset)"
+                  className="group border-b border-(--border-subtle) transition-colors last:border-b-0 hover:bg-(--surface-inset)"
                 >
                   {columns.map((column, index) => (
                     <td
                       key={index}
                       className={cn(
                         "whitespace-nowrap px-3 py-2 text-(--text-secondary)",
+                        warmRowHover && index === 0 && "group-hover:text-(--brand-mark-gold)",
                         column.align === "right" && "text-right tabular-nums",
                         column.className,
                       )}
@@ -1369,11 +1372,7 @@ export function QualityMetricsSection({
   };
   const hotspotRepoColumn: DataTableColumn<QualityMetrics["hotspot_files"][number]> = {
     header: t(locale, "insights.quality.repo"),
-    cell: (row) => (
-      <StatusBadge tone="neutral" strength="soft" className="font-mono">
-        {row.repo ?? "—"}
-      </StatusBadge>
-    ),
+    cell: (row) => <span className="font-mono">{row.repo ?? "—"}</span>,
   };
   const hotspotColumns: DataTableColumn<QualityMetrics["hotspot_files"][number]>[] = [
     ...(showRepo ? [hotspotRepoColumn] : []),
@@ -1537,6 +1536,7 @@ export function QualityMetricsSection({
         rows={metrics.hotspot_files}
         rowKey={(row) => `${row.repo ?? ""}:${row.file_path}`}
         empty={t(locale, "insights.quality.emptyHotspots")}
+        warmRowHover
       />
       <InsightsCardTable
         dataSlot="insights-quality-bots"
