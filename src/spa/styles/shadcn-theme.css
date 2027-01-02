@@ -60,9 +60,9 @@
   --primary: var(--button-primary-bg);
   --primary-hover: var(--button-primary-hover-bg);
   --primary-foreground: var(--button-primary-fg);
-  --secondary: var(--surface-card);
+  --secondary: var(--button-secondary-bg);
   --secondary-hover: var(--surface-overlay);
-  --secondary-foreground: var(--text-primary);
+  --secondary-foreground: var(--button-secondary-fg);
   --muted: var(--surface-inset);
   --muted-foreground: var(--text-secondary);
   --accent: var(--surface-raised);
@@ -208,8 +208,20 @@ body {
     from 215deg,
     color-mix(in srgb, var(--brand-mark-gold) 44%, transparent) 0deg,
     color-mix(in srgb, var(--tone-accent-fg) 34%, transparent) 115deg,
-    color-mix(in srgb, var(--border-subtle) 65%, transparent) 225deg,
+    color-mix(in srgb, var(--border-subtle) 50%, transparent) 225deg,
     color-mix(in srgb, var(--brand-mark-gold) 44%, transparent) 360deg
+  );
+  --orbit-rim-nav-tab: conic-gradient(
+    from 0deg at 42% 50%,
+    color-mix(in srgb, var(--tone-accent-fg) 34%, transparent) 0deg,
+    color-mix(in srgb, var(--border-subtle) 32%, transparent) 52deg,
+    transparent 86deg,
+    transparent 116deg,
+    color-mix(in srgb, var(--border-subtle) 24%, transparent) 142deg,
+    color-mix(in srgb, var(--brand-mark-gold) 24%, transparent) 182deg,
+    color-mix(in srgb, var(--brand-mark-gold) 46%, transparent) 250deg,
+    color-mix(in srgb, var(--brand-mark-gold) 46%, transparent) 305deg,
+    color-mix(in srgb, var(--tone-accent-fg) 34%, transparent) 360deg
   );
   --orbit-rim-item: conic-gradient(
     from 210deg,
@@ -250,7 +262,21 @@ body {
     color-mix(in srgb, var(--brand-mark-gold) 42%, transparent) 360deg
   );
   --orbit-fill-hover: var(--surface-raised);
-  --orbit-fill-nav: color-mix(in srgb, var(--surface-raised) 56%, var(--surface-shell));
+  --orbit-fill-nav: color-mix(
+    in srgb,
+    var(--brand-mark-gold) 3%,
+    color-mix(in srgb, var(--surface-page) 68%, var(--surface-shell))
+  );
+  --orbit-fill-nav-tab: linear-gradient(
+    90deg,
+    color-mix(
+      in srgb,
+      var(--brand-mark-gold) 4%,
+      color-mix(in srgb, var(--surface-page) 74%, var(--surface-shell))
+    ) 0%,
+    color-mix(in srgb, var(--surface-page) 46%, var(--surface-shell)) 54%,
+    var(--surface-shell) 96%
+  );
   --orbit-fill-pill: var(--surface-page);
   --orbit-fill-active: var(--surface-card);
   --orbit-fill-row-hover: color-mix(in srgb, var(--surface-card) 84%, transparent);
@@ -282,10 +308,22 @@ body {
   );
   --orbit-rim-nav: conic-gradient(
     from 215deg,
-    color-mix(in srgb, var(--brand-mark-gold) 54%, transparent) 0deg,
-    color-mix(in srgb, var(--tone-accent-fg) 42%, transparent) 115deg,
-    var(--border-default) 225deg,
-    color-mix(in srgb, var(--brand-mark-gold) 54%, transparent) 360deg
+    color-mix(in srgb, var(--brand-mark-gold) 48%, transparent) 0deg,
+    color-mix(in srgb, var(--tone-accent-fg) 38%, transparent) 115deg,
+    color-mix(in srgb, var(--border-default) 56%, transparent) 225deg,
+    color-mix(in srgb, var(--brand-mark-gold) 48%, transparent) 360deg
+  );
+  --orbit-rim-nav-tab: conic-gradient(
+    from 0deg at 42% 50%,
+    color-mix(in srgb, var(--tone-accent-fg) 38%, transparent) 0deg,
+    color-mix(in srgb, var(--border-default) 32%, transparent) 52deg,
+    transparent 86deg,
+    transparent 116deg,
+    color-mix(in srgb, var(--border-default) 24%, transparent) 142deg,
+    color-mix(in srgb, var(--brand-mark-gold) 26%, transparent) 182deg,
+    color-mix(in srgb, var(--brand-mark-gold) 52%, transparent) 245deg,
+    color-mix(in srgb, var(--brand-mark-gold) 52%, transparent) 310deg,
+    color-mix(in srgb, var(--tone-accent-fg) 38%, transparent) 360deg
   );
   --orbit-rim-item: conic-gradient(
     from 210deg,
@@ -326,7 +364,21 @@ body {
     color-mix(in srgb, var(--brand-mark-gold) 56%, transparent) 360deg
   );
   --orbit-fill-hover: var(--surface-card);
-  --orbit-fill-nav: color-mix(in srgb, var(--surface-card) 72%, var(--surface-shell));
+  --orbit-fill-nav: color-mix(
+    in srgb,
+    var(--brand-mark-gold) 3%,
+    color-mix(in srgb, var(--surface-page) 64%, var(--surface-shell))
+  );
+  --orbit-fill-nav-tab: linear-gradient(
+    90deg,
+    color-mix(
+      in srgb,
+      var(--brand-mark-gold) 3.5%,
+      color-mix(in srgb, var(--surface-page) 74%, var(--surface-shell))
+    ) 0%,
+    color-mix(in srgb, var(--surface-page) 46%, var(--surface-shell)) 54%,
+    var(--surface-shell) 96%
+  );
   --orbit-fill-pill: var(--surface-card);
   --orbit-fill-row-hover: var(--surface-card);
   --orbit-tab-fill: linear-gradient(
@@ -390,6 +442,11 @@ body {
 
 /* Step 2 — Whisper orbital hover: 1px conic rim on nav items, buttons, inputs,
    pickers, palette items, checkboxes and toggles. */
+[data-slot="sidebar-menu-button"],
+.orbit-nav-item {
+  border-radius: 999px;
+}
+
 [data-slot="sidebar-menu-button"]:hover:not([data-active="true"]),
 .orbit-nav-item:hover:not([data-active="true"]):not([aria-current="page"]) {
   color: var(--text-primary);
@@ -399,6 +456,7 @@ body {
 }
 
 [data-slot="button"]:not([data-variant="link"]):not(:disabled):hover,
+[data-variant="secondary"]:not(:disabled):hover,
 [data-slot="input"]:hover:not(:focus),
 [data-slot="select-trigger"]:hover,
 [data-slot="command-palette-trigger"]:hover,
@@ -509,9 +567,22 @@ body {
     padding-block: 4px;
   }
 
+  [data-slot="sidebar"][data-state="expanded"] [data-slot="sidebar-menu-button"],
+  .orbit-sidebar:not(.orbit-sidebar-collapsed) .orbit-nav-item {
+    border-right: 0;
+    border-radius: 18px 0 0 18px;
+  }
+
   [data-slot="sidebar"][data-state="expanded"] [data-slot="sidebar-menu-button"] {
     width: calc(100% - 10px);
     margin-right: 10px;
+  }
+
+  [data-slot="sidebar"][data-state="expanded"] [data-slot="sidebar-menu-button"]:hover:not([data-active="true"]),
+  .orbit-sidebar:not(.orbit-sidebar-collapsed) .orbit-nav-item:hover:not([data-active="true"]):not([aria-current="page"]) {
+    color: var(--text-primary);
+    border-color: transparent;
+    background: var(--orbit-fill-nav-tab) padding-box, var(--orbit-rim-nav-tab) border-box;
   }
 
   [data-slot="sidebar"][data-state="expanded"] [data-slot="sidebar-menu-button"][data-active="true"],

@@ -5,6 +5,8 @@ import styles from "../pages.module.css";
 import {
   Button,
   FlowSection,
+  InsetWell,
+  InsetWellRow,
   StatusBadge,
   type StatusTone,
 } from "@design-system";
@@ -595,12 +597,9 @@ export function AppsView({
   );
   const creationGate =
     createBlock === "plan" ? (
-      <div
-        data-slot="upgrade-notice"
-        className="py-2 text-center"
-      >
+      <InsetWell variant="dashed" data-slot="upgrade-notice">
         <p className="text-sm text-(--text-muted)">{t(locale, "apps.createdUpgradeNotice")}</p>
-      </div>
+      </InsetWell>
     ) : (
       <p data-slot="create-unavailable" className="text-sm text-muted-foreground">
         {createBlock === "workspace"
@@ -645,7 +644,7 @@ export function AppsView({
                 </p>
               )
             ) : (
-              <ul className="flex flex-col divide-y divide-(--border-subtle)">
+              <InsetWell as="ul" variant="list">
                 {available.map((app) => (
                   <AvailableAppCardView
                     key={app.id}
@@ -655,7 +654,7 @@ export function AppsView({
                     canManage={canManage}
                   />
                 ))}
-              </ul>
+              </InsetWell>
             )}
           </FlowSection>
           <section
@@ -743,11 +742,12 @@ function AvailableAppCardView({
   const canContinue = installation.state === "pending" || installable;
   const continueHref = appsContinueHref(app.github_app_id);
   return (
-    <li
+    <InsetWellRow
+      as="li"
       data-slot="available-app-card"
       data-app-id={app.id}
       data-state={installation.state}
-      className="flex flex-col gap-2.5 px-2 py-3.5 transition-colors hover:bg-(--surface-inset)"
+      className="flex flex-col gap-2.5"
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-1">
@@ -811,7 +811,7 @@ function AvailableAppCardView({
           )}
         </span>
       </div>
-    </li>
+    </InsetWellRow>
   );
 }
 /**

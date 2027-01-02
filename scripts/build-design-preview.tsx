@@ -406,6 +406,11 @@ const SPECIMENS: Readonly<Record<string, ReactElement>> = {
       Body
     </patterns.SettingsCard>
   ),
+  InsetWell: (
+    <patterns.InsetWell as="ul" variant="list">
+      <patterns.InsetWellRow as="li">Inset well row</patterns.InsetWellRow>
+    </patterns.InsetWell>
+  ),
   Input: <P.Input placeholder="Input" />,
   Select: (
     <P.Select open>

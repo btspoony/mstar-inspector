@@ -17,7 +17,7 @@ const buttonVariants = cva(
         outline:
           "border border-(--border-default) bg-background hover:border-(--border-strong) hover:bg-accent hover:text-accent-foreground active:border-(--border-strong) active:bg-accent active:text-accent-foreground",
         secondary:
-          "bg-secondary text-secondary-foreground hover:bg-secondary-hover active:bg-secondary-hover",
+          "border border-(--button-secondary-border) bg-secondary text-secondary-foreground hover:bg-secondary-hover active:bg-secondary-hover",
         ghost:
           "hover:bg-accent hover:text-accent-foreground active:bg-accent active:text-accent-foreground",
         link: "text-(--focus-ring) underline-offset-4 hover:underline",

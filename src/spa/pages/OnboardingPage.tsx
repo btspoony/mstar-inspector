@@ -1,4 +1,4 @@
-import { Button, Input, StatusBadge } from "@design-system";
+import { Button, Input, InsetWell, InsetWellRow, StatusBadge } from "@design-system";
 import { useEffect, useState } from "react";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import type { SpaBoot } from "../boot";
@@ -606,19 +606,22 @@ function OnboardingView({
               </div>
             ) : null}
 
-            <ul
+            <InsetWell
+              as="ul"
+              variant="list"
               aria-label={t(locale, "onboarding.page.reposGroupLabel")}
-              className="flex flex-col divide-y divide-(--border-subtle) border-y border-(--border-subtle)"
             >
               {filteredRepos.length === 0 ? (
-                <li className="py-3 text-sm text-(--text-muted)">
+                <InsetWellRow as="li" density="compact" interactive={false} className="text-sm text-(--text-muted)">
                   {t(locale, "onboarding.page.noMatchingRepos")}
-                </li>
+                </InsetWellRow>
               ) : (
                 filteredRepos.map((repo) => (
-                  <li
+                  <InsetWellRow
+                    as="li"
+                    density="compact"
                     key={repo.repo_id}
-                    className="flex flex-wrap items-center justify-between gap-2 px-2 py-2.5 text-sm transition-colors hover:bg-(--surface-inset)"
+                    className="flex flex-wrap items-center justify-between gap-2 text-sm"
                   >
                     <label className="flex min-w-0 items-center gap-2.5">
                       <input
@@ -647,10 +650,10 @@ function OnboardingView({
                         {t(locale, "onboarding.readyLabel")}
                       </StatusBadge>
                     ) : null}
-                  </li>
+                  </InsetWellRow>
                 ))
               )}
-            </ul>
+            </InsetWell>
 
             <p className="text-xs text-(--text-muted) tabular-nums">
               {t(locale, "onboarding.page.excludedSummary", {

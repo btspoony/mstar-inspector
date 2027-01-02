@@ -4,5 +4,6 @@
  * these through `@design-system`, never by path.
  */
 export * from "./flow-section";
+export * from "./inset-well";
 export * from "./settings-card";
 export * from "./status-badge";

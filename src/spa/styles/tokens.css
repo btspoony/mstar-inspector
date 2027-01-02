@@ -249,9 +249,9 @@
   --button-primary-fg: var(--on-brand);
   --button-primary-border: var(--tone-accent-solid);
   --button-primary-hover-bg: var(--brand-600);
-  --button-secondary-bg: var(--surface-card);
+  --button-secondary-bg: var(--surface-raised);
   --button-secondary-fg: var(--text-primary);
-  --button-secondary-border: var(--border-strong);
+  --button-secondary-border: var(--border-default);
   --button-ghost-fg: var(--text-muted);
   --button-danger-bg: var(--tone-danger-bg);
   --button-danger-fg: var(--tone-danger-fg);

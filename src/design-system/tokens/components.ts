@@ -7,9 +7,9 @@ export const components = {
   "button-primary-border": v("tone-accent-solid"),
   "button-primary-hover-bg": v("brand-600"),
 
-  "button-secondary-bg": v("surface-card"),
+  "button-secondary-bg": v("surface-raised"),
   "button-secondary-fg": v("text-primary"),
-  "button-secondary-border": v("border-strong"),
+  "button-secondary-border": v("border-default"),
 
   "button-ghost-fg": v("text-muted"),
 
