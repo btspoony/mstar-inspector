@@ -700,7 +700,7 @@ export const zhCN: WorkspaceDictionary = {
     confidenceTierLow: "低",
     gateFloor: "门禁 {score}",
     gateAuthority: "门禁以 GitHub Check 为准",
-    p6Override: "评分 {score} 高于门禁 {gate}，但存在阻塞结论，门禁以 GitHub Check 为准。",
+    p6Override: "评分 {score} 达到或高于门禁 {gate}，但存在阻塞结论，门禁以 GitHub Check 为准。",
     consequenceBlocked: "阻断：仍有必须修复的问题未解决。",
     consequenceIncomplete: "审查未完成：结论尚不完整。",
     consequenceNeedsFixes: "需修复：合并前仍需处理审查发现。",

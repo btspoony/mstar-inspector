@@ -555,9 +555,9 @@ describe("FixPromptDrawer contract", () => {
         ...(i === 59 ? { state: "addressed" as const } : {}),
       }),
     );
-    const selected = items.filter((_, index) => index === 0 || index === 2 || index === 58);
+    const overrideSelected = items.filter((_, index) => index === 0 || index === 2 || index === 58);
     const selectionOverrides = Object.fromEntries(
-      [...selected, items[59]!].map((finding) => [findingSelectKey(finding), true]),
+      [...overrideSelected, items[59]!].map((finding) => [findingSelectKey(finding), true]),
     );
     const urls: URL[] = [];
     const { win, unmount } = await mountView(
@@ -566,7 +566,7 @@ describe("FixPromptDrawer contract", () => {
         onOpenChange: () => {},
         locale: "en",
         pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
-        selectedFindings: selected,
+        selectedFindings: [],
         selectionOverrides,
       }),
       { fetch: findingsFetch(items, urls) },
@@ -580,13 +580,14 @@ describe("FixPromptDrawer contract", () => {
       }
       const expected = buildPrFixPrompt({
         pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
-        findings: selected,
+        findings: overrideSelected,
         scope: "all",
         includeNit: true,
         format: "markdown",
       });
       expect(textareaOf(win)?.value).toBe(expected ?? "");
       expect(textareaOf(win)?.value).toContain(items[0]!.title);
+      expect(textareaOf(win)?.value).toContain(items[2]!.title);
       expect(textareaOf(win)?.value).toContain(items[58]!.title);
       expect(textareaOf(win)?.value).not.toContain("Override finding 01");
       expect(textareaOf(win)?.value).not.toContain("Override finding 59");

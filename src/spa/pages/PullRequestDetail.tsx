@@ -588,6 +588,38 @@ export function PullRequestDetail({
     const url = scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", page);
     return `${url}&include_resolved=1`;
   });
+  // The convergence matrix needs the whole PR family: every page, no severity
+  // filter, resolved rows included. Kept apart from the paginated findings tab.
+  const [convergenceFindings, setConvergenceFindings] = useState<readonly PullRequestFinding[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    setConvergenceFindings([]);
+    const run = async (): Promise<void> => {
+      const byKey = new Map<string, PullRequestFinding>();
+      let offset = 0;
+      for (let pagesRead = 0; pagesRead < 20; pagesRead += 1) {
+        let page: RecordPage<PullRequestFinding> | null;
+        try {
+          const url = scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", {
+            offset,
+            limit: 50,
+          });
+          page = parseRecordPage("findings", await fetchJson(`${url}&include_resolved=1`));
+        } catch {
+          return;
+        }
+        if (cancelled || page === null) return;
+        for (const finding of page.items) byKey.set(findingSelectKey(finding), finding);
+        offset += 50;
+        if (page.items.length < 50 || offset >= page.total) break;
+      }
+      if (!cancelled && byKey.size > 0) setConvergenceFindings([...byKey.values()]);
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [scopeKey, prKey, owner, repo, number]);
   const [reviews, loadReviews, ensureReviews] = useRecordSection("reviews", (page) =>
     scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "reviews", page),
   );
@@ -980,6 +1012,7 @@ export function PullRequestDetail({
             detail={current.data}
             scope={scope}
             records={records}
+            convergenceFindings={convergenceFindings}
             onEnsureSection={ensureSection}
             onLoadPage={loadPage}
             deploymentMode={deploymentMode}
@@ -1078,6 +1111,7 @@ export function PullRequestDetailView({
   detail,
   scope,
   records,
+  convergenceFindings,
   onEnsureSection,
   onLoadPage,
   deploymentMode,
@@ -1096,6 +1130,7 @@ export function PullRequestDetailView({
   detail: PullRequestDetail;
   scope?: ReadScope;
   records: RecordSections;
+  convergenceFindings?: readonly PullRequestFinding[];
   onEnsureSection: (section: RecordSection) => void;
   onLoadPage: (section: RecordSection, page: Partial<PageRequest>) => void;
   deploymentMode?: SpaBoot["deploymentMode"];
@@ -1460,7 +1495,11 @@ export function PullRequestDetailView({
         <RoundConvergenceMatrix
           locale={locale}
           reviews={reviewsPage?.items ?? []}
-          findings={findingsItems ?? []}
+          findings={
+            convergenceFindings !== undefined && convergenceFindings.length > 0
+              ? convergenceFindings
+              : (findingsItems ?? [])
+          }
           latestRound={latestReview?.round}
         />
         <ScoreEvidenceStrip

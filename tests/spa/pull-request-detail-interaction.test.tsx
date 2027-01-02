@@ -311,7 +311,11 @@ describe("pull request detail (mounted)", () => {
     }));
     const { container, win, fetches, unmount } = await mountDetailView(scene({ findings: page(corpus) }));
     try {
-      const text = () => container.textContent ?? "";
+      // The convergence matrix lists every finding; the tab rows assert its own page window.
+      const text = () =>
+        [...container.querySelectorAll('[data-slot="finding"]')]
+          .map((row) => row.textContent ?? "")
+          .join(" ");
       const pagerButton = (label: string) =>
         [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
           (button) => button.textContent === label,
@@ -324,8 +328,10 @@ describe("pull request detail (mounted)", () => {
       expect(pagerButton(t("en", "common.longList.previous"))?.disabled).toBe(true);
 
       await press(win, pagerButton(t("en", "common.longList.next")));
-      const findingsReads = fetches.filter((url) => url.includes("/findings?"));
-      expect(findingsReads.length).toBeLessThanOrEqual(2);
+      const findingsReads = fetches.filter(
+        (url) => url.includes("/findings?") && url.includes("limit=10"),
+      );
+      expect(findingsReads).toHaveLength(2);
       expect(findingsReads.at(-1)).toContain("offset=10");
       expect(text()).toContain("Finding 10");
       expect(text()).not.toContain("Finding 00");
@@ -385,7 +391,8 @@ describe("pull request detail (mounted)", () => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname.endsWith("/findings")) {
         const offset = Number(url.searchParams.get("offset") ?? "0");
-        offsets.push(offset);
+        // Ignore the matrix's convergence read (limit=50): this test tracks the tab pager.
+        if (url.searchParams.get("limit") !== "50") offsets.push(offset);
         return jsonResponse({
           items: corpus.slice(offset, offset + 10),
           total: shrink ? 20 : corpus.length,
@@ -479,7 +486,8 @@ describe("pull request detail (mounted)", () => {
       const pageText = () =>
         container.querySelector('[data-slot="long-list-page"]')?.textContent ?? "";
       const severityControl = () => container.querySelector<HTMLButtonElement>('[role="combobox"]');
-      const findingsReads = () => fetches.filter((url) => url.includes("/findings?"));
+      const findingsReads = () =>
+        fetches.filter((url) => url.includes("/findings?") && url.includes("limit=10"));
       const renderedRange = () => {
         const numbers = [...container.querySelectorAll<HTMLElement>('[data-slot="finding"]')].map((row) =>
           Number(/Finding (\d\d)/.exec(row.textContent ?? "")?.[1] ?? Number.NaN),
@@ -674,9 +682,13 @@ describe("pull request detail (mounted)", () => {
       { finding_id: "x-2", severity: "critical", title: "Critical 1", file_path: "", line: null, body: "", review_round: null },
     ];
     const { container, win, fetches, unmount } = await mountDetailView(scene({ findings: page(corpus) }));
+    const listedText = () =>
+      [...container.querySelectorAll('[data-slot="finding"]')]
+        .map((row) => row.textContent ?? "")
+        .join(" ");
     try {
-      expect(container.textContent ?? "").toContain("Blocker 1");
-      expect(container.textContent ?? "").toContain("Critical 1");
+      expect(listedText()).toContain("Blocker 1");
+      expect(listedText()).toContain("Critical 1");
 
       await press(win, container.querySelector('[role="combobox"]'));
       const option = [...win.document.querySelectorAll('[role="option"]')].find(
@@ -688,9 +700,9 @@ describe("pull request detail (mounted)", () => {
       expect(last).toContain("offset=0");
       expect(last).toContain("unclassified=1");
       expect(last).not.toContain("severity=");
-      expect(container.textContent ?? "").toContain("Blocker 1");
-      expect(container.textContent ?? "").toContain("Critical 1");
-      expect(container.textContent ?? "").not.toContain("Must 1");
+      expect(listedText()).toContain("Blocker 1");
+      expect(listedText()).toContain("Critical 1");
+      expect(listedText()).not.toContain("Must 1");
     } finally {
       await unmount();
     }

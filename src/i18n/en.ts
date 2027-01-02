@@ -758,7 +758,7 @@ export const en = {
     gateFloor: "Gate {score}",
     gateAuthority: "GitHub Check is authoritative for the gate",
     p6Override:
-      "Score {score} exceeds gate {gate}, but the verdict blocks — GitHub Check is authoritative for the gate.",
+      "Score {score} meets or exceeds gate {gate}, but the verdict blocks — GitHub Check is authoritative for the gate.",
     consequenceBlocked: "Blocked: must-fix findings remain unresolved.",
     consequenceIncomplete: "Incomplete: the review could not finish.",
     consequenceNeedsFixes: "Needs fixes: findings remain open before merge.",
