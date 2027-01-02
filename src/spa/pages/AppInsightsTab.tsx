@@ -597,7 +597,7 @@ function InsightsCardTable<T>({
                       key={index}
                       className={cn(
                         "whitespace-nowrap px-3 text-(--text-secondary)",
-                        warmRowHover ? "py-3" : "py-2",
+                        warmRowHover ? "py-3 mobile:py-2" : "py-2",
                         warmRowHover && index === 0 && "group-hover:text-(--brand-mark-gold)",
                         column.align === "right" && "text-right tabular-nums",
                         column.className,
@@ -1385,7 +1385,7 @@ export function QualityMetricsSection({
     {
       header: t(locale, "insights.severityMustFix"),
       cell: (row) => (
-        <span className="font-semibold text-(--tone-danger-fg)">{row.must_fix ?? row.open}</span>
+        <span className="font-semibold">{row.must_fix ?? row.open}</span>
       ),
       align: "right",
     },
