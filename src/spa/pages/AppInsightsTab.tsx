@@ -89,9 +89,20 @@ export function AppInsightsTab({
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [reloadNonce, setReloadNonce] = useState(0);
   const scopeKey = readScopeKey(scope);
+  const scopeIdentity = `${workspaceRef ?? ""}|${scopeKey}`;
+  const [boundScope, setBoundScope] = useState(scopeIdentity);
   const isTargetScope = scope.kind === "target";
   // Target id is authoritative: the target face has no repo filter (QC1-001).
   const repo = isTargetScope ? "" : search.repo;
+
+  // Clear synchronously before paint on workspace/scope switch; same-scope
+  // window/repo refetches keep the settled content mounted.
+  if (boundScope !== scopeIdentity) {
+    setBoundScope(scopeIdentity);
+    setData(null);
+    setQuality(null);
+    setState("loading");
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -365,7 +376,17 @@ export function TokenUsageSection({
   const [data, setData] = useState<TokenUsagePayload | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const scopeKey = readScopeKey(scope);
+  const scopeIdentity = `${workspaceRef ?? ""}|${scopeKey}`;
+  const [boundScope, setBoundScope] = useState(scopeIdentity);
   const wireRepo = scope.kind === "workspace" ? repo : "";
+
+  // Clear synchronously before paint on workspace/scope switch; same-scope
+  // window/repo refetches keep the settled content mounted.
+  if (boundScope !== scopeIdentity) {
+    setBoundScope(scopeIdentity);
+    setData(null);
+    setState("loading");
+  }
 
   useEffect(() => {
     let cancelled = false;
