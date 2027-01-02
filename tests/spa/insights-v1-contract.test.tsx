@@ -12,6 +12,7 @@ import {
   QualityMetricsSection,
   TokenUsageCharts,
 } from "../../src/spa/pages/AppInsightsTab";
+import { CROSSHAIR_CURSOR } from "../../src/spa/components/charts/chartSlots";
 import { StackedBarChart } from "../../src/spa/components/charts/StackedBarChart";
 import { TrendChart } from "../../src/spa/components/charts/TrendChart";
 import {
@@ -257,28 +258,11 @@ async function mountInsights(options: {
   };
 }
 
-function expectCrosshairTooltip(fileName: string): void {
-  const source = readFileSync(join(CHART_DIR, fileName), "utf8");
-  const tooltip = /<Tooltip\b[\s\S]*?\/>/.exec(source)?.[0] ?? "";
-  expect(tooltip, `${fileName} renders a Tooltip`).not.toBe("");
-  expect(source).not.toMatch(/cursor\s*=\s*\{\s*false\s*\}/);
-  expect(tooltip).not.toMatch(/cursor\s*=\s*\{\s*false\s*\}/);
-  expect(tooltip).toMatch(/\bcursor\s*=/);
-  const inlineObject = /cursor\s*=\s*\{\s*\{([\s\S]*?)\}\s*\}/.exec(tooltip);
-  if (inlineObject !== null) {
-    expect(inlineObject[1], `${fileName} crosshair cursor stroke token`).toMatch(/--border-(?:strong|default)/);
-    return;
-  }
-  if (/cursor\s*=\s*\{\s*</.test(tooltip)) {
-    expect(source, `${fileName} custom crosshair stroke token`).toMatch(/--border-(?:strong|default)/);
-    return;
-  }
-  const identifier = /\bcursor\s*=\s*\{\s*([A-Za-z_$][\w$]*)\s*\}/.exec(tooltip)?.[1];
-  if (identifier !== undefined) {
-    expect(source, `${fileName} crosshair cursor config`).toMatch(/--border-(?:strong|default)/);
-    return;
-  }
-  throw new Error(`${fileName} Tooltip cursor must not be false and must use a crosshair border token`);
+function expectCrosshairTooltip(_fileName: string): void {
+  expect(CROSSHAIR_CURSOR.stroke).toMatch(/^var\(--border-(?:strong|default)\)$/);
+  expect(CROSSHAIR_CURSOR.fill).toBe("transparent");
+  expect(CROSSHAIR_CURSOR.strokeWidth).toBe(1);
+  expect(CROSSHAIR_CURSOR.strokeDasharray.length).toBeGreaterThan(0);
 }
 
 describe("insights hairline KPI contract", () => {

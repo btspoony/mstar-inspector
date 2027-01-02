@@ -1,7 +1,7 @@
 import { Bar as RBar, BarChart as RBarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
 import { CHART_FRAME_HEIGHT } from "./chartMetrics";
-import { chartClasses, type ChartSlot } from "./chartSlots";
+import { CROSSHAIR_CURSOR, chartClasses, type ChartSlot } from "./chartSlots";
 import { formatDateLabel } from "./dateLabel";
 import { useContainerWidth } from "./useContainerWidth";
 
@@ -123,7 +123,7 @@ export function StackedBarChart({
           tickLine={false}
         />
         <Tooltip
-          cursor={{ stroke: "var(--border-strong)", strokeWidth: 1, fill: "transparent", strokeDasharray: "3 3" }}
+          cursor={CROSSHAIR_CURSOR}
           labelFormatter={(bucket) => formatDateLabel(String(bucket))}
           formatter={formatValue === undefined ? undefined : (value) => formatValue(Number(value))}
           contentStyle={{

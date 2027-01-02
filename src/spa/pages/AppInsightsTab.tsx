@@ -1373,7 +1373,11 @@ export function QualityMetricsSection({
   };
   const hotspotRepoColumn: DataTableColumn<QualityMetrics["hotspot_files"][number]> = {
     header: t(locale, "insights.quality.repo"),
-    cell: (row) => <span className="text-[13px] font-medium">{row.repo ?? "—"}</span>,
+    cell: (row) => (
+      <span className="text-(length:--typo-label-13-size) leading-(--typo-label-13-line) tracking-(--typo-label-13-tracking) font-(weight:--typo-label-13-weight)">
+        {row.repo ?? "—"}
+      </span>
+    ),
   };
   const hotspotColumns: DataTableColumn<QualityMetrics["hotspot_files"][number]>[] = [
     ...(showRepo ? [hotspotRepoColumn] : []),

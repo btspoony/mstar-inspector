@@ -104,19 +104,20 @@ function expectMeasureShape(measure: DashboardUxV3Measure): void {
     expect(typeof row.overflow).toBe("number");
   }
   expect(typeof measure.metricCellCount).toBe("number");
-  expect(typeof measure.metricCentered).toBe("boolean");
+  expect(typeof measure.metricAligned).toBe("boolean");
+  expect(measure.insightsControlsInHeaderRow === null || typeof measure.insightsControlsInHeaderRow === "boolean").toBe(true);
   expect(Array.isArray(measure.chainRows)).toBe(true);
   expect(typeof measure.firstChainRowIsDefault).toBe("boolean");
   expect(typeof measure.botHeaderReadOnly).toBe("boolean");
   expect(typeof measure.surfaceCardBoxes).toBe("number");
 }
 
-function expectCenteredKpis(doc: Document, selector: string, count: number): void {
+function expectAlignedKpis(doc: Document, selector: string, count: number, align: "start" | "center"): void {
   const cells = [...doc.querySelectorAll(selector)];
   expect(cells).toHaveLength(count);
   for (const cell of cells) {
-    expect(cell.className).toContain("items-center");
-    expect(cell.className).toContain("text-center");
+    expect(cell.className).toContain(align === "start" ? "items-start" : "items-center");
+    expect(cell.className).toContain(align === "start" ? "text-start" : "text-center");
   }
 }
 
@@ -203,24 +204,25 @@ describe("dashboard-ux-v3 visual scenario table and measure contract", () => {
             const key = sectionKeys[tab.getAttribute("data-section") as keyof typeof sectionKeys];
             expect(tab.textContent?.trim()).toBe(t(locale, key));
           }
-          const toolbar = tabs[0]!.closest('[role="region"]')!;
-          expect(toolbar.className).toContain("flex-wrap");
-          expect(toolbar.className).toContain("justify-between");
-          expect(measure.metricCentered).toBe(true);
+          const tabsRow = tabs[0]!.closest('[role="tablist"]')!.parentElement!;
+          expect(tabsRow.className).toContain("flex-wrap");
+          expect(tabsRow.className).toContain("justify-between");
+          expect(doc.querySelector('[data-slot="insights-header"] [data-slot="insights-window-segment"]')).not.toBeNull();
+          expect(measure.metricAligned).toBe(true);
           if (section === "trends") {
             expect(measure.metricCellCount).toBe(3);
-            expectCenteredKpis(doc, '[data-slot="insights-kpi"]', 3);
+            expectAlignedKpis(doc, '[data-slot="insights-kpi"]', 3, "start");
             expect(doc.querySelectorAll('[data-slot="chart-csv"]')).toHaveLength(2);
             expect(measure.urlSection).toBeNull();
           } else if (section === "quality") {
             expect(measure.metricCellCount).toBe(4);
-            expectCenteredKpis(doc, '[data-slot="insights-quality-kpi"]', 4);
+            expectAlignedKpis(doc, '[data-slot="insights-quality-kpi"]', 4, "start");
             expect(measure.urlSection).toBe("quality");
             expect(doc.querySelector('[data-slot="insights-quality-hotspots"]')).not.toBeNull();
             expect(doc.querySelector('[data-slot="insights-quality-bots"]')?.textContent).toContain("Review Bot Alpha");
           } else {
             expect(measure.metricCellCount).toBe(4);
-            expectCenteredKpis(doc, '[data-slot="token-usage-kpi"]', 4);
+            expectAlignedKpis(doc, '[data-slot="token-usage-kpi"]', 4, "start");
             expect(measure.urlSection).toBe("usage");
             expect(doc.querySelectorAll('[data-slot="chart-csv"]')).toHaveLength(2);
           }
@@ -239,8 +241,8 @@ describe("dashboard-ux-v3 visual scenario table and measure contract", () => {
         } else if (entry.view === "bot-detail") {
           expect(measure.botHeaderReadOnly).toBe(true);
           expect(measure.metricCellCount).toBe(3);
-          expect(measure.metricCentered).toBe(true);
-          expectCenteredKpis(doc, '[data-slot="metric-band"] [data-slot="metric"]', 3);
+          expect(measure.metricAligned).toBe(true);
+          expectAlignedKpis(doc, '[data-slot="metric-band"] [data-slot="metric"]', 3, "center");
           expect(doc.querySelector('[data-slot="bot-default-chain"] button')).toBeNull();
           // Shared header has no inline chain SettingsRow editor; chains live under 配置.
           expect(doc.querySelector('[data-slot="bot-default-chain"] [data-slot="settings-row"]')).toBeNull();
@@ -297,7 +299,7 @@ describe("dashboard-ux-v3 visual scenario table and measure contract", () => {
       expect(search.get("window")).toBe("7");
       expect(search.get("repo")).toBe("synth-labs/web");
       expect(measureDashboardUxV3(doc).activeInsightsSection).toBe("quality");
-      expectCenteredKpis(doc, '[data-slot="insights-quality-kpi"]', 4);
+      expectAlignedKpis(doc, '[data-slot="insights-quality-kpi"]', 4, "start");
 
       const usageTab = doc.querySelector<HTMLButtonElement>('[role="tab"][data-section="usage"]')!;
       await clickElement(usageTab);
@@ -305,12 +307,12 @@ describe("dashboard-ux-v3 visual scenario table and measure contract", () => {
       expect(search.get("section")).toBe("usage");
       expect(search.get("window")).toBe("7");
       expect(search.get("repo")).toBe("synth-labs/web");
-      expectCenteredKpis(doc, '[data-slot="token-usage-kpi"]', 4);
+      expectAlignedKpis(doc, '[data-slot="token-usage-kpi"]', 4, "start");
 
       const trendsTab = doc.querySelector<HTMLButtonElement>('[role="tab"][data-section="trends"]')!;
       await clickElement(trendsTab);
       expect(measureDashboardUxV3(doc).activeInsightsSection).toBe("trends");
-      expectCenteredKpis(doc, '[data-slot="insights-kpi"]', 3);
+      expectAlignedKpis(doc, '[data-slot="insights-kpi"]', 3, "start");
     } finally {
       await mounted.close();
     }

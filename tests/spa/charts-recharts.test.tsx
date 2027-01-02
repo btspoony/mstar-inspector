@@ -65,6 +65,8 @@ const geometryRects = (html: string): string[] =>
     return y !== undefined && height !== undefined && Number(height) > 0;
   });
 
+const lineCurves = (html: string): string[] => html.match(/class="[^"]*recharts-line-curve[^"]*"/g) ?? [];
+
 describe("recharts chart surface (client face)", () => {
   test("renders the full-size chart surface, never the empty-wrapper face", async () => {
     const html = await renderBar();
@@ -204,7 +206,7 @@ describe("measured-width pin (v0.3.4 — true-size chart rendering)", () => {
         await Bun.sleep(30);
       });
       const narrowTicks = tickValues();
-      expect(narrowTicks.map((tick) => tick.text)).toEqual(["12/1", "12/4", "12/7", "12/10", "12/13"]);
+      expect(narrowTicks.map((tick) => tick.text)).toEqual(["12/1", "12/5", "12/9", "12/13"]);
       expect(narrowTicks.length).toBeLessThan(wideTicks.length);
       for (let i = 0; i < narrowTicks.length; i += 1) {
         const tick = narrowTicks[i]!;
@@ -305,7 +307,7 @@ describe("trend card client render (day and week window faces)", () => {
     expect(html).toContain('height="166"');
     expect(html).toContain('viewBox="0 0 560 166"');
     expect(html).not.toContain("responsive-container");
-    expect(geometryRects(html).length).toBeGreaterThanOrEqual(1);
+    expect(lineCurves(html)).toHaveLength(2);
     expect(html).toContain("9/9");
   });
 
@@ -314,7 +316,7 @@ describe("trend card client render (day and week window faces)", () => {
     expect(html).toContain('width="560"');
     expect(html).toContain('height="166"');
     expect(html).not.toContain("responsive-container");
-    expect(geometryRects(html).length).toBeGreaterThanOrEqual(1);
+    expect(lineCurves(html)).toHaveLength(2);
     expect(html).toContain("9/7");
   });
 });

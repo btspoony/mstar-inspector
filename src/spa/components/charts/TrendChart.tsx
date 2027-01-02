@@ -1,7 +1,7 @@
 import { CartesianGrid, Line, LineChart as RLineChart, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
 import { CHART_FRAME_HEIGHT } from "./chartMetrics";
-import { chartClasses } from "./chartSlots";
+import { CROSSHAIR_CURSOR, chartClasses } from "./chartSlots";
 import { formatDateLabel } from "./dateLabel";
 import { stackedXAxisInterval } from "./StackedBarChart";
 import { useContainerWidth } from "./useContainerWidth";
@@ -61,7 +61,7 @@ export function TrendChart({
         />
         <YAxis width={Y_AXIS_W} allowDecimals={false} axisLine={false} tickLine={false} />
         <Tooltip
-          cursor={{ stroke: "var(--border-strong)", strokeWidth: 1, fill: "transparent", strokeDasharray: "3 3" }}
+          cursor={CROSSHAIR_CURSOR}
           labelFormatter={(week) => formatDateLabel(String(week))}
           contentStyle={{
             backgroundColor: "var(--surface-card)",

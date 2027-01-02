@@ -95,14 +95,16 @@ describe("unified tab and control grammar (AC-3)", () => {
     expect(active).toContain('data-section="quality"');
     expect(active).toContain('aria-selected="true"');
 
-    const [toolbarTag = ""] = html.match(/<div[^>]*role="region"[^>]*>/) ?? [];
-    expect(toolbarTag).toContain("border-b border-(--border-subtle)");
-    const [toggleGroupTag = ""] = html.match(/<div[^>]*data-slot="toggle-group"[^>]*>/) ?? [];
-    expect(toggleGroupTag).toContain('data-variant="outline"');
-    expect(toggleGroupTag).toContain('data-size="sm"');
-    const items = html.match(/data-slot="toggle-group-item"/g) ?? [];
-    expect(items).toHaveLength(3);
-    expect(html.replaceAll("&amp;", "&").replaceAll("&gt;", ">")).toContain("h-(--control-h-md)");
+    expect(html).toContain("border-b border-(--border-subtle)");
+    const [segmentTag = ""] = html.match(/<div[^>]*data-slot="insights-window-segment"[^>]*>/) ?? [];
+    expect(segmentTag).toContain('role="group"');
+    expect(segmentTag).toContain("rounded-(--radius-pill)");
+    const windowButtons = html.match(/<button[^>]*aria-pressed="(?:true|false)"[^>]*>/g) ?? [];
+    expect(windowButtons).toHaveLength(3);
+    expect(windowButtons.some((button) => button.includes('aria-pressed="true"'))).toBe(true);
+    expect(windowButtons.every((button) => button.includes("orbit-segmented-item"))).toBe(true);
+    expect(html).not.toContain('data-slot="toggle-group"');
+    expect(html).not.toContain('data-slot="toggle-group-item"');
   });
 
   test("AppInsightsTab inside repository detail uses underline-free segment tabs so nested lines never double up", () => {

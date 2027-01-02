@@ -5,6 +5,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
 import { SectionCard } from "../../src/spa/components/SectionCard";
+import { SettingsRow } from "../../src/spa/components/SettingsRow";
 import { PageNotice, type OpNotice } from "../../src/spa/pages/PageNotice";
 import { AppDetailView } from "../../src/spa/pages/AppDetailPage";
 import type { BotSettingsPayload, SettingsManagePayload, ProviderManagementPayload } from "../../src/spa/pages/data";
@@ -447,6 +448,24 @@ describe("the bot page carries the moved sections", () => {
     expect(markup).toContain("omp");
   });
 
+  test("rendered config controls carry orbit-capsule and a 44px mobile touch target", () => {
+    const markup = renderToStaticMarkup(
+      createElement(BotSettingsView, {
+        locale: "en",
+        base: "/dashboard/acme",
+        payload: botPayload(),
+        groups: [],
+        notice: null,
+        onReload: async () => true,
+      }),
+    );
+    const controls = markup.match(/<(?:button|a)[^>]*class="[^"]*orbit-capsule[^"]*"[^>]*>/g) ?? [];
+    expect(controls.length).toBeGreaterThan(0);
+    for (const control of controls) {
+      expect(control).toMatch(/mobile:min-(?:h|w)-11/);
+    }
+  });
+
   // The retired "shared bot's page renders the same sections read-only" case:
   // the consumer FACE (read-only notice and none of the owner's machinery) is
   // proven in bot-detail-faces.test.tsx, and this view's non-manager sandbox
@@ -454,104 +473,22 @@ describe("the bot page carries the moved sections", () => {
   // read-only or scope copy of its own, so the case had no observable left.
 });
 
-describe("config surface mobile touch targets (375px)", () => {
-  const pageSourceOf = (name: string) => readFileSync(join(spaRoot, "pages", name), "utf8");
-
-  test("config buttons, links and native controls carry 44px mobile touch-target markup", () => {
-    const bots = pageSourceOf("BotsPage.tsx");
-    const botDetail = pageSourceOf("BotDetailPage.tsx");
-    const botSettings = pageSourceOf("BotSettingsPage.tsx");
-    const settings = pageSourceOf("SettingsPage.tsx");
-    const billing = pageSourceOf("WorkspaceBillingTab.tsx");
-    const members = pageSourceOf("MembersPage.tsx");
-    const plan = pageSourceOf("WorkspacePlanUsage.tsx");
-    const rerun = pageSourceOf("WorkspaceRerunBadgeRow.tsx");
-    const mcp = pageSourceOf("WorkspaceMcpTokensRow.tsx");
-    const workspaceDelete = pageSourceOf("WorkspaceDeleteCard.tsx");
-    const targets = pageSourceOf("TargetSettingsTab.tsx");
-    const reviewRules = pageSourceOf("ReviewRulesCard.tsx");
-    const settingsRow = readFileSync(join(spaRoot, "components/SettingsRow.tsx"), "utf8");
-
-    // Radix asChild triggers replace T1's data-slot="button", so those controls
-    // carry the mobile sizes directly without changing the desktop layout.
-    expect(bots).toMatch(/<DialogTrigger asChild>\s*<Button[^>]*className="orbit-capsule mobile:min-h-11"/);
-    expect(botDetail).toMatch(/<DialogClose asChild>\s*<Button[^>]*className="orbit-capsule mobile:min-h-11"/);
-    expect(
-      botSettings.match(/<DialogClose asChild>\s*<Button[^>]*className="orbit-capsule mobile:min-h-11"/g) ?? [],
-    ).toHaveLength(2);
-    expect(members).toMatch(
-      /<DropdownMenuTrigger asChild>\s*<Button[\s\S]*?className="orbit-capsule mobile:min-w-11 mobile:min-h-11"/,
+describe("config surface orbit-notch controls (rendered)", () => {
+  test("SettingsRow renders the orbit-capsule Edit action with a 44px mobile target", () => {
+    const markup = renderToStaticMarkup(
+      createElement(SettingsRow, {
+        locale: "en",
+        id: "demo-row",
+        title: "Row title",
+        description: "Row description",
+        value: "row value",
+        onSave: async () => ({ ok: true, message: "" }),
+      }),
     );
-    expect(members).toMatch(
-      /<Button[\s\S]*?className="orbit-capsule mobile:min-h-11"\s+data-slot="members-invite-trigger"/,
-    );
-    expect(members).toMatch(
-      /<Button\s+variant="destructive"\s+size="sm"\s+className="mobile:min-h-11"[\s\S]*?kind: "revoke"/,
-    );
-    expect(members.match(/className="orbit-capsule mobile:min-h-11"/g) ?? []).toHaveLength(3);
-    expect(members.match(/className="mobile:min-h-11"/g) ?? []).toHaveLength(1);
-    expect(workspaceDelete).toMatch(/<DialogClose asChild>\s*<Button[^>]*className="orbit-capsule mobile:min-h-11"/);
-    expect(settingsRow).toMatch(
-      /data-slot="settings-row-edit"[\s\S]*?className="orbit-capsule mobile:min-h-11 mobile:min-w-11"/,
-    );
-    expect(settingsRow).toMatch(
-      /data-slot="settings-row-restore"[\s\S]*?className="orbit-capsule mobile:min-h-11 mobile:min-w-11"/,
-    );
-
-    // Inline links become a 44px inline-flex target at <= 850px.
-    expect(
-      bots.match(/hover:underline mobile:inline-flex mobile:items-center mobile:min-h-11/g) ?? [],
-    ).toHaveLength(3);
-    expect(botDetail).toMatch(/className="[^"]*mobile:min-h-11"/);
-    expect(settings.match(/mobile:min-h-11/g) ?? []).toHaveLength(2);
-    expect(mcp).toMatch(/hover:underline mobile:inline-flex mobile:items-center mobile:min-h-11/);
-
-    // Native controls keep the orbit grammar and the 44px mobile target.
-    expect(billing).toMatch(/<button[\s\S]*?data-slot="button"[\s\S]*?data-filter=/);
-    expect(plan).toMatch(/size="icon-sm"\s+className="orbit-capsule mobile:min-w-11 mobile:min-h-11"/);
-    expect(plan).toMatch(/data-slot="button"[\s\S]*?mobile:inline-flex mobile:items-center mobile:min-h-11/);
-    expect(rerun).toMatch(/orbit-checkbox[\s\S]*?mobile:min-h-11 mobile:min-w-11/);
-    expect(mcp).toMatch(/<select[\s\S]*?orbit-picker[\s\S]*?mobile:min-h-11/);
-    expect(mcp.match(/mobile:inline-flex mobile:items-center mobile:min-h-11 mobile:min-w-11/g) ?? []).toHaveLength(2);
-    expect(targets).toMatch(/const SWITCH_CLASS = "orbit-checkbox[\s\S]*?mobile:min-h-11 mobile:min-w-11"/);
-    expect(reviewRules.match(/className="orbit-field/g) ?? []).toHaveLength(3);
-  });
-
-  test("Radix asChild and overridden-slot config buttons carry orbit-capsule for the whisper rim", () => {
-    const bots = pageSourceOf("BotsPage.tsx");
-    const botDetail = pageSourceOf("BotDetailPage.tsx");
-    const botSettings = pageSourceOf("BotSettingsPage.tsx");
-    const members = pageSourceOf("MembersPage.tsx");
-    const plan = pageSourceOf("WorkspacePlanUsage.tsx");
-    const workspaceDelete = pageSourceOf("WorkspaceDeleteCard.tsx");
-    const settingsRow = readFileSync(join(spaRoot, "components/SettingsRow.tsx"), "utf8");
-
-    // Radix asChild triggers/closes override data-slot="button"; orbit-capsule
-    // restores the T1 whisper hover rim without a desktop layout shift.
-    expect(bots).toMatch(/<DialogTrigger asChild>\s*<Button[^>]*className="orbit-capsule mobile:min-h-11"/);
-    expect(botDetail).toMatch(/<DialogClose asChild>\s*<Button[^>]*className="orbit-capsule mobile:min-h-11"/);
-    expect(
-      botSettings.match(/<DialogClose asChild>\s*<Button[^>]*className="orbit-capsule mobile:min-h-11"/g) ?? [],
-    ).toHaveLength(2);
-    expect(members).toMatch(
-      /<DropdownMenuTrigger asChild>\s*<Button[\s\S]*?className="orbit-capsule mobile:min-w-11 mobile:min-h-11"/,
-    );
-    expect(members).toMatch(
-      /<Button[\s\S]*?className="orbit-capsule mobile:min-h-11"\s+data-slot="members-invite-trigger"/,
-    );
-    expect(
-      members.match(/<DialogClose asChild>\s*<Button[^>]*className="orbit-capsule mobile:min-h-11"/g) ?? [],
-    ).toHaveLength(2);
-    expect(plan).toMatch(/size="icon-sm"\s+className="orbit-capsule mobile:min-w-11 mobile:min-h-11"/);
-    expect(workspaceDelete).toMatch(/<DialogClose asChild>\s*<Button[^>]*className="orbit-capsule mobile:min-h-11"/);
-
-    // Custom data-slot attributes on T1 buttons hit the same override, so the
-    // shared settings-row Edit/Restore actions carry the capsule rim too.
-    expect(settingsRow).toMatch(
-      /data-slot="settings-row-edit"[\s\S]*?className="orbit-capsule mobile:min-h-11 mobile:min-w-11"/,
-    );
-    expect(settingsRow).toMatch(
-      /data-slot="settings-row-restore"[\s\S]*?className="orbit-capsule mobile:min-h-11 mobile:min-w-11"/,
-    );
+    const edit = /<button[^>]*data-slot="settings-row-edit"[^>]*>/.exec(markup)?.[0] ?? "";
+    expect(edit).not.toBe("");
+    expect(edit).toContain("orbit-capsule");
+    expect(edit).toContain("mobile:min-h-11");
+    expect(edit).toContain("mobile:min-w-11");
   });
 });

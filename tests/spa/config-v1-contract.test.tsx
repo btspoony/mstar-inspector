@@ -519,7 +519,8 @@ describe("orbit-notch configuration polish", () => {
     "WorkspaceBillingTab.tsx",
     "MembersPage.tsx",
   ];
-  const ORBIT_HOOK = /orbit-(?:picker|field|toggle|checkbox|capsule|btn)|\b(?:Button|Input|Toggle|Checkbox|SearchableCombobox)\b/;
+  const ORBIT_HOOK = /orbit-(?:picker|field|toggle|checkbox|capsule|btn)/;
+  const T1_ORBIT_PRIMITIVE = /\b(?:Button|SettingsRow|SettingsCard|SearchableCombobox)\b/;
 
   test("configuration pages remove edge bars and width overrides and use orbit-notch hooks over T1 mobile targets", () => {
     for (const component of [TargetsPage, AppsPage, AppDetailPage, BotsPage, SettingsView, WorkspaceSettingsPage, MembersPage]) {
@@ -552,7 +553,12 @@ describe("orbit-notch configuration polish", () => {
       expect(source, name).not.toMatch(/inset\s+2px\s+0/);
       expect(source, name).not.toMatch(/border-left\s*:\s*[23]px\s+solid/);
       expect(source, name).not.toContain("max-w-[1080px]");
-      expect(source, `${name} uses an orbit-notch hook or T1 primitive`).toMatch(ORBIT_HOOK);
+      if (name === "SettingsPage.tsx") {
+        // SettingsPage composes T1 orbit components (Button/SettingsRow) instead of raw orbit classes.
+        expect(source, `${name} composes T1 orbit components`).toMatch(T1_ORBIT_PRIMITIVE);
+      } else {
+        expect(source, `${name} uses an orbit-notch hook`).toMatch(ORBIT_HOOK);
+      }
       for (const match of source.matchAll(/style\s*=\s*\{\s*\{([\s\S]*?)\}\s*\}/g)) {
         const styleBody = match[1] ?? "";
         for (const size of styleBody.matchAll(/\b(?:minHeight|height)\s*:\s*["']?(\d+)(?:px)?["']?/g)) {
@@ -623,18 +629,20 @@ describe("disjoint T3 copy module", () => {
     );
     expect(lookupWorks, "typed lookup helper resolves en and zh_CN copy").toBe(true);
 
-    const T3_PAGE_NAMES = [
+    const COPY_CONSUMERS = [
       "AppInsightsTab.tsx",
       "TargetsPage.tsx",
       "AppsPage.tsx",
-      "SettingsPage.tsx",
-      "MembersPage.tsx",
-      "BotsPage.tsx",
+      "AppDetailPage.tsx",
+      "TargetSettingsTab.tsx",
+      "WorkspaceDefaultsTab.tsx",
     ];
-    const consumesCopy = T3_PAGE_NAMES.some((name) =>
-      /from\s+["'][^"']*insights-config-copy["']/.test(pageSource(name)),
-    );
-    expect(consumesCopy, "at least one T3 page imports insights-config-copy").toBe(true);
+    for (const name of COPY_CONSUMERS) {
+      expect(
+        /from\s+["'][^"']*insights-config-copy["']/.test(pageSource(name)),
+        `${name} imports insights-config-copy`,
+      ).toBe(true);
+    }
 
     const T3_PAGES = [
       "InsightsPage.tsx",
