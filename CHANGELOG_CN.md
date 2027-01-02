@@ -6,6 +6,37 @@
 
 ## [Unreleased]
 
+## [1.15.0] - 2027-01-02
+
+### Changed
+
+- **Dawn Brass v1.0 Dashboard 设计系统**：控制台在登录、首页、工作区、PR 队列与 PR 详情以及 Insights 与配置界面全面采用 Dawn Brass v1.0 双主题体系（`#797`–`#801`）：午夜海军蓝与浅色雪花石膏表面阶梯、暮紫强调色并将黄铜保留给品牌星标、八级排版角色、两级圆角、orbit-notch 外壳，并对齐侧边栏悬停弧线、次级按钮与内嵌凹槽样式。
+- **发布前加固**：按钮悬停与禁用边框保持各自变体样式；切换工作区会清空过期的推广候选，Bot/成员页面忽略乱序响应，Insights KPI 卡片不再显示虚构的环比；移除成员、删除用户或降级成员时会撤销其工作区 MCP 令牌，OAuth 授权页披露请求的作用域并默认 `mcp:read`，OAuth 注册/授权按 IP 限流并清理过期的未使用客户端；修正 PR 队列判定分组以及侧边栏、队列表格与 PR 详情复选框的无障碍细节；staging 部署将未推送镜像视为未变更，并在远程 D1 迁移前校验必需密钥；同步更新未发布变更日志、设计文档、token 生成器注释、测试守卫与 i18n 对齐/死键检查，并将根目录 `@mstar-harness/engine` 与 `happy-dom` 固定为精确版本。
+- **Harness 升至 7.1.0，omp SDK 升至 19.9.1**：根目录 `@mstar-harness/engine` 范围从 ^7.0.0 升到 ^7.1.0，`packages/runner` 引擎 pin 为 7.1.0，`sandbox-image/cli-global` CLI pin 为 7.1.0。`HARNESS_VERSION` 与解引用 tag SHA 更新为 7.1.0 / `adeef3defeed277e72452242478fc55eb614d5e9`。根目录与 `packages/runner` 的 `@oh-my-pi/pi-coding-agent` pin 从 19.9.0 升到 19.9.1，lockfile 将 `@oh-my-pi/*` 重新解析到 19.9.1。vendored provider-catalog 快照记录 `@oh-my-pi/pi-catalog` 19.9.1。`# image-inputs:` 指纹刷新为 `e0c40da93187edfd049d5defd76d9e2a`。
+- **Admin 运行时与运维恢复控件：** `RuntimePage` 现在可编辑 `review.level.default`（默认省略文案）、展示 Bot 倍率分布，并暴露 maintenance-deferred 重放与 lifecycle retry 操作；`UsersPage` 支持带显式确认的运维用户移除，并如实展示 self-removal / sole-owner 拒绝信息；`POST /_internal_admin/api/lifecycle/retry` 对不支持的 `associationId` 输入改为返回 HTTP 400，不再保留解析后恒返 409 的死分支。
+- **独立 Review Bot scope：** `GET /_internal_admin/api/bots` 现纳入无匹配 App 的独立 `review_bots` 行，并区分 App scope 与 Review Bot scope；Admin 控制台保留 `botScope` / `botSharedAt`，经 `PATCH /_internal_admin/api/review-bots/:botId/scope` 编辑 `review_bots.scope`，同时保留 App-backed 行的 App scope 编辑。
+- **平台运行时设置上提：** `ATTEMPT_LOG_RETENTION_DAYS`（缺省 `30`，`1..365`）、`GATE_SECRETS_RETENTION_CAP`（缺省 `500`，`1..500`）与 `DEFAULT_CI_STATUS_TIMEOUT_MS`（缺省 `2500`，`500..15000`）现存于 `review_runtime_settings`，键名为 `platform.sweep.attempt_log_retention_days`、`platform.sweep.gate_secrets_retention_cap` 与 `review.ci_status.timeout_ms`，具备缺省回退、范围校验、带审计的 Admin GET/PATCH、`RuntimePage` 控件，以及 attempt 日志清理、门禁密钥清理、CI 状态超时解析与审查尝试执行中的读取者。
+- **安全清理：** 删除 4 个无用 admin i18n key（保持 EN/ZH 对称），移除失效的 `scripts/bench-app-settings.ts` 基准脚本，并移除 `/dashboard/members` SSR 死链接；未 DROP 任何 D1 表或列。
+
+### Fixed
+
+- **账单跳转 CSP**：Dashboard 的内容安全策略现在只允许向已配置的账单跳转地址的精确 HTTPS 源提交表单；无效、非 HTTPS 或相对地址不会改变该策略。
+- **远程 MCP 令牌作用域**：OAuth 与手动创建的 MCP 令牌统一使用 `mcp:read` 与 `mcp:write` 作用域。旧的只读令牌保持只读权限，写操作在缺少 `mcp:write` 时默认拒绝，手动创建令牌支持显式选择作用域。
+- **自动账单退款**：当生命周期协调将已计费的审查发布标记为永久失败时，会自动退款且只退一次；重放不会重复退款。
+- **重跑与维护门禁**：Dashboard 手动重跑与远程 MCP 端点现在与 webhook 处理一致地遵守审查工作流路由门禁和维护模式。
+- **目录刷新检查**：目录刷新工作流现在会同时运行与源码同目录的测试以及测试目录下的测试。
+- **清理与深链**：移除了未使用的 Dashboard 文案，未登录的 Dashboard 深链在登录后保留安全的 `/dashboard/...` 路径及查询参数。
+- **自托管快速上手与 webhook 路由：** README / README_CN 的快速上手现会创建 `review-signal-queue` 生产者队列、执行必需的 `review.route.workflow` 门禁激活（`scripts/review-route-gate.sql`）、记录线上 `POST /webhook/:workspaceId/:appId` 路由、区分 Bot 页面（`/dashboard/<workspaceRef>/bots/<botId>`）与 App 设置标签页（`/dashboard/<workspaceRef>/apps/<appId>?tab=settings`），并修正 Check `details_url` 行为、内置 provider 允许名单与 manifest 创建流程。
+- **安全模型与已上线控制一致：** `SECURITY_MODEL.md` 现记录 `platform.llm_proxy_enabled` 出网锁死（`enableInternet: false`、`LlmProxyGateway` 与 `EgressPassThroughGateway`）及开关关闭时的策略、R2 review-input 桶与预签名密钥、Remote MCP 与 OAuth 2.1 PKCE 作用域校验、签名 Ops 控制面、计费网关 webhook 与 CSP `form-action` 精确来源、零密钥 LLM 代理 Durable Object，以及 `/setup/:appId` 与运维用户移除。
+- **运行时配置清单补全：** `docs/runtime-configuration.md` 覆盖全部 `review_runtime_settings` key（含 `platform.sweep.attempt_log_retention_days`、`platform.sweep.gate_secrets_retention_cap` 与 `review.ci_status.timeout_ms`）、`billing_checkout_open` 服务端开关、全部 Worker secret 与部署期绑定/变量、6 位 `review_config_override_mask`，以及工作区 bot-PR 策略、审查规则与重跑徽章设置。
+- **运维手册修正并去重：** `docs/deploy.md` 现记录 12 条生产 Workers Route（非 Custom Domain）、5 个必需 Worker secret、4 个 plain var 加 `PLATFORM_OPERATORS`、按工作区配置的 bot-PR 策略、两个 cron 触发（`*/15 * * * *` 负责扫描与协调器，`* * * * *` 负责 Check 恢复）、16 字段 `reconcile` 与 11 字段 `sweep` 运行时 PATCH 结构、manifest 订阅 `pull_request_review_comment`、平台故障 Credits 自动退款、运维控制台用户移除、现行 `bot_*` 表与 dashboard 路由，以及当前工具与 Durable Object 迁移版本；重复的迁移表与清单改为指向 `migrations/` 与 `docs/runtime-configuration.md`。`docs/release.md`、`.env.example`、`AGENTS.md`（Decision OS v2、Bot 表、部署期密钥例外）与 `corpus-discovery` 技能（可选 `CONCEPTS.md`）也已对齐。
+
+### Added
+
+- **LLM Proxy 与出口隔离契约**：新增权威规范 `docs/specs/architecture/llm-proxy-and-egress-isolation.md` 及配套 ADR `2027-01-01-llm-proxy-egress-and-segment-billing`，完整描述零密钥代理路径：`platform.llm_proxy_enabled` / `platform.llm_proxy_policy` 开关与策略、不透明 `mstcap_` 能力令牌与冻结声明、`LlmProxyGateway` 的密钥轮换与响应抹除、`KeyCooldownV1` Durable Object（`v4` 迁移）、`EgressPassThroughGateway` 锁定沙箱出口，以及按段计费（`proxy_call_ledger`、`billing_credit_holds.segment_id`、`migrations/0177_proxy_segment_billing.sql`、`"proxy"` / `"proxy_key_attempt"` 遥测）。
+- **规范、ADR、决策与知识库对齐**：修正 `docs/specs/**`、`.agents/adr/**`、`.agents/decisions/**` 与 `.agents/knowledge/**` 中已漂移的现状描述——`PrReviewCoordinator` 嵌套与重跑入口、共享 Bot 资格、六标签页 Workspace Settings、AI 密排日志来源与事件计数、Review Budget 守卫步骤、运营管理面的路由与页面数量、双向 `Supersedes:` / `Superseded-by:` 头、`Spec:` 头、相对锚点、已删除的表名、先例中精确的 `§ Heading` 指针以及过时的知识库引用。`docs/specs/README.md` 现已成为所有架构与功能规范的完整索引。
+- **CI 一致性门禁**：新增 `scripts/check-runtime-surfaces.ts`（实时运行配置键与 Admin 路由必须同时出现在文档、API 与 SPA 界面，并附显式仅 API 白名单）、`scripts/check-doc-links.ts`（相对链接、`#anchors`、`§ Heading` 指针、反引号仓库路径、`bun scripts/*` 调用与缺少 `--config` 的 `wrangler` 命令），并扩展 `scripts/check-adr-anchors.ts`（双向 `Supersedes:` / `Superseded-by:`、`Spec:` 与禁止的 `Date:` 头、活跃 ADR 中引用已删除 D1 表名，以及拒绝活跃 ADR 中的 `.ts`/`.tsx` 行号锚点）。每个脚本都附带基于夹具目录树的负向自测，并接入 `.github/workflows/ci.yml` 的 `checks` 任务。
+
 ## [1.14.0] - 2026-12-31
 
 ### Changed
