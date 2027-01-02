@@ -682,7 +682,7 @@ export const zhCN: WorkspaceDictionary = {
     columnRound: "轮次",
     columnScore: "评分",
     columnUpdated: "更新",
-    searchPlaceholder: "搜索 PR",
+    searchPlaceholder: "搜索",
     queueDescription: "按门禁风险与轮次聚合。",
     noMatchTitle: "无匹配拉取请求",
     reverifyBadge: "复验中…",

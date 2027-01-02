@@ -321,7 +321,7 @@ export function PrQueueStream({
 
   return (
     <div ref={rootRef} data-slot="pr-queue-stream" data-overflow-probe className="flex min-w-0 flex-col gap-4 mobile:gap-0">
-      <div data-overflow-probe className="flex flex-wrap items-center justify-between gap-2.5 mobile:gap-1">
+      <div data-overflow-probe className="flex flex-wrap items-center justify-between gap-2.5 mobile:gap-0">
         {suppressResults ? null : (
           <div
             role="group"
@@ -427,7 +427,7 @@ export function PrQueueStream({
               aria-label={groupLabel}
               className="flex min-w-0 flex-col gap-2 mobile:gap-0"
             >
-              <div className="flex items-center gap-2 px-0.5 text-xs font-semibold tracking-wide text-(--text-muted) uppercase mobile:py-0 mobile:text-(length:--typo-micro-11-size) mobile:leading-3">
+              <div className="flex items-center gap-2 px-0.5 text-xs font-semibold tracking-wide text-(--text-muted) uppercase mobile:-mb-px mobile:py-0 mobile:text-(length:--typo-micro-11-size) mobile:leading-none">
                 {group.id === "reviewing" ? (
                   <span
                     aria-hidden="true"
@@ -442,7 +442,7 @@ export function PrQueueStream({
               <div
                 role="table"
                 aria-label={groupLabel}
-                className="flex min-w-0 flex-col overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)"
+                className="flex min-w-0 flex-col overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card) mobile:border-t-0"
               >
                 <div
                   data-slot="queue-column-header"

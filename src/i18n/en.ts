@@ -739,7 +739,7 @@ export const en = {
     columnRound: "Round",
     columnScore: "Score",
     columnUpdated: "Updated",
-    searchPlaceholder: "Search PR",
+    searchPlaceholder: "Search",
     queueDescription: "Grouped by gate status and round.",
     noMatchTitle: "No matching pull requests",
     reverifyBadge: "Re-verifying…",
