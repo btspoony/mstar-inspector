@@ -1,6 +1,6 @@
 ---
 kind: "principles"
-sync_commit: "86ac0f63ea5cd0f02f039048f0f24489bb3bc6b0"
+sync_commit: "4950d14192742da5266a65323a0ef3763262c4d1"
 covered_paths:
   - "AGENTS.md"
   - "SECURITY_MODEL.md"
