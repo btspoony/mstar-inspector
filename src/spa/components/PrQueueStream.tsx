@@ -427,7 +427,7 @@ export function PrQueueStream({
               aria-label={groupLabel}
               className="flex min-w-0 flex-col gap-2 mobile:gap-0"
             >
-              <div className="flex items-center gap-2 px-0.5 text-xs font-semibold tracking-wide text-(--text-muted) uppercase mobile:-mb-px mobile:py-0 mobile:text-(length:--typo-micro-11-size) mobile:leading-none">
+              <div className="flex items-center gap-2 px-0.5 text-xs font-semibold tracking-wide text-(--text-muted) uppercase mobile:py-0 mobile:text-(length:--typo-micro-11-size) mobile:leading-none">
                 {group.id === "reviewing" ? (
                   <span
                     aria-hidden="true"

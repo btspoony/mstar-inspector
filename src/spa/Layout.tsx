@@ -434,7 +434,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
               </div>
             </header>
             <MobileTopUpStrip />
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4 md:p-6 print:overflow-visible">
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-4 pt-2 md:p-6 print:overflow-visible">
               <div
                 id="content"
                 tabIndex={-1}
