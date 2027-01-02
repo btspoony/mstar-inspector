@@ -458,19 +458,21 @@ body {
     var(--orbit-rim-nav) border-box;
 }
 
-/* Neutral variants only: primary (default), destructive, and the D15 ops
-   surface keep their own utility hover tokens. */
+/* Neutral variants only: primary (default) and destructive keep their own
+   utility hover tokens. On the D15 ops surface only button variants are
+   excluded; inputs, selects, toggles, pickers, fields, feedback and capsules
+   keep their orbit hover. */
 :root:not([data-surface="ops"]) [data-slot="button"]:not([data-variant="link"]):not([data-variant="default"]):not([data-variant="destructive"]):not(:disabled):hover,
 :root:not([data-surface="ops"]) [data-variant="secondary"]:not(:disabled):hover,
-:root:not([data-surface="ops"]) [data-slot="input"]:hover:not(:focus),
-:root:not([data-surface="ops"]) [data-slot="select-trigger"]:hover,
-:root:not([data-surface="ops"]) [data-slot="command-palette-trigger"]:hover,
-:root:not([data-surface="ops"]) [data-slot="toggle-group-item"]:hover:not([data-state="on"]),
 :root:not([data-surface="ops"]) .orbit-btn:hover:not(:disabled),
-:root:not([data-surface="ops"]) .orbit-capsule:hover,
-:root:not([data-surface="ops"]) .orbit-field:hover:not(:focus-within),
-:root:not([data-surface="ops"]) .orbit-picker:hover,
-:root:not([data-surface="ops"]) .orbit-feedback:hover:not([aria-pressed="true"]) {
+[data-slot="input"]:hover:not(:focus),
+[data-slot="select-trigger"]:hover,
+[data-slot="command-palette-trigger"]:hover,
+[data-slot="toggle-group-item"]:hover:not([data-state="on"]),
+.orbit-capsule:hover,
+.orbit-field:hover:not(:focus-within),
+.orbit-picker:hover,
+.orbit-feedback:hover:not([aria-pressed="true"]) {
   color: var(--text-primary);
   border-color: transparent;
   background: linear-gradient(var(--orbit-fill-hover), var(--orbit-fill-hover)) padding-box,
