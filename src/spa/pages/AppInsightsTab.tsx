@@ -1373,7 +1373,7 @@ export function QualityMetricsSection({
   };
   const hotspotRepoColumn: DataTableColumn<QualityMetrics["hotspot_files"][number]> = {
     header: t(locale, "insights.quality.repo"),
-    cell: (row) => <span className="font-mono">{row.repo ?? "—"}</span>,
+    cell: (row) => <span>{row.repo ?? "—"}</span>,
   };
   const hotspotColumns: DataTableColumn<QualityMetrics["hotspot_files"][number]>[] = [
     ...(showRepo ? [hotspotRepoColumn] : []),
