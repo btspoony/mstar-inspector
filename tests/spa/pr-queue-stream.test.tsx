@@ -161,7 +161,7 @@ function renderStreamProps(over: Partial<Parameters<typeof PrQueueStream>[0]> = 
 }
 
 describe("Atelier Stream grouping (pure)", () => {
-  test("4-group assignment: live first, non-open done, open attention signals, else ready", () => {
+  test("5-group assignment: live reviewing, non-open done, attention signals, missing/empty verdict pending", () => {
     expect(prQueueGroupOf(LIVE)).toBe("reviewing");
     expect(prQueueGroupOf({ ...LIVE, failure_count: 3, latest_review: { verdict: "blocked", reviewed_at: NOW } })).toBe("reviewing");
     expect(prQueueGroupOf(BLOCKED)).toBe("attention");
@@ -170,7 +170,8 @@ describe("Atelier Stream grouping (pure)", () => {
     expect(prQueueGroupOf(FAIL_ONLY)).toBe("attention");
     expect(prQueueGroupOf(OPEN_UNKNOWN)).toBe("attention");
     expect(prQueueGroupOf(SHIP)).toBe("ready");
-    expect(prQueueGroupOf(EMPTY_VERDICT)).toBe("ready");
+    expect(prQueueGroupOf(EMPTY_VERDICT)).toBe("pending");
+    expect(prQueueGroupOf({ ...SHIP, number: 98, latest_review: null })).toBe("pending");
 
     // merged/closed NEVER enter attention or ready, even with needs fixes / failures.
     expect(prQueueGroupOf(MERGED_NEEDS_FIXES)).toBe("done");
@@ -211,8 +212,8 @@ describe("Atelier Stream grouping (pure)", () => {
       expect(count("ready")).toBe("1");
       expect(count("done")).toBe("2");
       expect([...container.querySelectorAll("[data-group]")].map((s) => s.getAttribute("data-group"))).toEqual([
-        "reviewing",
         "attention",
+        "reviewing",
         "ready",
         "done",
       ]);
@@ -230,21 +231,22 @@ describe("Atelier Stream grouping (pure)", () => {
     }
   });
 
-  test("groupPrQueueRows orders Reviewing -> Attention -> Ready -> Done and drops empty groups", () => {
+  test("groupPrQueueRows orders Attention -> Reviewing -> Pending -> Ready -> Done and drops empty groups", () => {
     const groups = groupPrQueueRows([SHIP, MERGED_NEEDS_FIXES, BLOCKED, CLOSED_FAILURES, LIVE, NEEDS_FIXES, EMPTY_VERDICT]);
-    expect(groups.map((g) => g.id)).toEqual(["reviewing", "attention", "ready", "done"]);
-    expect(groups[0]?.rows.map((r) => r.number)).toEqual([41]);
-    expect(groups[1]?.rows.map((r) => r.number)).toEqual([418, 42]);
-    expect(groups[2]?.rows.map((r) => r.number)).toEqual([7, 8]);
-    expect(groups[3]?.rows.map((r) => r.number)).toEqual([60, 61]);
+    expect(groups.map((g) => g.id)).toEqual(["attention", "reviewing", "pending", "ready", "done"]);
+    expect(groups[0]?.rows.map((r) => r.number)).toEqual([418, 42]);
+    expect(groups[1]?.rows.map((r) => r.number)).toEqual([41]);
+    expect(groups[2]?.rows.map((r) => r.number)).toEqual([8]);
+    expect(groups[3]?.rows.map((r) => r.number)).toEqual([7]);
+    expect(groups[4]?.rows.map((r) => r.number)).toEqual([60, 61]);
 
     const onlyReady = groupPrQueueRows([SHIP, EMPTY_VERDICT]);
-    expect(onlyReady.map((g) => g.id)).toEqual(["ready"]);
+    expect(onlyReady.map((g) => g.id)).toEqual(["pending", "ready"]);
   });
 });
 
 describe("Atelier Stream rendering and toolbar", () => {
-  test("default filter is all (全部) with 6 pills and per-filter counts; merged/closed render only under done", async () => {
+  test("default filter is all (全部) with 7 pills and per-filter counts; merged/closed render only under done", async () => {
     const { container, win, unmount } = await mountView(
       createElement(PrQueueStream, renderStreamProps({ rows: FOUR_GROUP_ROWS, locale: "zh_CN" })),
     );
@@ -254,8 +256,9 @@ describe("Atelier Stream rendering and toolbar", () => {
       expect(pills.map((el) => el.getAttribute("data-filter"))).toEqual([
         "all",
         "active",
-        "reviewing",
         "attention",
+        "reviewing",
+        "pending",
         "ready",
         "done",
       ]);
@@ -265,13 +268,15 @@ describe("Atelier Stream rendering and toolbar", () => {
       expect(pill("active")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("6");
       expect(pill("reviewing")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("1");
       expect(pill("attention")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("3");
-      expect(pill("ready")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("2");
+      expect(pill("pending")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("1");
+      expect(pill("ready")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("1");
       expect(pill("done")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("2");
 
-      // Default "all" renders all 4 groups, and merged/closed only sit in done.
+      // Default "all" renders all 5 groups, and merged/closed only sit in done.
       expect([...container.querySelectorAll("[data-group]")].map((s) => s.getAttribute("data-group"))).toEqual([
-        "reviewing",
         "attention",
+        "reviewing",
+        "pending",
         "ready",
         "done",
       ]);
@@ -405,19 +410,19 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       expect(opened).toEqual([]);
 
       await keydown(win, win, "j");
-      expect(activeKeys(container)).toEqual([rowKey(LIVE)]);
-      await keydown(win, win, "j");
       expect(activeKeys(container)).toEqual([rowKey(BLOCKED)]);
+      await keydown(win, win, "j");
+      expect(activeKeys(container)).toEqual([rowKey(NEEDS_FIXES)]);
       expect(
-        container.querySelector(`[data-row-key="${rowKey(BLOCKED)}"]`)?.getAttribute("aria-selected"),
+        container.querySelector(`[data-row-key="${rowKey(NEEDS_FIXES)}"]`)?.getAttribute("aria-selected"),
       ).toBe("true");
 
       await keydown(win, win, "k");
-      expect(activeKeys(container)).toEqual([rowKey(LIVE)]);
+      expect(activeKeys(container)).toEqual([rowKey(BLOCKED)]);
 
       await keydown(win, win, "j");
       await keydown(win, win, "Enter");
-      expect(opened).toEqual([BLOCKED]);
+      expect(opened).toEqual([NEEDS_FIXES]);
     } finally {
       await unmount();
     }
@@ -431,29 +436,30 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
     try {
       const liveEl = container.querySelector(`[data-row-key="${rowKey(LIVE)}"]`) as HTMLElement;
       const blockedEl = container.querySelector(`[data-row-key="${rowKey(BLOCKED)}"]`) as HTMLElement;
+      const needsFixesEl = container.querySelector(`[data-row-key="${rowKey(NEEDS_FIXES)}"]`) as HTMLElement;
       expect(liveEl.id).toBeTruthy();
       expect(blockedEl.id).toBeTruthy();
       expect(liveEl.id).not.toBe(blockedEl.id);
 
       await keydown(win, win, "j");
-      expect(win.document.activeElement === (liveEl as unknown)).toBe(true);
-      await keydown(win, win, "j");
       expect(win.document.activeElement === (blockedEl as unknown)).toBe(true);
-      expect(blockedEl.getAttribute("aria-selected")).toBe("true");
+      await keydown(win, win, "j");
+      expect(win.document.activeElement === (needsFixesEl as unknown)).toBe(true);
+      expect(needsFixesEl.getAttribute("aria-selected")).toBe("true");
 
-      await keydown(win, blockedEl, "Enter");
-      expect(opened).toEqual([BLOCKED]);
+      await keydown(win, needsFixesEl, "Enter");
+      expect(opened).toEqual([NEEDS_FIXES]);
 
-      const titleButton = blockedEl.querySelector("button") as HTMLButtonElement;
+      const titleButton = needsFixesEl.querySelector("button") as HTMLButtonElement;
       expect(titleButton).not.toBeNull();
       await act(async () => titleButton.focus());
       await keydown(win, titleButton, "Enter");
-      expect(opened).toEqual([BLOCKED]);
+      expect(opened).toEqual([NEEDS_FIXES]);
       await press(win, titleButton);
-      expect(opened).toEqual([BLOCKED, BLOCKED]);
+      expect(opened).toEqual([NEEDS_FIXES, NEEDS_FIXES]);
 
       await keydown(win, win, "k");
-      expect(win.document.activeElement === (liveEl as unknown)).toBe(true);
+      expect(win.document.activeElement === (blockedEl as unknown)).toBe(true);
     } finally {
       await unmount();
     }
@@ -532,7 +538,7 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       dialog.remove();
 
       await keydown(win, win, "j");
-      expect(activeKeys(container)).toEqual([rowKey(LIVE)]);
+      expect(activeKeys(container)).toEqual([rowKey(BLOCKED)]);
     } finally {
       await unmount();
     }
@@ -583,7 +589,7 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
     }
   });
 
-  test("p1 row hierarchy: line 1 #N + title + inline pills, line 2 muted repo · sha7 · @author · time", () => {
+  test("p1 row hierarchy: line 1 #N + title + inline pills, line 2 muted repo · sha7 · @author, time in Updated column", () => {
     const withAuthor = { ...BLOCKED, head_sha: "a4c9f12abcd", author_login: "dana" };
     const mergedAuthored = { ...MERGED_NEEDS_FIXES, author_login: "mika", head_sha: "deadbeef123" };
     const markup = renderToStaticMarkup(
@@ -612,7 +618,8 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
         }
         if (item.author_login) expect(line2.textContent).toContain(`@${item.author_login}`);
         else expect(line2.textContent).not.toContain("@");
-        expect(line2.querySelector('[data-slot="queue-zone-time"]')).not.toBeNull();
+        expect(line2.querySelector('[data-slot="queue-zone-time"]')).toBeNull();
+        expect(rowEl.querySelector('[data-slot="queue-zone-time"]')).not.toBeNull();
       }
       expect(container.querySelector(`[data-row-key="${rowKey(LIVE)}"] [data-slot="queue-reverify"]`)?.textContent)
         .toBe(t("en", "pullRequests.reverifyBadge"));
@@ -630,7 +637,7 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
     );
     return withMarkup(markup, (container) => {
       const sections = [...container.querySelectorAll("[data-group]")];
-      expect(sections).toHaveLength(4);
+      expect(sections).toHaveLength(5);
       for (const section of sections) {
         const header = section.firstElementChild as HTMLElement;
         const card = section.querySelector('[role="table"]') as HTMLElement;
@@ -647,9 +654,10 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       expect(attentionHeader.querySelector(".animate-pulse")).toBeNull();
 
       for (const chip of container.querySelectorAll("[data-filter]")) {
-        expect(chip.className).toContain("rounded-md");
-        expect(chip.className).toContain("border");
+        expect(chip.className).toContain("orbit-tab");
         expect(chip.className).toContain("px-2");
+        expect(chip.className).not.toContain("rounded-md");
+        expect(chip.className).not.toContain("border");
       }
       const search = container.querySelector('input[type="search"]') as HTMLElement;
       expect(search.className).toContain("h-(--control-h-field)");
@@ -687,8 +695,13 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       const verdict = rowEl(BLOCKED).querySelector('[data-slot="queue-verdict"]') as HTMLElement;
       const round = rowEl(BLOCKED).querySelector('[data-slot="queue-round"]') as HTMLElement;
       expect(verdict.textContent).toBe("Blocked");
-      expect(verdict.className).toContain("rounded-(--radius-pill)");
-      expect(verdict.className).toContain("border-(--tone-danger-border)");
+      expect(verdict.className).not.toContain("rounded-(--radius-pill)");
+      expect(verdict.className).not.toContain("border-(--tone-danger-border)");
+      const verdictBadge = verdict.querySelector('[data-slot="status-badge"]') as HTMLElement;
+      expect(verdictBadge).not.toBeNull();
+      expect(verdictBadge.getAttribute("data-strength")).toBe("bare");
+      expect(verdictBadge.getAttribute("data-tone")).toBe("danger");
+      expect(verdictBadge.className).toContain("text-(--tone-danger-fg)");
       expect(round.textContent).toBe("R3");
       expect(round.className).toContain("rounded-(--radius-pill)");
       expect(round.className).toContain("border-(--border-default)");
@@ -880,7 +893,7 @@ describe("AC-4 PR Queue hero polish", () => {
     });
   });
 
-  test("verdict labels localize to 可合并/需修复/阻断/未完成 in zh_CN and concise English in en", () => {
+  test("verdict labels localize to 审查通过/需修复/阻断/未完成 in zh_CN and concise English in en", () => {
     const verdicts = ["ship it", "needs fixes", "blocked", "incomplete"] as const;
     const rows = verdicts.map((verdict, index) =>
       row({ number: 910 + index, latest_review: { verdict, reviewed_at: NOW } }),
@@ -899,8 +912,8 @@ describe("AC-4 PR Queue hero polish", () => {
       );
     };
     return Promise.all([labelsFor("zh_CN"), labelsFor("en")]).then(([zh, en]) => {
-      expect(zh).toEqual(["可合并", "需修复", "阻断", "未完成"]);
-      expect(en).toEqual(["Ship it", "Needs fixes", "Blocked", "Incomplete"]);
+      expect(zh).toEqual(["审查通过", "需修复", "阻断", "未完成"]);
+      expect(en).toEqual(["Passed", "Needs fixes", "Blocked", "Incomplete"]);
     });
   });
 
@@ -996,7 +1009,8 @@ describe("AC-4 PR Queue hero polish", () => {
         expect(zoneEl.className).toContain("min-w-0");
       }
       expect(rowEl.querySelectorAll(".truncate")).toHaveLength(0);
-      expect(rowEl.className).toContain("flex-wrap");
+      expect(rowEl.className).toContain("grid-cols-[minmax(0,1.38fr)_minmax(210px,1fr)_52px_48px_72px]");
+      expect(rowEl.className).toContain("mobile:grid-cols-[minmax(0,1fr)_auto]");
       expect(rowEl.querySelector('[data-slot="queue-zone-summary"]')?.className).toContain("flex-wrap");
       expect(rowEl.querySelector('[data-slot="queue-line-1"]')?.className).toContain("flex-wrap");
       const titleButton = rowEl.querySelector('[data-slot="queue-line-1"] button') as HTMLButtonElement;

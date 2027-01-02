@@ -220,7 +220,7 @@ describe("dashboard-ux-v2 visual scenario table and measure contract", () => {
             t(locale, "pullRequests.queueTitle"),
           );
           const groups = [...doc.querySelectorAll("[data-group]")].map((el) => el.getAttribute("data-group"));
-          expect(groups).toEqual(["reviewing", "attention", "ready", "done"]);
+          expect(groups).toEqual(["attention", "reviewing", "ready", "done"]);
           const severityCells = [...doc.querySelectorAll('[data-slot="queue-severity"] [data-severity]')];
           expect(severityCells.length).toBeGreaterThan(0);
           for (const cell of severityCells) {
@@ -263,7 +263,8 @@ describe("dashboard-ux-v2 visual scenario table and measure contract", () => {
             expect(box.checked).toBe(true);
           }
           const trigger = doc.querySelector('[data-slot="copy-fix-prompt"]');
-          expect(trigger?.textContent?.trim()).toBe(
+          expect(trigger?.textContent?.trim()).toBe(t(locale, "pullRequests.fixPrompt.label"));
+          expect(trigger?.getAttribute("title")).toBe(
             t(locale, "pullRequests.fixPrompt.labelWithCount", { count: 4 }),
           );
           expect(doc.querySelector('[data-slot="fix-prompt-drawer"]')).not.toBeNull();
@@ -401,7 +402,7 @@ describe("dashboard-ux-v2 visual scenario table and measure contract", () => {
     }
   }, 120_000);
 
-  test("toggling a finding checkbox updates Copy Fix Prompt (N) and drawer content", async () => {
+  test("toggling a finding checkbox updates selection while the auto-selected drawer keeps open findings", async () => {
     const base = DASHBOARD_UX_V2_SCENARIO_TABLE.find(
       (entry) => entry.view === "pr-detail" && entry.theme === "light" && entry.locale === "en" && entry.viewport === "375x812",
     )!;
@@ -417,10 +418,15 @@ describe("dashboard-ux-v2 visual scenario table and measure contract", () => {
         firstCheckbox.click();
       });
       expect(firstCheckbox.checked).toBe(false);
-      expect(doc.querySelector('[data-slot="copy-fix-prompt"]')?.textContent?.trim()).toBe(
-        t("en", "pullRequests.fixPrompt.labelWithCount", { count: 3 }),
+      const trigger = doc.querySelector('[data-slot="copy-fix-prompt"]');
+      expect(trigger?.textContent?.trim()).toBe(t("en", "pullRequests.fixPrompt.label"));
+      expect(trigger?.getAttribute("title")).toBe(
+        t("en", "pullRequests.fixPrompt.labelWithCount", { count: 4 }),
       );
-      expect(textarea().value).not.toContain(firstTitle);
+      // Handoff auto-select (zero findings checked at open) pipes every open finding
+      // to the drawer, so toggling the page checkbox while the sheet is open does not
+      // remove it from the prompt preview.
+      expect(textarea().value).toContain(firstTitle);
     } finally {
       await mounted.close();
     }

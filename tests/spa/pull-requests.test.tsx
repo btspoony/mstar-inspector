@@ -149,7 +149,7 @@ describe("pull requests list face (static SSR)", () => {
     expect(markup).toContain("Add the export button");
     expect(markup).toContain("acme/web");
     expect(markup).toContain(t("en", "pullRequests.state.closed"));
-    expect(markup).toContain(t("en", "pullRequests.verdictShipIt"));
+    expect(markup).toContain(t("en", "pullRequests.verdictPassed"));
     expect(markup).toContain("Revert the cache change");
     expect(markup).toContain(t("en", "pullRequests.columnFailures"));
     expect(markup).toContain('data-group="ready"');
@@ -173,7 +173,7 @@ describe("pull requests list face (static SSR)", () => {
     expect(verdictTone("76 · Fix Prompt")).toBe("warn");
 
     const expectedClasses: readonly (readonly [string, string, string?])[] = [
-      ["Ship It", "text-(--tone-success-fg)", "Ship it"],
+      ["Ship It", "text-(--tone-success-fg)", "Passed"],
       ["Pass", "text-(--tone-success-fg)"],
       ["Fix Prompt", "text-(--tone-warn-fg)"],
       ["needs fixes", "text-(--tone-danger-fg)", "Needs fixes"],
@@ -243,14 +243,14 @@ describe("reviewing-now indicator on the list row (p1)", () => {
       expect(pill).not.toBeNull();
       expect(pill?.textContent).toBe(t("en", "pullRequests.reverifyBadge"));
       expect(pill?.className).toContain("bg-(--tone-warn-bg)");
-      expect(row.querySelector('[data-slot="status-badge"]')).toBeNull();
+      expect(row.querySelector('[data-slot="queue-inline-reviewing"] [data-slot="status-badge"]')).toBeNull();
       expect(row.querySelector('[data-slot="queue-state-icon"]')).toBeNull();
     }));
 
   test("no live lock paints no Re-verifying pill and no reviewing badge", () =>
     inspectRow({ state: "none" }, (row) => {
       expect(row.querySelector('[data-slot="queue-reverify"]')).toBeNull();
-      expect(row.querySelector('[data-slot="status-badge"]')).toBeNull();
+      expect(row.querySelector('[data-slot="queue-inline-reviewing"] [data-slot="status-badge"]')).toBeNull();
     }));
 
   test("an unreadable inflight read paints unknown — not Re-verifying", () =>

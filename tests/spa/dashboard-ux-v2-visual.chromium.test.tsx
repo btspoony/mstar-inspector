@@ -362,9 +362,12 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   const problems: string[] = [];
                   const text = document.body.textContent ?? "";
                   if (/Scoring V2/.test(text)) problems.push("Scoring V2 present");
+                  const scoreEvidence = document.querySelector('[data-slot="score-evidence-strip"]');
                   if (
-                    document.querySelector('[data-slot="score-gate-value"]') !== null &&
-                    !/四维评分卡|4-Dimension Scorecard/.test(text)
+                    scoreEvidence !== null &&
+                    !/四维评分卡|4-Dimension Scorecard|四维评分依据|评分证据|Score evidence/.test(
+                      scoreEvidence.textContent ?? "",
+                    )
                   ) {
                     problems.push("scorecard title missing");
                   }

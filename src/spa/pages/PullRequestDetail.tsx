@@ -24,9 +24,11 @@ import { cachedApiJson, invalidateApiPrefix } from "../query-cache";
 import { readBoot, type SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
+import { DecisionBrief } from "../components/DecisionBrief";
 import { FixPromptDrawer } from "../components/FixPromptDrawer";
 import { LongListPagination } from "../components/LongListPagination";
-import { ScoreGateBar } from "../components/ScoreGateBar";
+import { RoundConvergenceMatrix } from "../components/RoundConvergenceMatrix";
+import { ScoreEvidenceStrip } from "../components/ScoreEvidenceStrip";
 import { ErrorState } from "../components/state/ErrorState";
 import { useOptionalWorkspaceBilling } from "../workspace-billing";
 import { PageNotice, type NoticeKind } from "./PageNotice";
@@ -66,6 +68,7 @@ import {
   copyOutcomeLabel,
   defaultFamily,
   formatReviewDuration,
+  isFindingOpen,
   recordId,
   reviewAttribution,
   reviewClassCounts,
@@ -86,6 +89,11 @@ export type DetailRead =
   | { pr: string; kind: "ok"; data: PullRequestDetail }
   | { pr: string; kind: "error" }
   | { pr: string; kind: "loading" };
+/** The convergence matrix's own unfiltered findings read, kept apart from the findings tab. */
+export type ConvergenceFindingsState = {
+  status: "loading" | "ready" | "error";
+  items: readonly PullRequestFinding[];
+};
 /** The read for the active pr — null when the stamp mismatches or nothing was read. */
 export function currentDetailRead(read: DetailRead | null, pr: string): DetailRead | null {
   return read !== null && read.pr === pr ? read : null;
@@ -113,6 +121,8 @@ function formatInstant(ms: number): string {
   return new Date(ms).toISOString().slice(0, 19).replace("T", " ");
 }
 const RECORD_PAGE_SIZE = 10;
+const CONVERGENCE_PAGE_SIZE = 50;
+const CONVERGENCE_MAX_PAGES = 20;
 const SEVERITY_ALL = "all";
 type SectionStatus = "idle" | "loading" | "ok" | "error";
 /** One section's read state: the requested window, the filter, the failures
@@ -372,6 +382,7 @@ function FindingFeedbackPromotePanel({
           <Input
             value={value}
             data-slot="finding-feedback-promote-value"
+            className="mobile:min-h-11"
             onChange={(event) => setValue(event.target.value)}
           />
         )}
@@ -438,6 +449,7 @@ function FindingFeedbackControls({
               type="button"
               variant={active ? "outline" : "ghost"}
               size="xs"
+              className="mobile:min-h-11 mobile:min-w-11"
               data-slot="finding-feedback-signal"
               data-signal={option.signal}
               aria-pressed={active}
@@ -460,7 +472,7 @@ function FindingFeedbackControls({
             type="button"
             variant="outline"
             size="xs"
-            className="ml-1"
+            className="ml-1 mobile:min-h-11 mobile:min-w-11"
             data-slot="finding-feedback-promote"
             aria-expanded={panelOpen}
             onClick={() => setPanelOpen((open) => !open)}
@@ -583,6 +595,87 @@ export function PullRequestDetail({
     const url = scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", page);
     return `${url}&include_resolved=1`;
   });
+  // The convergence matrix needs the whole PR family: every page, no severity
+  // filter, resolved rows included. Kept apart from the paginated findings tab.
+  const detailFindingsCount =
+    current !== null && current.kind === "ok" ? current.data.counts.findings : null;
+  const [convergence, setConvergence] = useState<ConvergenceFindingsState>({
+    status: "loading",
+    items: [],
+  });
+  const [convergenceRetry, setConvergenceRetry] = useState(0);
+  const convergenceIdentityRef = useRef(`${scopeKey}\u0000${prKey}`);
+  useEffect(() => {
+    const identity = `${scopeKey}\u0000${prKey}`;
+    const identityChanged = convergenceIdentityRef.current !== identity;
+    convergenceIdentityRef.current = identity;
+    if (identityChanged) setConvergence({ status: "loading", items: [] });
+    if (!identityChanged && convergence.status !== "loading") return;
+    const page = findings.page;
+    const unfilteredFirst =
+      findings.status === "ok" && page !== null && findings.severity === "" && findings.offset === 0
+        ? page
+        : null;
+    if (unfilteredFirst !== null && unfilteredFirst.total <= unfilteredFirst.items.length) {
+      setConvergence({ status: "ready", items: unfilteredFirst.items });
+      return;
+    }
+    if (detailFindingsCount === null && unfilteredFirst === null) return;
+    if (unfilteredFirst === null && (findings.status === "idle" || findings.status === "loading")) {
+      if (findings.status === "idle" && findings.page === null) {
+        ensureFindings({ offset: 0, severity: "" });
+      }
+      return;
+    }
+    let cancelled = false;
+    const run = async (): Promise<void> => {
+      const items: PullRequestFinding[] = [];
+      let offset = 0;
+      for (let pagesRead = 0; pagesRead < CONVERGENCE_MAX_PAGES; pagesRead += 1) {
+        let pageResult: RecordPage<PullRequestFinding> | null;
+        try {
+          const url = scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", {
+            offset,
+            limit: CONVERGENCE_PAGE_SIZE,
+          });
+          pageResult = parseRecordPage("findings", await fetchJson(`${url}&include_resolved=1`));
+        } catch {
+          if (!cancelled) setConvergence({ status: "error", items: [] });
+          return;
+        }
+        if (cancelled) return;
+        if (pageResult === null) {
+          setConvergence({ status: "error", items: [] });
+          return;
+        }
+        items.push(...pageResult.items);
+        offset += CONVERGENCE_PAGE_SIZE;
+        if (offset >= pageResult.total) break;
+      }
+      if (!cancelled) setConvergence({ status: "ready", items });
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    scopeKey,
+    prKey,
+    owner,
+    repo,
+    number,
+    convergence.status,
+    convergenceRetry,
+    detailFindingsCount,
+    findings.status,
+    findings.page,
+    findings.severity,
+    findings.offset,
+  ]);
+  const retryConvergence = (): void => {
+    setConvergence({ status: "loading", items: [] });
+    setConvergenceRetry((value) => value + 1);
+  };
   const [reviews, loadReviews, ensureReviews] = useRecordSection("reviews", (page) =>
     scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "reviews", page),
   );
@@ -962,7 +1055,7 @@ export function PullRequestDetail({
       <button
         type="button"
         onClick={onBack}
-        className="inline-flex items-center gap-1.5 self-start text-xs text-(--text-muted) hover:text-(--text-primary)"
+        className="inline-flex items-center gap-1.5 self-start text-xs text-(--text-muted) hover:text-(--text-primary) mobile:min-h-11"
       >
         <ArrowLeft aria-hidden="true" className="size-3.5" />
         {t(locale, "pullRequests.backToList")}
@@ -975,6 +1068,8 @@ export function PullRequestDetail({
             detail={current.data}
             scope={scope}
             records={records}
+            convergenceFindings={convergence}
+            onRetryConvergence={retryConvergence}
             onEnsureSection={ensureSection}
             onLoadPage={loadPage}
             deploymentMode={deploymentMode}
@@ -1073,6 +1168,8 @@ export function PullRequestDetailView({
   detail,
   scope,
   records,
+  convergenceFindings,
+  onRetryConvergence,
   onEnsureSection,
   onLoadPage,
   deploymentMode,
@@ -1091,6 +1188,8 @@ export function PullRequestDetailView({
   detail: PullRequestDetail;
   scope?: ReadScope;
   records: RecordSections;
+  convergenceFindings?: ConvergenceFindingsState;
+  onRetryConvergence?: () => void;
   onEnsureSection: (section: RecordSection) => void;
   onLoadPage: (section: RecordSection, page: Partial<PageRequest>) => void;
   deploymentMode?: SpaBoot["deploymentMode"];
@@ -1116,33 +1215,29 @@ export function PullRequestDetailView({
   const [family, setFamily] = useState<RecordFamily>(() => defaultFamily(counts));
   const [openFindings, setOpenFindings] = useState<Readonly<Record<string, boolean>>>({});
   const [selectionOverrides, setSelectionOverrides] = useState<Readonly<Record<string, boolean>>>({});
+  const [fixDrawerAutoSelect, setFixDrawerAutoSelect] = useState(false);
   const baseId = useId();
   const findingsPage = records.findings.page;
   const findingsItems = findingsPage?.items;
-  // Open findings default to selected unless the user explicitly toggled them;
-  // accumulated by key so selections survive pagination and severity filters.
+  // Open findings start unchecked: selected = overrides[key] === true, kept by
+  // stable key so selections survive pagination and severity filters.
   const seenFindingsRef = useRef(new Map<string, PullRequestFinding>());
   useMemo(() => {
     (findingsItems ?? []).forEach((finding) => {
-      if (finding.state === "addressed" || finding.state === "dismissed") return;
+      if (!isFindingOpen(finding)) return;
       seenFindingsRef.current.set(findingSelectKey(finding), finding);
     });
   }, [findingsItems]);
   const selectedFindings = useMemo(
     () =>
       [...seenFindingsRef.current].flatMap(([key, finding]) =>
-        selectionOverrides[key] === false || finding.state === "addressed" || finding.state === "dismissed"
-          ? []
-          : [finding],
+        selectionOverrides[key] === true && isFindingOpen(finding) ? [finding] : [],
       ),
     [selectionOverrides, findingsItems],
   );
-  const unselectedCount = Object.values(selectionOverrides).filter((value) => value === false).length;
-  const fixPromptCount = Math.max(0, counts.findings - unselectedCount);
   const reviewsPage = records.reviews.page;
   const failuresPage = records.failures.page;
   const pendingSettlements = records.failures.pending ?? [];
-  const groups = severityGroups(locale, findingsPage?.items ?? []);
   const activeSeverity = records.findings.severity;
   const severityOption = SEVERITY_FILTER_OPTIONS.find((option) => option.key === activeSeverity);
   const emptyFindingsCopy =
@@ -1152,6 +1247,8 @@ export function PullRequestDetailView({
           severity: severityOption === undefined ? activeSeverity : t(locale, severityOption.labelKey),
         });
   const latestReview = detail.latest_review;
+  const latestRound =
+    typeof latestReview?.round === "number" && latestReview.round > 0 ? latestReview.round : null;
   const [copyOutcome, setCopyOutcome] = useState<Readonly<Record<string, "copied" | "failed">>>({});
   const copyTimers = useRef<Record<string, ReturnType<typeof setTimeout> | undefined>>({});
   const mounted = useRef(false);
@@ -1184,20 +1281,201 @@ export function PullRequestDetailView({
   const authorLogin =
     typeof pr.author_login === "string" && pr.author_login.trim() !== "" ? pr.author_login.trim() : null;
   const allPageFindings = findingsPage?.items ?? [];
-  const selectablePageFindings = allPageFindings.filter(
-    (finding) => finding.state !== "addressed" && finding.state !== "dismissed",
-  );
-  const pageSelectedCount = selectablePageFindings.filter(
-    (finding) => selectionOverrides[findingSelectKey(finding)] ?? true,
+  const openPageFindings = allPageFindings.filter(isFindingOpen);
+  const resolvedPageFindings = allPageFindings.filter((finding) => !isFindingOpen(finding));
+  const fixablePageCount = openPageFindings.filter(
+    (finding) => finding.severity === MUST_FIX_SEVERITY || finding.severity === "should-fix",
   ).length;
+  const groups = severityGroups(locale, openPageFindings);
   const applyPageSelection = (nextSelected: boolean): void => {
     setSelectionOverrides((previous) => {
       const next = { ...previous };
-      for (const item of selectablePageFindings) {
+      for (const item of openPageFindings) {
         next[findingSelectKey(item)] = nextSelected;
       }
       return next;
     });
+  };
+  const openFixPrompt = (): void => {
+    const selectedCount = selectedFindings.length;
+    if (selectedCount === 0) {
+      // Handoff with nothing checked: auto-select every visited open finding,
+      // and let the drawer gather all open findings across every page.
+      const next: Record<string, boolean> = {};
+      for (const [key, finding] of seenFindingsRef.current) {
+        if (isFindingOpen(finding)) next[key] = true;
+      }
+      setSelectionOverrides((previous) => ({ ...previous, ...next }));
+    }
+    setFixDrawerAutoSelect(selectedCount === 0);
+    setFixDrawerOpen(true);
+  };
+  const renderFindingRow = (
+    finding: PullRequestFinding,
+    findingKey: string,
+    position: number,
+    resolved: boolean,
+    group: { tone: SeverityTone; label: string } | null,
+  ) => {
+    const selectKey = findingSelectKey(finding);
+    const selected = !resolved && selectionOverrides[selectKey] === true;
+    const open =
+      openFindings[findingKey] ?? (!resolved && finding.severity === MUST_FIX_SEVERITY);
+    const location =
+      finding.file_path === ""
+        ? ""
+        : `${finding.file_path}${finding.line === null ? "" : `:${finding.line}`}`;
+    const id = recordId(baseId, findingKey);
+    const rowFeedback =
+      finding.review_finding_id !== undefined && finding.review_finding_id !== ""
+        ? feedback?.find((item) => item.reviewFindingId === finding.review_finding_id)
+        : undefined;
+    const ratedLabel =
+      rowFeedback?.signal === undefined
+        ? rowFeedback?.promotedAt != null
+          ? t(locale, "pullRequests.feedback.promoted")
+          : null
+        : (() => {
+            const option = FEEDBACK_SIGNAL_OPTIONS.find(
+              (item) => item.signal === rowFeedback.signal,
+            );
+            return option === undefined ? null : t(locale, option.labelKey);
+          })();
+    const resolvedLabel = (() => {
+      const resolvedRound = finding.last_seen_round ?? finding.review_round;
+      return resolvedRound === null
+        ? t(locale, "pullRequests.resolvedNoRound")
+        : t(locale, "pullRequests.resolvedInRound", { round: resolvedRound });
+    })();
+    return (
+      <li
+        key={findingKey}
+        data-slot="finding"
+        data-severity={finding.severity}
+        data-resolved={resolved ? "true" : undefined}
+        className={cn(
+          "overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)",
+          selected && "border-(--tone-accent-border)",
+        )}
+      >
+        <div data-slot="finding-header" className="flex items-start gap-2.5 px-3.5 py-3">
+          {resolved ? null : (
+            <input
+              type="checkbox"
+              data-slot="finding-select"
+              checked={selected}
+              aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
+              className="mt-0.5 size-3.5 shrink-0 accent-(--tone-accent-fg) mobile:min-h-11 mobile:min-w-11"
+              onChange={() =>
+                setSelectionOverrides((previous) => ({
+                  ...previous,
+                  [selectKey]: !(previous[selectKey] === true),
+                }))
+              }
+            />
+          )}
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <span
+              data-slot="finding-title"
+              className="break-words text-sm font-medium text-(--text-primary)"
+            >
+              {finding.title}
+            </span>
+            <div data-slot="finding-meta" className="flex flex-wrap items-center gap-1.5">
+              <span
+                data-slot="finding-severity"
+                className={
+                  resolved
+                    ? RESOLVED_PILL
+                    : SEVERITY_PILL[(group?.tone ?? "neutral") as SeverityTone]
+                }
+              >
+                {resolved ? resolvedLabel : (group?.label ?? finding.severity)}
+              </span>
+              {location === "" ? null : (
+                <span
+                  data-slot="finding-location"
+                  className="max-w-full rounded border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs whitespace-normal break-all text-(--text-secondary)"
+                  title={location}
+                >
+                  {location}
+                </span>
+              )}
+              {!open && ratedLabel !== null ? (
+                <span data-slot="finding-rated-badge">
+                  <StatusBadge tone="accent" strength="quiet">
+                    {ratedLabel}
+                  </StatusBadge>
+                </span>
+              ) : null}
+            </div>
+            <div data-slot="finding-actions" className="mt-0.5 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="self-start text-xs font-medium text-(--tone-accent-fg) hover:underline mobile:inline-flex mobile:min-h-11 mobile:min-w-11 mobile:items-center"
+                aria-expanded={open}
+                aria-controls={id}
+                aria-label={`${t(locale, open ? "pullRequests.hideDetails" : "pullRequests.showWhyFix")} — ${finding.title === "" ? `#${position + 1}` : `${finding.title} · #${position + 1}`}`}
+                onClick={() => setOpenFindings((previous) => ({ ...previous, [findingKey]: !open }))}
+              >
+                {t(locale, open ? "pullRequests.hideDetails" : "pullRequests.showWhyFix")}
+              </button>
+              {finding.review_round === null ? null : (
+                <span data-slot="finding-round" className={cn(ROUND_CHIP, "ml-auto")}>
+                  {t(locale, "pullRequests.reviewRound", { round: finding.review_round })}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+        <div
+          id={id}
+          data-slot="finding-detail"
+          hidden={!open}
+          className={cn(
+            "flex-col gap-3 border-t border-(--border-subtle) bg-(--surface-recessed) px-3.5 pt-3 pb-3.5 sm:pl-10",
+            open ? "flex" : "hidden",
+          )}
+        >
+          {resolved &&
+          finding.resolution_summary != null &&
+          finding.resolution_summary !== "" ? (
+            <div data-slot="finding-resolution" className="text-xs text-(--text-secondary)">
+              <FindingRichText text={finding.resolution_summary} />
+            </div>
+          ) : null}
+          {finding.body === "" ? null : (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-semibold tracking-wide text-(--text-faint) uppercase">
+                {t(locale, "pullRequests.whyLabel")}
+              </span>
+              <FindingRichText text={finding.body} />
+            </div>
+          )}
+          {finding.fix === undefined || finding.fix === "" ? null : (
+            <div data-slot="finding-fix" className="flex flex-col gap-1.5">
+              <span className="text-xs font-semibold tracking-wide text-(--text-faint) uppercase">
+                {t(locale, "pullRequests.fixLabel")}
+              </span>
+              <FindingRichText text={finding.fix} />
+            </div>
+          )}
+          {finding.review_finding_id === undefined || finding.review_finding_id === "" ? null : (
+            <FindingFeedbackControls
+              locale={locale}
+              reviewFindingId={finding.review_finding_id}
+              filePath={finding.file_path}
+              feedback={rowFeedback}
+              busy={feedbackBusy?.[finding.review_finding_id] === true}
+              canManage={rescueCanManage}
+              readScope={scope}
+              onToggle={onToggleFeedback}
+              onPromote={onPromoteFeedback}
+            />
+          )}
+        </div>
+      </li>
+    );
   };
   return (
     <div className="flex flex-col">
@@ -1218,7 +1496,7 @@ export function PullRequestDetailView({
                 repo: pr.repo,
                 number: pr.number,
               })}
-              className="inline-flex items-center gap-1 font-mono text-xs text-(--text-secondary) tabular-nums underline-offset-2 hover:underline"
+              className="inline-flex items-center gap-1 font-mono text-xs text-(--text-secondary) tabular-nums underline-offset-2 hover:underline mobile:min-h-11"
             >
               {pr.owner}/{pr.repo}
               <ExternalLink aria-hidden="true" className="size-3" />
@@ -1245,34 +1523,78 @@ export function PullRequestDetailView({
             <span data-slot="pr-updated" className="text-(--text-muted)" title={pr.last_seen_at}>
               {formatRelativeTime(pr.last_seen_at, locale)}
             </span>
+            {latestRound === null ? null : (
+              <>
+                <span aria-hidden="true" className="text-(--text-faint)">·</span>
+                <span
+                  data-slot="pr-round"
+                  className="font-mono text-xs tabular-nums text-(--text-muted)"
+                >
+                  R{latestRound}
+                </span>
+              </>
+            )}
             <StatusBadge tone={pill.tone} strength="soft">{pill.label}</StatusBadge>
             <ReviewingBadge locale={locale} reviewing={pr.reviewing} />
           </div>
-        </div>
-        <div data-slot="pr-detail-actionbar" className="flex flex-wrap items-center gap-2">
-          {actionSlot}
-          {counts.findings > 0 ? (
-            <Button
-              data-slot="copy-fix-prompt"
-              type="button"
-              variant="default"
-              size="sm"
-              className="shrink-0"
-              disabled={fixPromptCount === 0}
-              aria-label={t(locale, "pullRequests.fixPrompt.label")}
-              onClick={() => setFixDrawerOpen(true)}
-            >
-              <Copy aria-hidden="true" />
-              {t(locale, "pullRequests.fixPrompt.labelWithCount", { count: fixPromptCount })}
-            </Button>
-          ) : null}
         </div>
       </header>
       {bannerSlot === undefined ? null : (
         <div data-slot="pr-rerun-banner-slot">{bannerSlot}</div>
       )}
-      <div data-slot="score-gate-region" className="mt-4 mb-4">
-        <ScoreGateBar
+      <div data-slot="detail-brief-stack" className="mt-4 mb-4 flex flex-col gap-3">
+        <DecisionBrief
+          locale={locale}
+          review={latestReview}
+          counts={counts}
+          gateMinScore={pr.check_min_score ?? undefined}
+          actionSlot={actionSlot}
+          onCopyFixPrompt={openFixPrompt}
+        />
+        {convergenceFindings === undefined ? (
+          <RoundConvergenceMatrix
+            locale={locale}
+            reviews={reviewsPage?.items ?? []}
+            findings={findingsItems ?? []}
+            latestRound={latestReview?.round}
+          />
+        ) : convergenceFindings.status === "ready" ? (
+          <RoundConvergenceMatrix
+            locale={locale}
+            reviews={reviewsPage?.items ?? []}
+            findings={convergenceFindings.items}
+            latestRound={latestReview?.round}
+          />
+        ) : convergenceFindings.status === "error" ? (
+          <section
+            data-slot="convergence-unavailable"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) px-3.5 py-2.5 text-xs text-(--text-muted)"
+          >
+            <span>
+              {t(locale, "pullRequests.convergenceTitle")}: {t(locale, "common.loadFailed")}
+            </span>
+            {onRetryConvergence === undefined ? null : (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-slot="convergence-retry"
+                onClick={onRetryConvergence}
+              >
+                {t(locale, "common.retry")}
+              </Button>
+            )}
+          </section>
+        ) : (
+          <div data-slot="convergence-loading" role="status" className="flex flex-col gap-2">
+            <span className="sr-only">{t(locale, "common.loading")}</span>
+            <div aria-hidden="true" className="flex flex-col gap-2">
+              <Skeleton className="h-5 w-40" />
+              <Skeleton className="h-16 w-full rounded-md" />
+            </div>
+          </div>
+        )}
+        <ScoreEvidenceStrip
           locale={locale}
           review={latestReview}
           gateMinScore={pr.check_min_score ?? undefined}
@@ -1334,30 +1656,35 @@ export function PullRequestDetailView({
           </TabsTrigger>
         </TabsList>
           <div className="flex flex-wrap items-center gap-3 pb-1.5">
-          {family === "findings" && selectablePageFindings.length > 0 ? (
+          {family === "findings" && allPageFindings.length > 0 ? (
             <div data-slot="findings-selection-bar" className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="tabular-nums text-(--text-muted)">
-                {t(locale, "pullRequests.selectedRatio", {
-                  selected: pageSelectedCount,
-                  total: selectablePageFindings.length,
+              <span data-slot="findings-legend" className="tabular-nums text-(--text-muted)">
+                {t(locale, "pullRequests.findingsLegend", {
+                  unresolved: openPageFindings.length,
+                  selectable: fixablePageCount,
+                  resolved: resolvedPageFindings.length,
                 })}
               </span>
-              <button
-                type="button"
-                data-slot="findings-select-all"
-                onClick={() => applyPageSelection(true)}
-                className="font-medium text-(--tone-accent-fg) hover:underline"
-              >
-                {t(locale, "pullRequests.selectionSelectAll")}
-              </button>
-              <button
-                type="button"
-                data-slot="findings-clear"
-                onClick={() => applyPageSelection(false)}
-                className="text-(--text-muted) hover:text-(--text-primary)"
-              >
-                {t(locale, "pullRequests.selectionClear")}
-              </button>
+              {openPageFindings.length > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    data-slot="findings-select-all"
+                    onClick={() => applyPageSelection(true)}
+                    className="font-medium text-(--tone-accent-fg) hover:underline mobile:inline-flex mobile:min-h-11 mobile:min-w-11 mobile:items-center"
+                  >
+                    {t(locale, "pullRequests.selectionSelectAll")}
+                  </button>
+                  <button
+                    type="button"
+                    data-slot="findings-clear"
+                    onClick={() => applyPageSelection(false)}
+                    className="text-(--text-muted) hover:text-(--text-primary) mobile:inline-flex mobile:min-h-11 mobile:min-w-11 mobile:items-center"
+                  >
+                    {t(locale, "pullRequests.selectionClear")}
+                  </button>
+                </>
+              ) : null}
             </div>
           ) : null}
           {family === "findings" && counts.findings > 0 ? (
@@ -1403,182 +1730,52 @@ export function PullRequestDetailView({
                 renderItem={() => (
                   <div className="flex flex-col gap-4">
                     {groups.map((group) => (
-                    <section
-                      key={group.key}
-                      data-slot="severity-group"
-                      data-severity={group.key}
-                      className="flex flex-col gap-2"
-                    >
-                      <h3 className="flex items-baseline gap-2 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint)">
-                        <span>{group.label}</span>
-                        <span className="tabular-nums text-(--text-muted)">
-                          {t(locale, "pullRequests.groupPageCount", { count: group.items.length })}
-                        </span>
-                        <span aria-hidden="true" className="h-px flex-1 self-center bg-(--border-subtle)" />
-                      </h3>
-                      <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
-                        {group.items.map(({ finding, index }, position) => {
-                          const findingKey = `${finding.finding_id || "finding"}-${index}`;
-                          const selectKey = findingSelectKey(finding);
-                          const resolved = finding.state === "addressed" || finding.state === "dismissed";
-                          const selected = !resolved && (selectionOverrides[selectKey] ?? true);
-                          const open = openFindings[findingKey] ?? finding.severity === MUST_FIX_SEVERITY;
-                          const location =
-                            finding.file_path === ""
-                              ? ""
-                              : `${finding.file_path}${finding.line === null ? "" : `:${finding.line}`}`;
-                          const id = recordId(baseId, findingKey);
-                          const rowFeedback =
-                            finding.review_finding_id !== undefined && finding.review_finding_id !== ""
-                              ? feedback?.find((item) => item.reviewFindingId === finding.review_finding_id)
-                              : undefined;
-                          const ratedLabel =
-                            rowFeedback?.signal === undefined
-                              ? rowFeedback?.promotedAt != null
-                                ? t(locale, "pullRequests.feedback.promoted")
-                                : null
-                              : (() => {
-                                  const option = FEEDBACK_SIGNAL_OPTIONS.find(
-                                    (item) => item.signal === rowFeedback.signal,
-                                  );
-                                  return option === undefined ? null : t(locale, option.labelKey);
-                                })();
-                          return (
-                            <li
-                              key={findingKey}
-                              data-slot="finding"
-                              data-severity={finding.severity}
-                              data-resolved={resolved ? "true" : undefined}
-                              className={cn(
-                                "overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)",
-                                selected && "border-(--tone-accent-border)",
-                              )}
-                            >
-                              <div data-slot="finding-header" className="flex items-start gap-2.5 px-3.5 py-3">
-                                <input
-                                  type="checkbox"
-                                  data-slot="finding-select"
-                                  checked={selected}
-                                  disabled={resolved}
-                                  aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
-                                  className="mt-0.5 size-3.5 shrink-0 accent-(--tone-accent-fg)"
-                                  onChange={() => {
-                                    if (resolved) return;
-                                    setSelectionOverrides((previous) => ({
-                                      ...previous,
-                                      [selectKey]: !(previous[selectKey] ?? true),
-                                    }));
-                                  }}
-                                />
-                                <div className="flex min-w-0 flex-1 flex-col">
-                                  <div data-slot="finding-meta" className="mb-1 flex flex-wrap items-center gap-1.5">
-                                    <span
-                                      data-slot="finding-severity"
-                                      className={resolved ? RESOLVED_PILL : SEVERITY_PILL[group.tone]}
-                                    >
-                                      {resolved
-                                        ? (() => {
-                                            const resolvedRound = finding.last_seen_round ?? finding.review_round;
-                                            return resolvedRound === null
-                                              ? t(locale, "pullRequests.resolvedNoRound")
-                                              : t(locale, "pullRequests.resolvedInRound", {
-                                                  round: resolvedRound,
-                                                });
-                                          })()
-                                        : group.label}
-                                    </span>
-                                    {location === "" ? null : (
-                                      <span
-                                        data-slot="finding-location"
-                                        className="max-w-full whitespace-normal break-all rounded border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs text-(--text-secondary)"
-                                        title={location}
-                                      >
-                                        {location}
-                                      </span>
-                                    )}
-                                    {!open && ratedLabel !== null ? (
-                                      <span data-slot="finding-rated-badge">
-                                        <StatusBadge tone="accent" strength="quiet">{ratedLabel}</StatusBadge>
-                                      </span>
-                                    ) : null}
-                                  </div>
-                                  <span
-                                    data-slot="finding-title"
-                                    className="break-words text-sm font-medium text-(--text-primary)"
-                                  >
-                                    {finding.title}
-                                  </span>
-                                  <div data-slot="finding-actions" className="mt-1 flex flex-wrap items-center gap-2">
-                                    <button
-                                      type="button"
-                                      className="self-start text-xs font-medium text-(--tone-accent-fg) hover:underline"
-                                      aria-expanded={open}
-                                      aria-controls={id}
-                                      aria-label={`${t(locale, open ? "pullRequests.hideDetails" : "pullRequests.showWhyFix")} — ${finding.title === "" ? `#${position + 1}` : `${finding.title} · #${position + 1}`}`}
-                                      onClick={() =>
-                                        setOpenFindings((previous) => ({ ...previous, [findingKey]: !open }))
-                                      }
-                                    >
-                                      {t(locale, open ? "pullRequests.hideDetails" : "pullRequests.showWhyFix")}
-                                    </button>
-                                    {finding.review_round === null ? null : (
-                                      <span data-slot="finding-round" className={cn(ROUND_CHIP, "ml-auto")}>
-                                        {t(locale, "pullRequests.reviewRound", { round: finding.review_round })}
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
-                              <div
-                                id={id}
-                                data-slot="finding-detail"
-                                hidden={!open}
-                                className={cn(
-                                  "flex-col gap-3 border-t border-(--border-subtle) bg-(--surface-recessed) px-3.5 pt-3 pb-3.5 sm:pl-10",
-                                  open ? "flex" : "hidden",
-                                )}
-                              >
-                                {resolved && finding.resolution_summary != null && finding.resolution_summary !== "" ? (
-                                  <div data-slot="finding-resolution" className="text-xs text-(--text-secondary)">
-                                    <FindingRichText text={finding.resolution_summary} />
-                                  </div>
-                                ) : null}
-                                {finding.body === "" ? null : (
-                                  <div className="flex flex-col gap-1.5">
-                                    <span className="text-xs font-semibold tracking-wide text-(--text-faint) uppercase">
-                                      {t(locale, "pullRequests.whyLabel")}
-                                    </span>
-                                    <FindingRichText text={finding.body} />
-                                  </div>
-                                )}
-                                {finding.fix === undefined || finding.fix === "" ? null : (
-                                  <div data-slot="finding-fix" className="flex flex-col gap-1.5">
-                                    <span className="text-xs font-semibold tracking-wide text-(--text-faint) uppercase">
-                                      {t(locale, "pullRequests.fixLabel")}
-                                    </span>
-                                    <FindingRichText text={finding.fix} />
-                                  </div>
-                                )}
-                                {finding.review_finding_id === undefined || finding.review_finding_id === "" ? null : (
-                                  <FindingFeedbackControls
-                                    locale={locale}
-                                    reviewFindingId={finding.review_finding_id}
-                                    filePath={finding.file_path}
-                                    feedback={rowFeedback}
-                                    busy={feedbackBusy?.[finding.review_finding_id] === true}
-                                    canManage={rescueCanManage}
-                                    readScope={scope}
-                                    onToggle={onToggleFeedback}
-                                    onPromote={onPromoteFeedback}
-                                  />
-                                )}
-                              </div>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </section>
-                  ))}
+                      <section
+                        key={group.key}
+                        data-slot="severity-group"
+                        data-severity={group.key}
+                        className="flex flex-col gap-2"
+                      >
+                        <h3 className="flex items-baseline gap-2 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint)">
+                          <span>{group.label}</span>
+                          <span className="tabular-nums text-(--text-muted)">
+                            {t(locale, "pullRequests.groupPageCount", { count: group.items.length })}
+                          </span>
+                          <span aria-hidden="true" className="h-px flex-1 self-center bg-(--border-subtle)" />
+                        </h3>
+                        <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
+                          {group.items.map(({ finding, index }, position) =>
+                            renderFindingRow(
+                              finding,
+                              `${finding.finding_id || "finding"}-${index}`,
+                              position,
+                              false,
+                              group,
+                            ),
+                          )}
+                        </ul>
+                      </section>
+                    ))}
+                    {resolvedPageFindings.length === 0 ? null : (
+                      <details data-slot="resolved-findings" className="flex flex-col gap-2">
+                        <summary className="flex cursor-pointer items-center gap-2 text-xs font-medium text-(--text-muted) mobile:min-h-11">
+                          {t(locale, "pullRequests.resolvedGroup", {
+                            count: resolvedPageFindings.length,
+                          })}
+                        </summary>
+                        <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
+                          {resolvedPageFindings.map((finding, index) =>
+                            renderFindingRow(
+                              finding,
+                              `resolved-${finding.finding_id || "finding"}-${index}`,
+                              index,
+                              true,
+                              null,
+                            ),
+                          )}
+                        </ul>
+                      </details>
+                    )}
                   </div>
                 )}
                 loading={records.findings.status === "loading"}
@@ -1685,7 +1882,7 @@ export function PullRequestDetailView({
                                     aria-label={t(locale, "pullRequests.openCommitOnGithub", {
                                       sha: review.head_sha.slice(0, 7),
                                     })}
-                                    className="inline-flex items-center gap-1 font-mono text-(--text-muted) underline-offset-2 hover:underline"
+                                    className="inline-flex items-center gap-1 font-mono text-(--text-muted) underline-offset-2 hover:underline mobile:min-h-11"
                                   >
                                     {review.head_sha.slice(0, 7)}
                                     <ExternalLink aria-hidden="true" className="size-3" />
@@ -1882,7 +2079,7 @@ export function PullRequestDetailView({
                               type="button"
                               variant="ghost"
                               size="xs"
-                              className="ml-auto shrink-0 text-(--text-secondary)"
+                              className="ml-auto shrink-0 text-(--text-secondary) mobile:min-h-11"
                               onClick={writeSettlement}
                             >
                               <Copy aria-hidden="true" />
@@ -2018,7 +2215,7 @@ export function PullRequestDetailView({
                           ) : null}
                           {lines.length > 1 || failure.message !== null ? (
                             <details>
-                              <summary className="cursor-pointer text-(length:--typo-label-12-size) text-(--text-secondary)">
+                              <summary className="cursor-pointer text-(length:--typo-label-12-size) text-(--text-secondary) mobile:min-h-11 mobile:min-w-11">
                                 {t(locale, "pullRequests.failureRemainingOutput")}
                               </summary>
                               <pre className="mt-2 max-h-64 overflow-auto whitespace-pre rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-inset) p-2.5 font-mono text-(length:--typo-label-12-size) leading-relaxed text-(--text-secondary)">
@@ -2032,7 +2229,7 @@ export function PullRequestDetailView({
                               type="button"
                               variant="ghost"
                               size="xs"
-                              className="self-start text-(--text-secondary)"
+                              className="self-start text-(--text-secondary) mobile:min-h-11"
                               onClick={() => {
                                 const clipboard: Clipboard | undefined =
                                   typeof navigator === "undefined" ? undefined : navigator.clipboard;
@@ -2142,8 +2339,13 @@ export function PullRequestDetailView({
         locale={locale}
         pr={{ owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha }}
         scope={scope}
-        selectedFindings={findingsPage !== null ? selectedFindings : undefined}
-        selectionOverrides={findingsPage !== null ? selectionOverrides : undefined}
+        selectedFindings={
+          findingsPage !== null && !fixDrawerAutoSelect ? selectedFindings : undefined
+        }
+        selectionOverrides={
+          findingsPage !== null && !fixDrawerAutoSelect ? selectionOverrides : undefined
+        }
+        autoSelectOpen={fixDrawerAutoSelect}
       />
     </div>
   );

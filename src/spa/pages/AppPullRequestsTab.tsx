@@ -12,6 +12,7 @@ import { PULL_REQUESTS_UPDATED_EVENT } from "../shell";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { PageNotice } from "./PageNotice";
+import { clearQueueView, patchQueueView, readQueueView } from "./pr-queue-state";
 import { PullRequestDetail } from "./PullRequestDetail";
 import {
   parsePullRequestList,
@@ -84,6 +85,7 @@ export function AppPullRequestsTab({
   planId,
   canManage,
   onOpenTopUp,
+  viewScope,
 }: {
   locale: SpaBoot["locale"];
   scope: ReadScope;
@@ -93,8 +95,11 @@ export function AppPullRequestsTab({
   planId?: string | null;
   canManage?: boolean;
   onOpenTopUp?: (options?: { returnPath?: string }) => void;
+  /** Workspace route namespace, so a workspace switch resets the queue view. */
+  viewScope?: string;
 }) {
   const scopeKey = readScopeKey(scope);
+  const viewKey = viewScope === undefined ? scopeKey : `${scopeKey}:${viewScope}`;
   const initialUrl = scopedPullRequestsUrl(apiBase(), scope);
   const initialKey = normalizeCacheKey(initialUrl);
   const [read, setRead] = useState<ListRead>(() => {
@@ -109,11 +114,31 @@ export function AppPullRequestsTab({
   const forceNextRead = useRef(false);
   const latestRead = useRef(read);
   latestRead.current = read;
-  const [repoFilter, setRepoFilter] = useState<{ scope: string; value: string }>({
-    scope: scopeKey,
-    value: "",
+  const [repoFilter, setRepoFilterState] = useState<{ key: string; value: string }>(() => {
+    // A URL ?repo= drill-down wins over the persisted queue view.
+    if (search.repo !== "") return { key: viewKey, value: search.repo };
+    const saved = readQueueView(viewKey).repoFilter;
+    return { key: viewKey, value: typeof saved === "string" ? saved : "" };
   });
-  const repoFilterValue = repoFilter.scope === scopeKey ? repoFilter.value : "";
+  const previousViewKey = useRef(viewKey);
+  const previousSearchRepo = useRef(search.repo);
+  useEffect(() => {
+    if (previousSearchRepo.current === search.repo) return;
+    previousSearchRepo.current = search.repo;
+    // A scope switch resets its own repo below; don't replay the old scope's.
+    if (previousViewKey.current !== viewKey) return;
+    setRepoFilterState({ key: viewKey, value: search.repo });
+    patchQueueView(viewKey, { repoFilter: search.repo });
+  }, [search.repo, viewKey]);
+  useEffect(() => {
+    if (previousViewKey.current === viewKey) return;
+    previousViewKey.current = viewKey;
+    clearQueueView();
+    setRepoFilterState({ key: viewKey, value: "" });
+    previousSearchRepo.current = "";
+    if (search.repo !== "") onSearch({ ...search, repo: "" });
+  }, [viewKey]);
+  const repoFilterValue = repoFilter.key === viewKey ? repoFilter.value : "";
   const requestUrl = scopedPullRequestsUrl(
     apiBase(),
     scope,
@@ -193,6 +218,9 @@ export function AppPullRequestsTab({
     };
   }, [scopeKey, detailOpen, reloadNonce, repoFilterValue, locale, requestUrl]);
   function openPr(row: PullRequestRow): void {
+    const scrollPort = document.querySelector<HTMLElement>("#main .overflow-y-auto");
+    const scrollTop = scrollPort === null ? window.scrollY : scrollPort.scrollTop;
+    patchQueueView(viewKey, { scrollTop });
     onSearch({ ...search, pr: `${row.owner}/${row.repo}/${row.number}` });
   }
   const closePr = useCallback((): void => {
@@ -250,8 +278,13 @@ export function AppPullRequestsTab({
         locale={locale}
         rows={current.rows ?? []}
         repos={current.repos ?? []}
+        persistKey={viewKey}
         repoFilter={repoFilterValue}
-        onRepoFilterChange={(value) => setRepoFilter({ scope: scopeKey, value })}
+        onRepoFilterChange={(value) => {
+          setRepoFilterState({ key: viewKey, value });
+          patchQueueView(viewKey, { repoFilter: value });
+          if (search.repo !== value) onSearch({ ...search, repo: value });
+        }}
         onOpen={openPr}
         onRefresh={() => {
           forceNextRead.current = true;

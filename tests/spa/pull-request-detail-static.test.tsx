@@ -332,7 +332,7 @@ describe("pull request detail face (static SSR)", () => {
     });
   });
 
-  test("p1 .ph header carries #N title, single-line meta and right actionbar, with no MetricBand or aside", async () => {
+  test("p1 .ph header carries #N title and single-line meta; DecisionBrief carries the actionbar", async () => {
     await withMarkup(face({}, { author_login: "mika", check_min_score: 75 }), (container) => {
       const header = container.querySelector("header")!;
       expect(header).not.toBeNull();
@@ -344,18 +344,20 @@ describe("pull request detail face (static SSR)", () => {
       expect(metaRow.querySelector('[data-slot="pr-updated"]')?.textContent).not.toBe("");
       expect(metaRow.querySelector('[data-slot="pr-meta"]')).toBeNull();
       expect(header.querySelector("h2")?.textContent).toBe("#133 Fix the login flow");
+      expect(header.querySelector('[data-slot="pr-detail-actionbar"]')).toBeNull();
 
-      const actionbar = header.querySelector('[data-slot="pr-detail-actionbar"]')!;
+      const brief = container.querySelector('[data-slot="decision-brief"]')!;
+      expect(brief).not.toBeNull();
+      const actionbar = brief.querySelector('[data-slot="pr-detail-actionbar"]')!;
       expect(actionbar).not.toBeNull();
       const copyAction = actionbar.querySelector<HTMLButtonElement>('[data-slot="copy-fix-prompt"]')!;
       expect(copyAction).not.toBeNull();
       expect(copyAction.getAttribute("aria-label")).toBe(t("en", "pullRequests.fixPrompt.label"));
       expect(container.querySelector('[data-slot="metric-band"]')).toBeNull();
       expect(container.querySelector("aside")).toBeNull();
-      expect(container.querySelector('[data-slot="score-gate-region"]')).not.toBeNull();
     });
     await withMarkup(face({ findings: page([]) }), (container) => {
-      expect(container.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
+      expect(container.querySelector('[data-slot="decision-brief"] [data-slot="pr-detail-actionbar"]')).not.toBeNull();
       expect(container.querySelector('[data-slot="copy-fix-prompt"]')).toBeNull();
       expect(container.querySelector('[data-slot="pr-author"]')).toBeNull();
     });
@@ -373,16 +375,16 @@ describe("pull request detail face (static SSR)", () => {
     });
   });
 
-  test("SSR renders finding selection checkboxes and Copy Fix Prompt (N) trigger label", async () => {
+  test("SSR renders finding selection checkboxes unchecked and a Copy Fix Prompt trigger", async () => {
     await withMarkup(face(), (container) => {
       const boxes = [...container.querySelectorAll<HTMLInputElement>('[data-slot="finding-select"]')];
       expect(boxes).toHaveLength(FINDINGS.length);
-      expect(boxes.map((box) => box.checked)).toEqual(FINDINGS.map(() => true));
+      expect(boxes.map((box) => box.checked)).toEqual(FINDINGS.map(() => false));
       for (let i = 0; i < FINDINGS.length; i += 1) {
         expect(boxes[i]!.getAttribute("aria-label")).toContain(FINDINGS[i]!.title);
       }
       const trigger = container.querySelector<HTMLButtonElement>('[data-slot="copy-fix-prompt"]')!;
-      expect(trigger.textContent).toContain(`Copy Fix Prompt (${FINDINGS.length})`);
+      expect(trigger.textContent).toContain(t("en", "pullRequests.fixPrompt.label"));
     });
   });
 
@@ -532,7 +534,7 @@ describe("pull request detail face (static SSR)", () => {
     const read = async (markup: string) =>
       withMarkup(markup, (container) => ({
         hero: container
-          .querySelector('[data-slot="verdict-summary"] [data-slot="status-badge"]')
+          .querySelector('[data-slot="decision-brief"] [data-slot="status-badge"]')
           ?.getAttribute("data-tone"),
         badge: container
           .querySelector('[role="tabpanel"] [data-slot="status-badge"]')
@@ -848,7 +850,7 @@ describe("pull request detail face (static SSR)", () => {
       { verdict: "", reviewed_at: "2026-11-01 08:00:00" },
     );
     const read = await withMarkup(empty, (container) => ({
-      summaryText: container.querySelector('[data-slot="verdict-summary"]')?.textContent ?? "",
+      summaryText: container.querySelector('[data-slot="decision-brief"]')?.textContent ?? "",
       badges: container.querySelectorAll('[role="tabpanel"] [data-slot="status-badge"]').length,
       head: reviewHead(container, 1),
       meta: container.querySelector('[data-slot="review-meta"]')?.textContent ?? "",
@@ -1582,7 +1584,7 @@ describe("pull request detail face (static SSR)", () => {
     expect(zh).toContain("细微提示");
   });
 
-  test("renders resolved findings defensively with Resolved in R{round} pill and disabled unchecked checkbox", async () => {
+  test("renders resolved findings in a collapsed group with no checkbox and the findings legend", async () => {
     const items = [
       {
         ...FINDINGS[0]!,
@@ -1600,25 +1602,24 @@ describe("pull request detail face (static SSR)", () => {
       expect(resolvedCards[0]!.querySelector('[data-slot="finding-severity"]')?.textContent).toBe(
         "Resolved in R2",
       );
-      const boxes = resolvedCards.map(
-        (card) => card.querySelector<HTMLInputElement>('[data-slot="finding-select"]')!,
-      );
-      expect(boxes.map((box) => [box.checked, box.disabled])).toEqual([
-        [false, true],
-        [false, true],
-      ]);
+      for (const card of resolvedCards) {
+        expect(card.querySelector('input[type="checkbox"]')).toBeNull();
+      }
+      const resolvedGroup = container.querySelector('details[data-slot="resolved-findings"]');
+      expect(resolvedGroup).not.toBeNull();
+      expect(resolvedGroup!.hasAttribute("open")).toBe(false);
       expect(resolvedCards[0]!.textContent).toContain("Verified atomic claim in R2.");
-      // Toolbar M / K counts only selectable open findings (K = 1 open nit).
+      // Toolbar legend separates open, fixable (must/should) and resolved page counts.
       expect(container.querySelector('[data-slot="findings-selection-bar"]')?.textContent).toContain(
-        t("en", "pullRequests.selectedRatio", { selected: 1, total: 1 }),
+        t("en", "pullRequests.findingsLegend", { unresolved: 1, selectable: 0, resolved: 2 }),
       );
     });
   });
 
-  test("the reading order runs header, score gate, toolbar, then record list without an aside", async () => {
+  test("the reading order runs header, DecisionBrief, toolbar, then record list without an aside", async () => {
     const layout = await withMarkup(face(), (container) => {
       const header = container.querySelector("header");
-      const scoreRegion = container.querySelector('[data-slot="score-gate-region"]');
+      const brief = container.querySelector('[data-slot="decision-brief"]');
       const toolbar = container.querySelector('[data-slot="record-toolbar"]');
       const tabsList = container.querySelector(`[aria-label="${t("en", "pullRequests.recordsLabel")}"]`);
       const recordMain = container.querySelector('[data-slot="record-main"]');
@@ -1630,8 +1631,8 @@ describe("pull request detail face (static SSR)", () => {
         recordMainExists: recordMain !== null,
         recordListExists: recordList !== null,
         inDocumentOrder:
-          follows(header, scoreRegion) &&
-          follows(scoreRegion, toolbar) &&
+          follows(header, brief) &&
+          follows(brief, toolbar) &&
           follows(toolbar, recordList) &&
           follows(tabsList, recordList),
         noAside: container.querySelector("aside") === null,

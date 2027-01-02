@@ -867,8 +867,8 @@ export function scenarioDomReady(config: DashboardUxV2Config): boolean {
       if (!launchV1Extras.drawer) {
         if (doc.querySelectorAll('[data-slot="finding-select"]').length < 2) return false;
         return launchV1Extras.score === null
-          ? doc.querySelector('[data-slot="verdict-summary"]') !== null
-          : doc.querySelector('[data-slot="score-gate-value"]')?.textContent?.trim() === String(launchV1Extras.score);
+          ? doc.querySelector('[data-slot="decision-brief"]') !== null
+          : (doc.querySelector('[data-slot="score-gate-value"]')?.textContent ?? "").includes(String(launchV1Extras.score));
       }
       const textarea = doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
       return (

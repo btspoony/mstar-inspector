@@ -439,20 +439,23 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                 if (group === "pr-detail-score-94" || group === "pr-detail-score-54") {
                   const expectedScore = group === "pr-detail-score-94" ? "94" : "54";
                   const bar = doc.querySelector('[data-slot="score-gate-bar"]');
-                  const value = doc.querySelector('[data-slot="score-gate-value"]')?.textContent?.trim();
-                  const track = doc.querySelector('[data-slot="score-gate-track"]');
-                  if (!bar || value !== expectedScore || track?.getAttribute("aria-valuenow") !== expectedScore) {
+                  const value = doc.querySelector('[data-slot="score-gate-value"]')?.textContent?.trim() ?? "";
+                  if (doc.querySelector('[data-slot="decision-brief"]') === null) {
+                    problems.push("missing decision-brief");
+                  }
+                  if (!bar || !value.includes(expectedScore)) {
                     problems.push(`score gate mismatch: value=${value}`);
                   }
                   if (doc.querySelector('[data-slot="fix-prompt-drawer"]') !== null) {
                     problems.push("unexpected fix prompt drawer open");
                   }
                 } else if (group === "pr-detail-no-score") {
-                  if (doc.querySelector('[data-slot="verdict-summary"]') === null) {
-                    problems.push("missing verdict-summary strip");
+                  if (doc.querySelector('[data-slot="decision-brief"]') === null) {
+                    problems.push("missing decision-brief");
                   }
-                  if (doc.querySelector('[data-slot="score-gate-bar"]') !== null) {
-                    problems.push("unexpected score-gate-bar on scoreless detail");
+                  const inlineValue = doc.querySelector('[data-slot="score-gate-value"]')?.textContent?.trim() ?? "";
+                  if (!inlineValue.includes("—")) {
+                    problems.push(`scoreless detail missing inline em-dash score: value=${inlineValue}`);
                   }
                 } else if (group === "pr-detail-rerun" || group === "pr-detail-scored") {
                   const banner = doc.querySelector('[data-slot="rerun-confirmation-banner"]');
@@ -464,9 +467,12 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                     problems.push("window.location lost ?rerun=1");
                   }
                   const scoreBar = doc.querySelector('[data-slot="score-gate-bar"]');
-                  const scoreValue = doc.querySelector('[data-slot="score-gate-value"]')?.textContent?.trim();
+                  const scoreValue = doc.querySelector('[data-slot="score-gate-value"]')?.textContent?.trim() ?? "";
                   const expectedScore = group === "pr-detail-scored" ? "72" : "94";
-                  if (scoreBar === null || scoreValue !== expectedScore) {
+                  if (doc.querySelector('[data-slot="decision-brief"]') === null) {
+                    problems.push("missing decision-brief");
+                  }
+                  if (scoreBar === null || !scoreValue.includes(expectedScore)) {
                     problems.push(`ScoreGateBar missing or wrong score alongside rerun banner: ${scoreValue}`);
                   }
                 } else if (group.startsWith("insights-")) {

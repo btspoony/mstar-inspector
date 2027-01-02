@@ -158,9 +158,7 @@ describe("PR detail Copy Fix Prompt action", () => {
       expect(button).not.toBeNull();
       expect(button?.getAttribute("aria-label")).toBe(t("en", "pullRequests.fixPrompt.label"));
       expect(button?.textContent).toContain(t("en", "pullRequests.fixPrompt.label"));
-      expect(button?.textContent?.trim()).toBe(
-        t("en", "pullRequests.fixPrompt.labelWithCount", { count: FINDINGS.length }),
-      );
+      expect(button?.textContent?.trim()).toBe(t("en", "pullRequests.fixPrompt.label"));
 
       await press(win, button);
       await flush();
@@ -259,7 +257,7 @@ describe("PR detail Copy Fix Prompt action", () => {
         configurable: true,
         value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
       });
-      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (60)");
+      expect(copyButton(container)?.textContent?.trim()).toBe(t("en", "pullRequests.fixPrompt.label"));
       const doc = await openDrawer(win, container);
       expect(written).toHaveLength(0);
       await press(win, drawerCopyButton(doc));
@@ -324,25 +322,22 @@ describe("PR detail Copy Fix Prompt action", () => {
       expect(copyButton(container)).not.toBeNull();
       expect(records.findings.severity).toBe("nit");
       expect(records.findings.page?.total).toBe(5);
-      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (20)");
+      expect(copyButton(container)?.textContent?.trim()).toBe(t("en", "pullRequests.fixPrompt.label"));
       const checkbox = container.querySelector<HTMLInputElement>('[data-slot="finding-select"]');
-      expect(checkbox?.checked).toBe(true);
+      expect(checkbox?.checked).toBe(false);
       await act(async () => {
         checkbox!.click();
       });
       await flush();
-      expect(checkbox?.checked).toBe(false);
-      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (19)");
+      expect(checkbox?.checked).toBe(true);
 
       const doc = await openDrawer(win, container);
       expect(doc.querySelector<HTMLElement>('[data-slot="fix-prompt-empty"]')).toBeNull();
       const textarea = doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
-      expect(textarea?.value ?? "").not.toContain("Filtered page nit");
-      expect(textarea?.value ?? "").toContain("Other nit");
+      expect(textarea?.value ?? "").toContain("Filtered page nit");
       expect(textarea?.value ?? "").toContain("[nit]");
-      expect(textarea?.value ?? "").toContain("Hidden must fix");
-      expect(textarea?.value ?? "").toContain("Hidden should fix");
-      expect(textarea?.value ?? "").toContain("Hidden may fix");
+      expect(textarea?.value ?? "").not.toContain("Other nit");
+      expect(textarea?.value ?? "").not.toContain("Hidden must fix");
       await press(win, drawerCopyButton(doc));
       await flush();
 
@@ -350,8 +345,8 @@ describe("PR detail Copy Fix Prompt action", () => {
       expect(requests[0]?.searchParams.has("severity")).toBe(false);
       expect(written).toHaveLength(1);
       expect(written[0]).toBe(textarea?.value ?? "");
-      expect(written[0]).not.toContain("Filtered page nit");
-      expect(written[0]).toContain("Hidden must fix");
+      expect(written[0]).toContain("Filtered page nit");
+      expect(written[0]).not.toContain("Hidden must fix");
       expect(feedbackNode(doc)?.getAttribute("data-outcome")).toBe("copied");
     } finally {
       await unmount();

@@ -564,6 +564,16 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
         'const css = `:root { --retired-900: url(https://example.test) var(--retired-900); }`;',
       ),
     ).toEqual(["retired-900"]);
+    expect(
+      moduleNames(
+        'const style = { "--dc": 2, gridTemplateColumns: "repeat(var(--dc), minmax(0, 1fr))" };',
+      ),
+    ).toEqual([]);
+    expect(
+      moduleNames(
+        'const style = { "--dc": 2, gridTemplateColumns: "repeat(var(--gone), minmax(0, 1fr))" };',
+      ),
+    ).toEqual(["gone"]);
   });
 
   test("an unreadable consumer is a reported failure, never a thrown run", () => {

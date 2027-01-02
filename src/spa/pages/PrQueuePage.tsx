@@ -219,20 +219,26 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
     );
   }
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-6 mobile:gap-0 mobile:[&_[data-slot=page-header]]:hidden">
       {search.pr === "" ? (
-        <PageHeader
-          title={t(locale, "pullRequests.queueTitle")}
-          description={
-            summary === null
-              ? workspaceName
-              : t(locale, "pullRequests.queueSubtitle", {
-                  workspace: workspaceName,
-                  count: summary.visible,
-                  live: summary.live,
-                })
-          }
-        />
+        <>
+          <PageHeader
+            title={t(locale, "pullRequests.queueTitle")}
+            description={
+              summary === null
+                ? workspaceName
+                : t(locale, "pullRequests.queueSubtitle", {
+                    workspace: workspaceName,
+                    count: summary.visible,
+                    live: summary.live,
+                  })
+            }
+          />
+          {/* sr-only does not reset display: mobile:block keeps the mobile heading in the a11y tree. */}
+          <h1 className="hidden mobile:block mobile:sr-only">
+            {t(locale, "pullRequests.queueTitle")}
+          </h1>
+        </>
       ) : null}
       <AppPullRequestsTab
         locale={locale}
@@ -242,6 +248,7 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
         deploymentMode={boot.deploymentMode}
         planId={membership?.planId ?? null}
         canManage={canManage}
+        viewScope={workspaceRef ?? undefined}
       />
     </div>
   );
