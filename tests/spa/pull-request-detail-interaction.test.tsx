@@ -708,6 +708,163 @@ describe("pull request detail (mounted)", () => {
     }
   });
 
+  test("convergence keeps every row when two findings share a payload finding_id", async () => {
+    const corpus: PullRequestFinding[] = [
+      {
+        finding_id: "dup-1",
+        severity: "must-fix",
+        title: "Duplicate alpha",
+        file_path: "",
+        line: null,
+        body: "",
+        review_round: 1,
+      },
+      {
+        finding_id: "dup-1",
+        severity: "must-fix",
+        title: "Duplicate beta",
+        file_path: "",
+        line: null,
+        body: "",
+        review_round: 1,
+      },
+      ...Array.from({ length: 10 }, (_, index) => ({
+        finding_id: `nit-${index}`,
+        severity: "nit",
+        title: `Nit ${index}`,
+        file_path: "",
+        line: null,
+        body: "",
+        review_round: null,
+      })),
+    ];
+    const { container, unmount } = await mountDetailView(scene({ findings: page(corpus) }));
+    try {
+      const matrix = container.querySelector('[data-slot="round-convergence-matrix"]');
+      expect(matrix).not.toBeNull();
+      const text = matrix!.textContent ?? "";
+      expect(text).toContain("Duplicate alpha");
+      expect(text).toContain("Duplicate beta");
+      expect(text).toContain(t("en", "pullRequests.convergenceResolved", { resolved: 0, total: 2 }));
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("convergence keeps paging when a page yields fewer than fifty parsed rows", async () => {
+    const wireFinding = (id: string, title: string, severity = "must-fix") => ({
+      finding_id: id,
+      severity,
+      title,
+      file_path: "",
+      line: null,
+      body: "",
+      review_round: 1,
+    });
+    const chunk = (pageIndex: number, anchor?: string) => [
+      ...(anchor === undefined ? [] : [wireFinding(`anchor-${pageIndex}`, anchor)]),
+      ...Array.from({ length: anchor === undefined ? 40 : 39 }, (_, index) =>
+        wireFinding(`p${pageIndex}-${index}`, `Page ${pageIndex} row ${index}`, "nit"),
+      ),
+    ];
+    const sceneValue = scene({ findings: page([], 120) }, {}, undefined, 2);
+    const base = detailFetch(() => sceneValue);
+    const convergenceOffsets: number[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/findings") && url.searchParams.get("limit") === "50") {
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        convergenceOffsets.push(offset);
+        const items =
+          offset === 0
+            ? chunk(0)
+            : offset === 50
+              ? chunk(1, "Second page anchor")
+              : chunk(2, "Third page anchor");
+        return jsonResponse({ items, total: 120, limit: 50 });
+      }
+      return base.fetch(input, init);
+    }) as unknown as typeof fetch;
+    const { container, unmount } = await mountDetailView(sceneValue, undefined, { fetch: fetchImpl });
+    try {
+      expect(convergenceOffsets).toEqual([0, 50, 100]);
+      const matrix = container.querySelector('[data-slot="round-convergence-matrix"]');
+      expect(matrix).not.toBeNull();
+      expect(matrix!.textContent ?? "").toContain("Second page anchor");
+      expect(matrix!.textContent ?? "").toContain("Third page anchor");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("a failed convergence fetch shows the unavailable notice and retry re-fetches", async () => {
+    const corpus: PullRequestFinding[] = Array.from({ length: 12 }, (_, index) => ({
+      finding_id: `c-${index}`,
+      severity: "must-fix",
+      title: `Failure corpus ${index}`,
+      file_path: "",
+      line: null,
+      body: "",
+      review_round: 1,
+    }));
+    const sceneValue = scene({ findings: page(corpus) });
+    const base = detailFetch(() => sceneValue);
+    let failConvergence = true;
+    let convergenceRequests = 0;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/findings") && url.searchParams.get("limit") === "50") {
+        convergenceRequests += 1;
+        if (failConvergence) return jsonResponse({ error: "boom" }, 500);
+      }
+      return base.fetch(input, init);
+    }) as unknown as typeof fetch;
+    const { container, win, unmount } = await mountDetailView(sceneValue, undefined, { fetch: fetchImpl });
+    try {
+      expect(convergenceRequests).toBe(1);
+      expect(container.querySelector('[data-slot="round-convergence-matrix"]')).toBeNull();
+      const notice = container.querySelector('[data-slot="convergence-unavailable"]');
+      expect(notice).not.toBeNull();
+      expect(notice!.textContent ?? "").toContain(t("en", "common.loadFailed"));
+
+      failConvergence = false;
+      await press(win, notice!.querySelector('[data-slot="convergence-retry"]'));
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(convergenceRequests).toBe(2);
+      expect(container.querySelector('[data-slot="convergence-unavailable"]')).toBeNull();
+      const matrix = container.querySelector('[data-slot="round-convergence-matrix"]');
+      expect(matrix).not.toBeNull();
+      expect(matrix!.textContent ?? "").toContain("Failure corpus 11");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("convergence skips a zero-finding PR and reuses a complete unfiltered first page", async () => {
+    const zero = scene({ findings: page([]), reviews: page(REVIEWS), failures: page([]) });
+    const zeroMounted = await mountDetailView(zero);
+    try {
+      expect(zeroMounted.fetches.filter((url) => url.includes("/findings?"))).toHaveLength(0);
+      expect(zeroMounted.container.querySelector('[data-slot="round-convergence-matrix"]')).toBeNull();
+      expect(zeroMounted.container.querySelector('[data-slot="convergence-unavailable"]')).toBeNull();
+    } finally {
+      await zeroMounted.unmount();
+    }
+
+    const complete = await mountDetailView(scene());
+    try {
+      const findingsReads = complete.fetches.filter((url) => url.includes("/findings?"));
+      expect(findingsReads).toHaveLength(1);
+      expect(findingsReads[0]).toContain("limit=10");
+      expect(findingsReads.some((url) => url.includes("limit=50"))).toBe(false);
+      const matrix = complete.container.querySelector('[data-slot="round-convergence-matrix"]');
+      expect(matrix).not.toBeNull();
+      expect(matrix!.textContent ?? "").toContain("Use a parameterized query");
+    } finally {
+      await complete.unmount();
+    }
+  });
+
   test("two findings sharing a payload id fold independently", async () => {
     const duplicated: PullRequestFinding[] = [
       {

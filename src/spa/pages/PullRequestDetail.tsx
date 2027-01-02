@@ -89,6 +89,11 @@ export type DetailRead =
   | { pr: string; kind: "ok"; data: PullRequestDetail }
   | { pr: string; kind: "error" }
   | { pr: string; kind: "loading" };
+/** The convergence matrix's own unfiltered findings read, kept apart from the findings tab. */
+export type ConvergenceFindingsState = {
+  status: "loading" | "ready" | "error";
+  items: readonly PullRequestFinding[];
+};
 /** The read for the active pr — null when the stamp mismatches or nothing was read. */
 export function currentDetailRead(read: DetailRead | null, pr: string): DetailRead | null {
   return read !== null && read.pr === pr ? read : null;
@@ -116,6 +121,8 @@ function formatInstant(ms: number): string {
   return new Date(ms).toISOString().slice(0, 19).replace("T", " ");
 }
 const RECORD_PAGE_SIZE = 10;
+const CONVERGENCE_PAGE_SIZE = 50;
+const CONVERGENCE_MAX_PAGES = 20;
 const SEVERITY_ALL = "all";
 type SectionStatus = "idle" | "loading" | "ok" | "error";
 /** One section's read state: the requested window, the filter, the failures
@@ -590,36 +597,86 @@ export function PullRequestDetail({
   });
   // The convergence matrix needs the whole PR family: every page, no severity
   // filter, resolved rows included. Kept apart from the paginated findings tab.
-  const [convergenceFindings, setConvergenceFindings] = useState<readonly PullRequestFinding[]>([]);
+  const detailFindingsCount =
+    current !== null && current.kind === "ok" ? current.data.counts.findings : null;
+  const [convergence, setConvergence] = useState<ConvergenceFindingsState>({
+    status: "loading",
+    items: [],
+  });
+  const [convergenceRetry, setConvergenceRetry] = useState(0);
+  const convergenceIdentityRef = useRef(`${scopeKey}\u0000${prKey}`);
   useEffect(() => {
+    const identity = `${scopeKey}\u0000${prKey}`;
+    const identityChanged = convergenceIdentityRef.current !== identity;
+    convergenceIdentityRef.current = identity;
+    if (identityChanged) setConvergence({ status: "loading", items: [] });
+    if (!identityChanged && convergence.status !== "loading") return;
+    const page = findings.page;
+    const unfilteredFirst =
+      findings.status === "ok" && page !== null && findings.severity === "" && findings.offset === 0
+        ? page
+        : null;
+    if (detailFindingsCount === 0) {
+      setConvergence({ status: "ready", items: [] });
+      return;
+    }
+    if (unfilteredFirst !== null && unfilteredFirst.total <= unfilteredFirst.items.length) {
+      setConvergence({ status: "ready", items: unfilteredFirst.items });
+      return;
+    }
+    if (detailFindingsCount === null && unfilteredFirst === null) return;
+    if (unfilteredFirst === null && (findings.status === "idle" || findings.status === "loading")) {
+      return;
+    }
     let cancelled = false;
-    setConvergenceFindings([]);
     const run = async (): Promise<void> => {
-      const byKey = new Map<string, PullRequestFinding>();
+      const items: PullRequestFinding[] = [];
       let offset = 0;
-      for (let pagesRead = 0; pagesRead < 20; pagesRead += 1) {
-        let page: RecordPage<PullRequestFinding> | null;
+      for (let pagesRead = 0; pagesRead < CONVERGENCE_MAX_PAGES; pagesRead += 1) {
+        let pageResult: RecordPage<PullRequestFinding> | null;
         try {
           const url = scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", {
             offset,
-            limit: 50,
+            limit: CONVERGENCE_PAGE_SIZE,
           });
-          page = parseRecordPage("findings", await fetchJson(`${url}&include_resolved=1`));
+          pageResult = parseRecordPage("findings", await fetchJson(`${url}&include_resolved=1`));
         } catch {
+          if (!cancelled) setConvergence({ status: "error", items: [] });
           return;
         }
-        if (cancelled || page === null) return;
-        for (const finding of page.items) byKey.set(findingSelectKey(finding), finding);
-        offset += 50;
-        if (page.items.length < 50 || offset >= page.total) break;
+        if (cancelled) return;
+        if (pageResult === null) {
+          setConvergence({ status: "error", items: [] });
+          return;
+        }
+        items.push(...pageResult.items);
+        offset += CONVERGENCE_PAGE_SIZE;
+        if (offset >= pageResult.total) break;
       }
-      if (!cancelled && byKey.size > 0) setConvergenceFindings([...byKey.values()]);
+      if (!cancelled) setConvergence({ status: "ready", items });
     };
     void run();
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, prKey, owner, repo, number]);
+  }, [
+    scopeKey,
+    prKey,
+    owner,
+    repo,
+    number,
+    convergence.status,
+    convergenceRetry,
+    detailFindingsCount,
+    findings.status,
+    findings.page,
+    findings.severity,
+    findings.offset,
+  ]);
+  const retryConvergence = (): void => {
+    setConvergence({ status: "loading", items: [] });
+    setConvergenceRetry((value) => value + 1);
+  };
   const [reviews, loadReviews, ensureReviews] = useRecordSection("reviews", (page) =>
     scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "reviews", page),
   );
@@ -1012,7 +1069,8 @@ export function PullRequestDetail({
             detail={current.data}
             scope={scope}
             records={records}
-            convergenceFindings={convergenceFindings}
+            convergenceFindings={convergence}
+            onRetryConvergence={retryConvergence}
             onEnsureSection={ensureSection}
             onLoadPage={loadPage}
             deploymentMode={deploymentMode}
@@ -1112,6 +1170,7 @@ export function PullRequestDetailView({
   scope,
   records,
   convergenceFindings,
+  onRetryConvergence,
   onEnsureSection,
   onLoadPage,
   deploymentMode,
@@ -1130,7 +1189,8 @@ export function PullRequestDetailView({
   detail: PullRequestDetail;
   scope?: ReadScope;
   records: RecordSections;
-  convergenceFindings?: readonly PullRequestFinding[];
+  convergenceFindings?: ConvergenceFindingsState;
+  onRetryConvergence?: () => void;
   onEnsureSection: (section: RecordSection) => void;
   onLoadPage: (section: RecordSection, page: Partial<PageRequest>) => void;
   deploymentMode?: SpaBoot["deploymentMode"];
@@ -1492,16 +1552,49 @@ export function PullRequestDetailView({
           actionSlot={actionSlot}
           onCopyFixPrompt={openFixPrompt}
         />
-        <RoundConvergenceMatrix
-          locale={locale}
-          reviews={reviewsPage?.items ?? []}
-          findings={
-            convergenceFindings !== undefined && convergenceFindings.length > 0
-              ? convergenceFindings
-              : (findingsItems ?? [])
-          }
-          latestRound={latestReview?.round}
-        />
+        {convergenceFindings === undefined ? (
+          <RoundConvergenceMatrix
+            locale={locale}
+            reviews={reviewsPage?.items ?? []}
+            findings={findingsItems ?? []}
+            latestRound={latestReview?.round}
+          />
+        ) : convergenceFindings.status === "ready" ? (
+          <RoundConvergenceMatrix
+            locale={locale}
+            reviews={reviewsPage?.items ?? []}
+            findings={convergenceFindings.items}
+            latestRound={latestReview?.round}
+          />
+        ) : convergenceFindings.status === "error" ? (
+          <section
+            data-slot="convergence-unavailable"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) px-3.5 py-2.5 text-xs text-(--text-muted)"
+          >
+            <span>
+              {t(locale, "pullRequests.convergenceTitle")}: {t(locale, "common.loadFailed")}
+            </span>
+            {onRetryConvergence === undefined ? null : (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-slot="convergence-retry"
+                onClick={onRetryConvergence}
+              >
+                {t(locale, "common.retry")}
+              </Button>
+            )}
+          </section>
+        ) : (
+          <div data-slot="convergence-loading" role="status" className="flex flex-col gap-2">
+            <span className="sr-only">{t(locale, "common.loading")}</span>
+            <div aria-hidden="true" className="flex flex-col gap-2">
+              <Skeleton className="h-5 w-40" />
+              <Skeleton className="h-16 w-full rounded-md" />
+            </div>
+          </div>
+        )}
         <ScoreEvidenceStrip
           locale={locale}
           review={latestReview}
