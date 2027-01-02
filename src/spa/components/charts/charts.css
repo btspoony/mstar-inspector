@@ -48,6 +48,32 @@
 .chart-swatch-5 { background-color: var(--chart-5); }
 .chart-swatch-6 { background-color: var(--chart-6); }
 
+.chart-stroke-1 { stroke: var(--chart-1); }
+.chart-stroke-2 { stroke: var(--chart-2); }
+.chart-stroke-3 { stroke: var(--chart-3); }
+.chart-stroke-4 { stroke: var(--chart-4); }
+.chart-stroke-5 { stroke: var(--chart-5); }
+.chart-stroke-6 { stroke: var(--chart-6); }
+
+/*
+ * Recharts puts the series className on the line <g> and stamps its own
+ * stroke presentation attribute on the curve and dot nodes. Match those
+ * descendants directly so the token stroke wins over the attribute.
+ */
+.chart-frame .chart-stroke-1 .recharts-line-curve,
+.chart-frame .chart-stroke-1 .recharts-line-dot { stroke: var(--chart-1); }
+.chart-frame .chart-stroke-2 .recharts-line-curve,
+.chart-frame .chart-stroke-2 .recharts-line-dot { stroke: var(--chart-2); }
+.chart-frame .chart-stroke-3 .recharts-line-curve,
+.chart-frame .chart-stroke-3 .recharts-line-dot { stroke: var(--chart-3); }
+.chart-frame .chart-stroke-4 .recharts-line-curve,
+.chart-frame .chart-stroke-4 .recharts-line-dot { stroke: var(--chart-4); }
+.chart-frame .chart-stroke-5 .recharts-line-curve,
+.chart-frame .chart-stroke-5 .recharts-line-dot { stroke: var(--chart-5); }
+.chart-frame .chart-stroke-6 .recharts-line-curve,
+.chart-frame .chart-stroke-6 .recharts-line-dot { stroke: var(--chart-6); }
+.chart-frame .recharts-line-dot { fill: var(--surface-card); }
+
 /*
  * Axis chrome on tokens: hairline strokes and tick text replace the
  * recharts presentation-attribute defaults. Tick numerals render tabular

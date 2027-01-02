@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { t } from "../../i18n";
 import type { SpaBoot } from "../boot";
-import { PageHeader } from "../components/PageHeader";
 import {
   appDetailSearchQuery,
   parseAppDetailSearch,
@@ -31,14 +30,13 @@ export function InsightsPage({ boot }: { boot: SpaBoot }) {
   }
 
   return (
-    <div className="flex flex-col gap-4">
-      <PageHeader title={t(locale, "nav.insights")} description={t(locale, "nav.insightsSubtitle")} />
-      <AppInsightsTab
-        locale={locale}
-        scope={{ kind: "workspace" }}
-        search={search}
-        onSearch={onSearch}
-      />
-    </div>
+    <AppInsightsTab
+      locale={locale}
+      scope={{ kind: "workspace" }}
+      search={search}
+      onSearch={onSearch}
+      title={t(locale, "nav.insights")}
+      subtitle={t(locale, "nav.insightsSubtitle")}
+    />
   );
 }

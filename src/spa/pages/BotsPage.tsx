@@ -212,7 +212,7 @@ function BotsSections({
                         <a
                           href={`${base}/settings?tab=plan-usage`}
                           onClick={(event) => spaClick(`${base}/settings?tab=plan-usage`, event)}
-                          className="text-sm font-medium text-(--focus-ring) hover:underline"
+                          className="text-sm font-medium text-(--focus-ring) hover:underline mobile:inline-flex mobile:items-center mobile:min-h-11"
                         >
                           {t(locale, "bots.sharedFree.upgradeAction")}
                         </a>
@@ -311,8 +311,8 @@ function botColumns(
             <a
               className={
                 bot.archived
-                  ? "text-sm font-semibold text-muted-foreground no-underline hover:underline"
-                  : "text-sm font-semibold text-foreground no-underline hover:underline"
+                  ? "text-sm font-semibold text-muted-foreground no-underline hover:underline mobile:inline-flex mobile:items-center mobile:min-h-11"
+                  : "text-sm font-semibold text-foreground no-underline hover:underline mobile:inline-flex mobile:items-center mobile:min-h-11"
               }
               href={hrefOf(bot.id)}
               onClick={(event) => spaClick(hrefOf(bot.id), event)}
@@ -498,7 +498,7 @@ export function CreateBotDialog({
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>
-        <Button size="sm"  disabled={disabled}>
+        <Button size="sm" className="orbit-capsule mobile:min-h-11" disabled={disabled}>
           {t(locale, "bots.create.open")}
         </Button>
       </DialogTrigger>

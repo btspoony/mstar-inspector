@@ -196,7 +196,7 @@ export function WorkspaceDeleteCard({
           </div>
           <DialogFooter>
             <DialogClose asChild>
-              <Button variant="outline" disabled={busy}>
+              <Button variant="outline" className="orbit-capsule mobile:min-h-11" disabled={busy}>
                 {t(locale, "common.cancel")}
               </Button>
             </DialogClose>

@@ -5,6 +5,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
 import { SectionCard } from "../../src/spa/components/SectionCard";
+import { SettingsRow } from "../../src/spa/components/SettingsRow";
 import { PageNotice, type OpNotice } from "../../src/spa/pages/PageNotice";
 import { AppDetailView } from "../../src/spa/pages/AppDetailPage";
 import type { BotSettingsPayload, SettingsManagePayload, ProviderManagementPayload } from "../../src/spa/pages/data";
@@ -447,9 +448,47 @@ describe("the bot page carries the moved sections", () => {
     expect(markup).toContain("omp");
   });
 
+  test("rendered config controls carry orbit-capsule and a 44px mobile touch target", () => {
+    const markup = renderToStaticMarkup(
+      createElement(BotSettingsView, {
+        locale: "en",
+        base: "/dashboard/acme",
+        payload: botPayload(),
+        groups: [],
+        notice: null,
+        onReload: async () => true,
+      }),
+    );
+    const controls = markup.match(/<(?:button|a)[^>]*class="[^"]*orbit-capsule[^"]*"[^>]*>/g) ?? [];
+    expect(controls.length).toBeGreaterThan(0);
+    for (const control of controls) {
+      expect(control).toMatch(/mobile:min-(?:h|w)-11/);
+    }
+  });
+
   // The retired "shared bot's page renders the same sections read-only" case:
   // the consumer FACE (read-only notice and none of the owner's machinery) is
   // proven in bot-detail-faces.test.tsx, and this view's non-manager sandbox
   // branch in runtime-harness-card.test.tsx. BotSettingsView carries no
   // read-only or scope copy of its own, so the case had no observable left.
+});
+
+describe("config surface orbit-notch controls (rendered)", () => {
+  test("SettingsRow renders the orbit-capsule Edit action with a 44px mobile target", () => {
+    const markup = renderToStaticMarkup(
+      createElement(SettingsRow, {
+        locale: "en",
+        id: "demo-row",
+        title: "Row title",
+        description: "Row description",
+        value: "row value",
+        onSave: async () => ({ ok: true, message: "" }),
+      }),
+    );
+    const edit = /<button[^>]*data-slot="settings-row-edit"[^>]*>/.exec(markup)?.[0] ?? "";
+    expect(edit).not.toBe("");
+    expect(edit).toContain("orbit-capsule");
+    expect(edit).toContain("mobile:min-h-11");
+    expect(edit).toContain("mobile:min-w-11");
+  });
 });

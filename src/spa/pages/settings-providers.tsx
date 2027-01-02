@@ -284,6 +284,7 @@ function ProviderGroupCard({
                 type="button"
                 variant="outline"
                 size="sm"
+                className="mobile:min-h-11"
                 data-slot="providers-manage"
                 aria-expanded={keysOpen}
                 aria-controls={keysId}

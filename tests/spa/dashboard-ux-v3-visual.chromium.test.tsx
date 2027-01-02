@@ -217,10 +217,22 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                         '[data-slot="metric"], [data-slot="insights-kpi"], [data-slot="insights-quality-kpi"], [data-slot="token-usage-kpi"]',
                       ),
                     );
-                    const computedMetricCentered =
+                    const computedMetricAligned =
                       metricCells.length > 0 &&
                       metricCells.every((cell) => {
                         const style = getComputedStyle(cell);
+                        const insightsKpi =
+                          cell.matches('[data-slot="insights-kpi"]') ||
+                          cell.matches('[data-slot="insights-quality-kpi"]') ||
+                          cell.matches('[data-slot="token-usage-kpi"]');
+                        if (insightsKpi) {
+                          return (
+                            (style.textAlign === "start" || style.textAlign === "left") &&
+                            (style.alignItems === "flex-start" ||
+                              style.alignItems === "start" ||
+                              style.alignItems === "flow-start")
+                          );
+                        }
                         return style.textAlign === "center" && style.alignItems === "center";
                       });
 
@@ -387,7 +399,7 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
 
                     return {
                       measure,
-                      computedMetricCentered,
+                      computedMetricAligned,
                       minTokenContrast,
                       minRenderedTextContrast,
                       surfaceCardComputedBoxes,
@@ -436,13 +448,13 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   }
                 } else if (
                   measure.metricCellCount === wantMetrics &&
-                  measure.metricCentered &&
-                  result.computedMetricCentered
+                  measure.metricAligned &&
+                  result.computedMetricAligned
                 ) {
                   summary.centeredMetricCells += 1;
                 } else {
                   failures.push(
-                    `${label}: metric centering failed count=${measure.metricCellCount}/${wantMetrics} classCentered=${measure.metricCentered} computedCentered=${result.computedMetricCentered}`,
+                      `${label}: metric alignment failed count=${measure.metricCellCount}/${wantMetrics} classAligned=${measure.metricAligned} computedAligned=${result.computedMetricAligned}`,
                   );
                 }
 
@@ -453,11 +465,11 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                     measure.insightsTabCount === 3 &&
                     measure.activeInsightsSection === expectedSection &&
                     measure.urlSection === expectedUrlSection &&
-                    measure.insightsToolbarSameRow === (entry.viewport === "1440x900");
+                    measure.insightsControlsInHeaderRow === (entry.viewport === "1440x900");
                   if (toolbarOk) summary.toolbarLayoutPassCells += 1;
                   else {
                     failures.push(
-                      `${label}: insights toolbar mismatch tabs=${measure.insightsTabCount} active=${measure.activeInsightsSection} urlSection=${measure.urlSection} sameRow=${measure.insightsToolbarSameRow}`,
+                      `${label}: insights toolbar mismatch tabs=${measure.insightsTabCount} active=${measure.activeInsightsSection} urlSection=${measure.urlSection} headerRow=${measure.insightsControlsInHeaderRow}`,
                     );
                   }
                 }

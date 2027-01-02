@@ -221,6 +221,7 @@ export function BotPricingSection({
                   aria-checked={draftScope === "shared"}
                   aria-label={t(locale, "botDetail.share.switch")}
                   variant={draftScope === "shared" ? "destructive" : "secondary"}
+                  className="orbit-toggle"
                   onClick={() => setDraftScope(draftScope === "shared" ? "owned" : "shared")}
                 >
                   {t(locale, draftScope === "shared" ? "botSettings.unshareAction" : "botSettings.shareAction")}
@@ -324,7 +325,7 @@ export function BotPricingSection({
               </DialogHeader>
               <DialogFooter>
                 <DialogClose asChild>
-                  <Button variant="outline" disabled={busy}>
+                  <Button variant="outline" className="orbit-capsule mobile:min-h-11" disabled={busy}>
                     {t(locale, "common.cancel")}
                   </Button>
                 </DialogClose>
@@ -516,7 +517,7 @@ export function BotSettingsView({
               </DialogHeader>
               <DialogFooter>
                 <DialogClose asChild>
-                  <Button variant="outline" disabled={busy}>
+                  <Button variant="outline" className="orbit-capsule mobile:min-h-11" disabled={busy}>
                     {t(locale, "common.cancel")}
                   </Button>
                 </DialogClose>

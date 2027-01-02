@@ -1,8 +1,7 @@
-import { memo } from "react";
-import { Bar as RBar, BarChart as RBarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
+import { CartesianGrid, Line, LineChart as RLineChart, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
 import { CHART_FRAME_HEIGHT } from "./chartMetrics";
-import { chartClasses } from "./chartSlots";
+import { CROSSHAIR_CURSOR, chartClasses } from "./chartSlots";
 import { formatDateLabel } from "./dateLabel";
 import { stackedXAxisInterval } from "./StackedBarChart";
 import { useContainerWidth } from "./useContainerWidth";
@@ -16,21 +15,23 @@ export interface TrendPoint {
 const LEGEND_H = 24;
 const CHART_H = CHART_FRAME_HEIGHT - LEGEND_H;
 const PAD_TOP = 4;
-const PAD_R = 8;
+const PAD_R = 20;
 const AXIS_H = 20;
 const Y_AXIS_W = 28;
 
 const REVIEWS = chartClasses(5);
-const FINDINGS = chartClasses(3);
+const FINDINGS = chartClasses(1);
 
-export const TrendChart = memo(function TrendChart({
+export function TrendChart({
   points,
   seriesLabels,
   ariaLabel,
+  hideLegend = false,
 }: {
   points: TrendPoint[];
   seriesLabels: { reviews: string; findings: string };
   ariaLabel: string;
+  hideLegend?: boolean;
 }) {
   const [containerRef, width] = useContainerWidth();
 
@@ -38,7 +39,7 @@ export const TrendChart = memo(function TrendChart({
 
   return (
     <div ref={containerRef}>
-      <RBarChart
+      <RLineChart
         data={points}
         width={width}
         height={CHART_H}
@@ -46,7 +47,7 @@ export const TrendChart = memo(function TrendChart({
         className="chart-frame"
         style={{ width: "100%", height: "auto" }}
         role="img"
-        {...{ "aria-label": ariaLabel }}
+        {...{ "aria-label": ariaLabel, "data-chart": "trend" }}
         title={ariaLabel}
       >
         <CartesianGrid vertical={false} strokeDasharray="3 3" />
@@ -60,7 +61,7 @@ export const TrendChart = memo(function TrendChart({
         />
         <YAxis width={Y_AXIS_W} allowDecimals={false} axisLine={false} tickLine={false} />
         <Tooltip
-          cursor={false}
+          cursor={CROSSHAIR_CURSOR}
           labelFormatter={(week) => formatDateLabel(String(week))}
           contentStyle={{
             backgroundColor: "var(--surface-card)",
@@ -70,25 +71,39 @@ export const TrendChart = memo(function TrendChart({
           labelStyle={{ color: "var(--text-primary)", fontWeight: 500 }}
           itemStyle={{ color: "var(--text-secondary)" }}
         />
-        <RBar dataKey="reviews" name={seriesLabels.reviews} className={REVIEWS.fill} radius={[4, 4, 0, 0]} isAnimationActive={false} />
-        <RBar
-          dataKey="findings"
-          name={seriesLabels.findings}
-          className={FINDINGS.fill}
-          radius={[4, 4, 0, 0]}
+        <Line
+          type="monotone"
+          dataKey="reviews"
+          name={seriesLabels.reviews}
+          className={REVIEWS.stroke}
+          strokeWidth={2}
+          dot={{ r: 3, strokeWidth: 2 }}
+          activeDot={{ r: 4 }}
           isAnimationActive={false}
         />
-      </RBarChart>
-      <div className="chart-legend">
-        <span className="chart-legend-item">
-          <span className={`chart-legend-swatch ${REVIEWS.swatch}`} aria-hidden="true" />
-          <span className="chart-legend-label">{seriesLabels.reviews}</span>
-        </span>
-        <span className="chart-legend-item">
-          <span className={`chart-legend-swatch ${FINDINGS.swatch}`} aria-hidden="true" />
-          <span className="chart-legend-label">{seriesLabels.findings}</span>
-        </span>
-      </div>
+        <Line
+          type="monotone"
+          dataKey="findings"
+          name={seriesLabels.findings}
+          className={FINDINGS.stroke}
+          strokeWidth={2}
+          dot={{ r: 3, strokeWidth: 2 }}
+          activeDot={{ r: 4 }}
+          isAnimationActive={false}
+        />
+      </RLineChart>
+      {hideLegend ? null : (
+        <div className="chart-legend">
+          <span className="chart-legend-item">
+            <span className={`chart-legend-swatch ${REVIEWS.swatch}`} aria-hidden="true" />
+            <span className="chart-legend-label">{seriesLabels.reviews}</span>
+          </span>
+          <span className="chart-legend-item">
+            <span className={`chart-legend-swatch ${FINDINGS.swatch}`} aria-hidden="true" />
+            <span className="chart-legend-label">{seriesLabels.findings}</span>
+          </span>
+        </div>
+      )}
     </div>
   );
-});
+}

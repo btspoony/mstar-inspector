@@ -156,14 +156,25 @@ describe("QualityMetricsSection static render", () => {
       await withMarkup(html, (container) => {
         const root = container.querySelector('[data-slot="insights-quality"]');
         expect(root).not.toBeNull();
+        expect(
+          container.querySelector('[data-slot="insights-quality-categories"]')?.getAttribute("class") ?? "",
+        ).toContain("rounded-(--radius-container)");
 
         const kpis = [...container.querySelectorAll('[data-slot="insights-quality-kpi"]')];
         expect(kpis).toHaveLength(4);
         // Fallback mode (additive metrics absent): addressed_rate / dismissal_rate / closure / unverifiable.
         for (const card of kpis) {
-          expect(card.children).toHaveLength(2);
-          expect(card.className).toContain("bg-(--surface-card)");
-          expect(card.className).toContain("border-(--border-subtle)");
+          expect(card.children).toHaveLength(3);
+          expect(card.className).not.toContain("bg-(--surface-card)");
+          expect(card.className).not.toContain("rounded-(--radius-control)");
+          expect(card.querySelector(".typo-numeral-28")?.textContent?.trim()).not.toBe("");
+          const delta = card.querySelector('[data-slot="kpi-delta"]');
+          expect(delta?.textContent).toBe("+0");
+          expect(delta?.getAttribute("class") ?? "").toContain("text-(--text-muted)");
+          const deltaBaseline = card.querySelector('[data-slot="kpi-delta-baseline"]');
+          expect(deltaBaseline?.textContent).toBe(locale === "zh_CN" ? "较上一期" : "vs previous");
+          expect(deltaBaseline?.getAttribute("class") ?? "").toContain("text-(--text-muted)");
+          expect(deltaBaseline?.previousElementSibling).toBe(delta ?? undefined);
         }
         expect(kpis[0]?.textContent).toContain(t(locale, "insights.quality.addressedRate"));
         expect(kpis[0]?.textContent).toContain("60.0%");
@@ -200,10 +211,24 @@ describe("QualityMetricsSection static render", () => {
         // Right .kv card lists unverifiable_by_reason.
         expect(container.querySelectorAll('[data-slot="unverifiable-reason-row"]')).toHaveLength(3);
 
-        // Hotspot columns: file | findings | must_fix (fallback open).
+        // Hotspot columns: file | findings | must_fix (fallback open) | action.
+        const hotspotSection = container.querySelector('[data-slot="insights-quality-hotspots"]');
+        const actionLink = hotspotSection?.querySelector("tbody a[href]");
+        const actionClass = actionLink?.getAttribute("class") ?? "";
+        expect(actionClass).toContain("mobile:inline-flex");
+        expect(actionClass).toContain("mobile:items-center");
+        expect(actionClass).toContain("mobile:min-h-11");
+        expect(actionLink?.textContent).toBe(locale === "zh_CN" ? "在队列查看 →" : "View queue →");
+        expect(actionLink?.getAttribute("aria-label")).toContain(
+          locale === "zh_CN" ? "打开筛选 PR 队列" : "Open filtered PR queue",
+        );
+        const fileCode = hotspotSection?.querySelector("tbody code.font-mono");
+        expect(fileCode?.textContent).toBe("src/a.ts");
+        expect(fileCode?.closest("a")).toBeNull();
+        const actionLabel = locale === "zh_CN" ? "在队列查看 →" : "View queue →";
         expect(rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr')).toEqual([
-          ["src/a.ts", "5", "2"],
-          ["src/b.ts", "3", "0"],
+          ["src/a.ts", "5", "2", actionLabel],
+          ["src/b.ts", "3", "0", actionLabel],
         ]);
         expect(rowsOf(container, '[data-slot="insights-quality-bots"] tbody tr')).toEqual([
           ["bot-a", "4", "6", "15.00 Credits", "2.50 Credits"],
@@ -246,12 +271,13 @@ describe("QualityMetricsSection static render", () => {
       const headers = [...container.querySelectorAll('[data-slot="insights-quality-hotspots"] thead th')].map(
         (th) => th.textContent,
       );
-      expect(headers).toEqual(["仓库", "热点文件", "发现数", "必须修复"]);
+      expect(headers).toEqual(["仓库", "热点文件", "发现数", "必须修复", "操作"]);
       expect(rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr')[0]).toEqual([
         "acme/web",
         "src/a.ts",
         "5",
         "4",
+        "在队列查看 →",
       ]);
     });
   });
@@ -263,10 +289,10 @@ describe("QualityMetricsSection static render", () => {
       const cells = [...strip.querySelectorAll('[data-slot="insights-quality-kpi"]')];
       expect(cells).toHaveLength(4);
       for (const cell of cells) {
-        expect(cell.className).toContain("items-center");
-        expect(cell.className).toContain("text-center");
+        expect(cell.className).toContain("items-start");
+        expect(cell.className).toContain("text-start");
         expect(cell.className).toContain("px-(--spacing-4)");
-        for (const banned of ["items-start", "text-left", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
+        for (const banned of ["items-center", "text-center", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
           expect(cell.className).not.toContain(banned);
         }
       }
@@ -396,10 +422,10 @@ describe("AppInsightsTab quality_metrics wiring", () => {
       const cells = [...strip.querySelectorAll('[data-slot="insights-kpi"]')];
       expect(cells).toHaveLength(3);
       for (const cell of cells) {
-        expect(cell.className).toContain("items-center");
-        expect(cell.className).toContain("text-center");
+        expect(cell.className).toContain("items-start");
+        expect(cell.className).toContain("text-start");
         expect(cell.className).toContain("px-(--spacing-4)");
-        for (const banned of ["items-start", "text-left", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
+        for (const banned of ["items-center", "text-center", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
           expect(cell.className).not.toContain(banned);
         }
       }
@@ -468,6 +494,129 @@ describe("AppInsightsTab quality_metrics wiring", () => {
   });
 });
 
+describe("AppInsightsTab workspace switch isolation", () => {
+  test("a same-page workspace ref change refetches summary and quality for the new workspace", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws1/insights");
+    const realFetch = globalThis.fetch;
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes("/ws2/")) {
+        return json({
+          ...SUMMARY,
+          reviews_total: 22,
+          quality_metrics: {
+            ...METRICS,
+            addressed_rate: 0.8,
+            hotspot_files: [{ file_path: "src/ws2.ts", repo: "acme/ws2", total: 7, addressed: 4, open: 3 }],
+          },
+        });
+      }
+      return json({
+        ...SUMMARY,
+        reviews_total: 11,
+        quality_metrics: {
+          ...METRICS,
+          addressed_rate: 0.3,
+          hotspot_files: [{ file_path: "src/ws1.ts", repo: "acme/ws1", total: 5, addressed: 3, open: 2 }],
+        },
+      });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const search: AppDetailSearch = { tab: "settings", window: "30", repo: "", pr: "", section: "quality" };
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInsightsTab, {
+            locale: "en",
+            scope: { kind: "workspace" },
+            search,
+            onSearch: () => {},
+          }),
+        ),
+      );
+      await act(async () => {});
+      expect(calls.filter((url) => url.includes("/insights/summary?"))).toEqual([
+        "/dashboard/ws1/api/insights/summary?window=30&include=repos",
+      ]);
+      expect(container.querySelector('[data-slot="insights-quality"]')?.textContent).toContain("acme/ws1");
+      expect(container.querySelector('[data-slot="insights-quality-kpi"]')?.textContent).toContain("30.0%");
+
+      win.history.pushState(null, "", "/dashboard/ws2/insights");
+      await act(async () => {
+        win.dispatchEvent(new win.PopStateEvent("popstate"));
+      });
+      await act(async () => {});
+      expect(calls.filter((url) => url.includes("/insights/summary?"))).toEqual([
+        "/dashboard/ws1/api/insights/summary?window=30&include=repos",
+        "/dashboard/ws2/api/insights/summary?window=30&include=repos",
+      ]);
+      expect(container.querySelector('[data-slot="insights-quality"]')?.textContent).toContain("acme/ws2");
+      expect(container.querySelector('[data-slot="insights-quality-kpi"]')?.textContent).toContain("80.0%");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("workspace title renders a header row with filter controls above a tab-only tabs row", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws1/insights");
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) =>
+      json(String(input).includes("token-usage") ? TOKEN_USAGE : { ...SUMMARY, quality_metrics: METRICS })) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const search: AppDetailSearch = { tab: "settings", window: "30", repo: "", pr: "" };
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInsightsTab, {
+            locale: "en",
+            scope: { kind: "workspace" },
+            search,
+            onSearch: () => {},
+            title: "Insights",
+            subtitle: "Throughput, hotspots, and model costs.",
+          }),
+        ),
+      );
+      await act(async () => {});
+      const region = container.querySelector('[role="region"]');
+      const header = region?.querySelector('[data-slot="insights-header"]');
+      expect(header?.querySelector("h1")?.textContent).toBe("Insights");
+      expect(header?.querySelector('[data-slot="page-header-subtitle"]')?.textContent).toContain(
+        "Throughput, hotspots, and model costs.",
+      );
+      expect(header?.getAttribute("class") ?? "").not.toContain("mobile:flex-col");
+      const segment = header?.querySelector('[data-slot="insights-window-segment"]');
+      expect(segment?.getAttribute("class") ?? "").toContain("max-w-full flex-wrap");
+      const controls = header?.querySelector("div.ml-auto")?.getAttribute("class") ?? "";
+      expect(controls).toContain("mobile:w-full");
+      expect(controls).toContain("mobile:flex-nowrap");
+      const combo = header?.querySelector('[data-slot="searchable-combobox"]');
+      expect(combo?.getAttribute("class") ?? "").toContain(
+        "[&_[data-slot=searchable-combobox-trigger]]:rounded-(--radius-pill)",
+      );
+      expect(combo?.getAttribute("class") ?? "").toContain("mobile:flex-1");
+      const tablist = region?.querySelector('[role="tablist"]');
+      expect(tablist).not.toBeNull();
+      expect(tablist?.parentElement?.querySelector('[data-slot="insights-window-segment"]')).toBeNull();
+      expect(
+        Boolean(header!.compareDocumentPosition(tablist!) & win.Node.DOCUMENT_POSITION_FOLLOWING),
+      ).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});
+
 describe("Task 4 quality filters and tables", () => {
   const WITH_SCOPE: QualityMetrics = {
     ...METRICS,
@@ -529,6 +678,7 @@ describe("Task 4 quality filters and tables", () => {
       );
       expect(headers[0]).toBe("仓库");
       expect(headers[1]).toBe(t("zh_CN", "insights.quality.file"));
+      expect(headers[headers.length - 1]).toBe("操作");
       const rows = rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr');
       expect(rows.map((row) => row.slice(0, 2))).toEqual([
         ["acme/web", "src/a.ts"],

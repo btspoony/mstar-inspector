@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
+import { tc } from "../../i18n/insights-config-copy";
 import {
   Button,
   Input,
@@ -176,7 +177,7 @@ const SETTING_DESC_KEYS: Record<RepositorySettingKey, DictionaryKey> = {
   drafts: "targets.settings.draftsDesc",
   paused: "targets.settings.pausedDesc",
 };
-const SWITCH_CLASS = "size-4 accent-(--tone-accent-fg)";
+const SWITCH_CLASS = "orbit-checkbox size-4 accent-(--tone-accent-fg) mobile:min-h-11 mobile:min-w-11";
 type ReviewSettingsPresentation = "repository" | "shared";
 function RepositorySettingRow({
   locale,
@@ -775,6 +776,64 @@ export function ReviewSettingsCards({
   );
 }
 
+/** The repository → app → bot → policy chain, with the ownership split stated per step. */
+export function TargetTopologySummary({
+  locale,
+  target,
+}: {
+  locale: Locale;
+  target: TargetPolicyPayload["target"];
+}) {
+  const repo =
+    target.repo_owner !== null && target.repo_name !== null
+      ? `${target.repo_owner}/${target.repo_name}`
+      : "—";
+  const steps = [
+    {
+      slot: "connection",
+      title: tc(locale, "targets.topology.connection"),
+      owner: tc(locale, "targets.topology.ownershipRepository"),
+      value: repo,
+    },
+    {
+      slot: "app",
+      title: tc(locale, "targets.topology.app"),
+      owner: tc(locale, "targets.topology.ownershipApp"),
+      value: target.app_name ?? "—",
+    },
+    {
+      slot: "bot",
+      title: tc(locale, "targets.topology.bot"),
+      owner: tc(locale, "targets.topology.ownershipBot"),
+      value: tc(locale, target.review_enabled === 1 ? "targets.topology.botEnabled" : "targets.topology.botPaused"),
+    },
+    {
+      slot: "policy",
+      title: tc(locale, "targets.topology.policy"),
+      owner: tc(locale, "targets.topology.ownershipPolicy"),
+      value: tc(
+        locale,
+        target.follow_workspace_defaults === 1 ? "targets.policyInherited" : "targets.policyCustom",
+      ),
+    },
+  ];
+  return (
+    <ol data-slot="target-topology" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      {steps.map((step) => (
+        <li
+          key={step.slot}
+          data-slot={`target-topology-${step.slot}`}
+          className="flex min-w-0 flex-col gap-1 rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4"
+        >
+          <span className="text-xs font-medium text-(--text-faint)">{step.owner}</span>
+          <span className="text-sm font-medium text-(--text-primary)">{step.title}</span>
+          <span className="font-mono text-xs text-(--text-muted)">{step.value}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 export function TargetSettingsTab({
   locale,
   payload,
@@ -802,12 +861,13 @@ export function TargetSettingsTab({
 
   return (
     <div className="flex flex-col gap-4">
+      <TargetTopologySummary locale={locale} target={payload.target} />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-2xl text-xs text-(--text-muted)">{t(locale, "targets.settings.description")}</p>
         <a
           href={defaultsHref}
           onClick={(event) => spaClick(defaultsHref, event)}
-          className="text-xs font-medium text-(--focus-ring) hover:underline"
+          className="text-xs font-medium text-(--focus-ring) hover:underline mobile:inline-flex mobile:items-center mobile:min-h-11"
         >
           {t(locale, "targets.settings.manageShared")}
         </a>

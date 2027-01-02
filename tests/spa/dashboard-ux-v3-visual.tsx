@@ -59,8 +59,8 @@ export type DashboardUxV3Measure = {
   documentOverflow: number;
   containerOverflows: Array<{ slot: string; overflow: number }>;
   metricCellCount: number;
-  metricCentered: boolean;
-  insightsToolbarSameRow: boolean | null;
+  metricAligned: boolean;
+  insightsControlsInHeaderRow: boolean | null;
   insightsTabCount: number;
   activeInsightsSection: string | null;
   urlSection: string | null;
@@ -165,13 +165,15 @@ export function measureDashboardUxV3(doc: Document = document): DashboardUxV3Mea
   const insightsTabs = insightsTablist
     ? Array.from(insightsTablist.querySelectorAll('[role="tab"]'))
     : [];
-  const rightControls = insightsTablist?.nextElementSibling ?? null;
-  let insightsToolbarSameRow: boolean | null = null;
-  if (insightsTablist !== null && rightControls !== null) {
-    const tabsRect = insightsTablist.getBoundingClientRect();
-    const rightRect = rightControls.getBoundingClientRect();
-    insightsToolbarSameRow =
-      rightRect.top < tabsRect.bottom - 2 && rightRect.bottom > tabsRect.top + 2;
+  const insightsHeader = doc.querySelector('[data-slot="insights-header"]');
+  const insightsTitle = insightsHeader?.querySelector('[data-slot="page-header-title"]') ?? null;
+  const insightsControls = insightsHeader?.querySelector('[data-slot="insights-window-segment"]')?.parentElement ?? null;
+  let insightsControlsInHeaderRow: boolean | null = null;
+  if (insightsTitle !== null && insightsControls !== null) {
+    const titleRect = insightsTitle.getBoundingClientRect();
+    const controlsRect = insightsControls.getBoundingClientRect();
+    insightsControlsInHeaderRow =
+      controlsRect.top < titleRect.bottom - 2 && controlsRect.bottom > titleRect.top + 2;
   }
 
   const mcpPanel = doc.querySelector('[data-slot="workspace-mcp-panel"]');
@@ -249,12 +251,18 @@ export function measureDashboardUxV3(doc: Document = document): DashboardUxV3Mea
       return { slot, overflow: Math.max(0, el.scrollWidth - el.clientWidth) };
     }),
     metricCellCount: metricCells.length,
-    metricCentered:
+    metricAligned:
       metricCells.length > 0 &&
-      metricCells.every(
-        (cell) => cell.classList.contains("items-center") && cell.classList.contains("text-center"),
-      ),
-    insightsToolbarSameRow,
+      metricCells.every((cell) => {
+        const insightsKpi =
+          cell.matches('[data-slot="insights-kpi"]') ||
+          cell.matches('[data-slot="insights-quality-kpi"]') ||
+          cell.matches('[data-slot="token-usage-kpi"]');
+        return insightsKpi
+          ? cell.classList.contains("items-start") && cell.classList.contains("text-start")
+          : cell.classList.contains("items-center") && cell.classList.contains("text-center");
+      }),
+    insightsControlsInHeaderRow,
     insightsTabCount: insightsTabs.length,
     activeInsightsSection:
       insightsTabs.find((tab) => tab.getAttribute("aria-selected") === "true")?.getAttribute("data-section") ??

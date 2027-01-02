@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { type Element as DomElement, type Window as DomWindow } from "happy-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
+import { tc } from "../../src/i18n/insights-config-copy";
 import { PREFETCH_INTENT_MS, cachedApiJson } from "../../src/spa/query-cache";
 import type { SpaBoot } from "../../src/spa/boot";
 import {
@@ -220,7 +221,10 @@ describe("repository list (static SSR)", () => {
     const markup = renderView([row({ reviews_total: 7, reviews_7d: 2 })]);
     expect(headers(markup)).toEqual([
       t("en", "targets.columnRepository"),
-      t("en", "targets.columnState"),
+      tc("en", "targets.columnApp"),
+      tc("en", "targets.columnBot"),
+      tc("en", "targets.columnPolicy"),
+      tc("en", "targets.columnStatus"),
       t("en", "targets.columnReviews"),
       t("en", "targets.columnReviews7d"),
       t("en", "targets.columnLastReview"),

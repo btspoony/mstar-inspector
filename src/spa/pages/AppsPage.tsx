@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
+import { tc } from "../../i18n/insights-config-copy";
 import styles from "../pages.module.css";
 import {
   Button,
@@ -16,7 +17,10 @@ import { settingsErrorMessage } from "./settings-helpers";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import type { SpaBoot } from "../boot";
 import { AppAvatar } from "../components/AppAvatar";
+import { sanitizeAppDescription } from "../components/AppInstallIdentity";
 import { ErrorState, errorStateMessage } from "../components/state/ErrorState";
+
+export { sanitizeAppDescription } from "../components/AppInstallIdentity";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { deliveryOutcomeLabel } from "../delivery-outcome";
 import { formatRelativeTime } from "../relative-time";
@@ -574,6 +578,9 @@ export function AppsView({
   const loaded = appsState.kind === "ok" ? appsState.payload : null;
   const available = loaded?.available_apps ?? [];
   const ownedApps = loaded?.apps.filter((app) => app.owned !== false) ?? [];
+  const healthByApp = new Map(
+    (loaded?.apps ?? []).map((app) => [app.github_app_id, app.health] as const),
+  );
   // The read says which platform App this workspace resolves to; no row and no
   // platform block is a state to state, never a card to invent.
   const platformMissing = defaultAppUnavailable(loaded);
@@ -644,6 +651,7 @@ export function AppsView({
                     key={app.id}
                     locale={locale}
                     app={app}
+                    health={healthByApp.get(app.github_app_id) ?? null}
                     canManage={canManage}
                   />
                 ))}
@@ -694,14 +702,35 @@ function defaultAppUnavailable(loaded: AppsPayload | null): boolean {
 function AvailableAppCardView({
   locale,
   app,
+  health,
   canManage,
 }: {
   locale: SpaBoot["locale"];
   app: AvailableAppCard;
+  health: AppsPayload["apps"][number]["health"] | null;
   canManage: boolean;
 }) {
   const installation = app.installation;
   const detailHref = `${apiBase()}/apps/${app.github_app_id}?from=installed`;
+  const description = sanitizeAppDescription(app.description);
+  const healthParts: string[] = [];
+  if (health !== null) {
+    if (health.latest !== null) {
+      healthParts.push(deliveryOutcomeLabel(health.latest.outcome, locale));
+      if (health.latest.status_code !== null) healthParts.push(String(health.latest.status_code));
+    }
+    if (health.rejected24h > 0) {
+      healthParts.push(tc(locale, "apps.health.rejectedRecent", { count: health.rejected24h }));
+    }
+  }
+  const healthText =
+    healthParts.length > 0
+      ? healthParts.join(" · ")
+      : tc(
+          locale,
+          installation.ready_bot_count === 1 ? "apps.health.readyBotsOne" : "apps.health.readyBots",
+          { count: installation.ready_bot_count },
+        );
   const facts: Record<AvailableAppCard["installation"]["state"], { label: string; tone: StatusTone }> = {
     not_installed: { label: t(locale, "apps.cardStateNotInstalled"), tone: "neutral" },
     pending: { label: t(locale, "apps.cardStatePending"), tone: "warn" },
@@ -727,11 +756,19 @@ function AvailableAppCardView({
             {app.is_platform ? (
               <span className="font-mono text-xs text-(--text-faint)">{t(locale, "apps.cardPlatform")}</span>
             ) : null}
-            <StatusBadge tone={fact.tone} strength="soft">{fact.label}</StatusBadge>
           </span>
-          {app.description !== null ? (
-            <span className="text-sm text-(--text-secondary)">{app.description}</span>
-          ) : null}
+          {description === null ? null : (
+            <span className="text-sm text-(--text-secondary)">{description}</span>
+          )}
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-(--text-muted)">
+            <span data-slot="app-install-status" className="inline-flex items-center gap-1.5">
+              <span>{tc(locale, "apps.installStatus")}</span>
+              <StatusBadge tone={fact.tone} strength="soft">{fact.label}</StatusBadge>
+            </span>
+            <span data-slot="app-runtime-health" className="font-mono tabular-nums">
+              <span>{tc(locale, "apps.runtimeHealth")}</span> {healthText}
+            </span>
+          </span>
           <span className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-(--text-muted) tabular-nums">
             <span>{t(locale, "apps.appId", { id: app.github_app_id })}</span>
             {app.owner_workspace_name !== null ? (
@@ -829,15 +866,26 @@ export function AppsList({
       },
     },
     {
-      header: t(locale, "apps.tableHealth"),
+      header: tc(locale, "apps.installStatus"),
+      cell: (app) => (
+        <span data-slot="app-install-status" className="text-xs text-(--text-muted)">
+          {tc(locale, app.installed === true ? "apps.installState.installed" : "apps.installState.notInstalled")}
+        </span>
+      ),
+    },
+    {
+      header: tc(locale, "apps.runtimeHealth"),
       cell: (app) => {
         const latest = app.health.latest;
         return (
-          <span className="font-mono text-xs text-(--text-muted) tabular-nums">
+          <span data-slot="app-runtime-health" className="font-mono text-xs text-(--text-muted) tabular-nums">
             {latest
               ? t(locale, "apps.health.delivery", { time: formatRelativeTime(latest.created_at, locale) })
               : t(locale, "apps.health.deliveryNever")}
             {latest ? ` · ${deliveryOutcomeLabel(latest.outcome, locale)}` : ""}
+            {app.health.rejected24h > 0
+              ? ` · ${tc(locale, "apps.health.rejectedRecent", { count: app.health.rejected24h })}`
+              : ""}
           </span>
         );
       },

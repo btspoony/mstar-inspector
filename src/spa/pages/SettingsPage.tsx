@@ -256,7 +256,7 @@ export function AppInfoSection({
               href={settingsHref ?? app.github_html_url}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 text-sm font-medium text-(--focus-ring) hover:underline"
+              className="inline-flex items-center gap-1.5 text-sm font-medium text-(--focus-ring) hover:underline mobile:min-h-11"
             >
               {t(locale, settingsHref ? "settings.appInfoManageOnGithub" : "settings.appInfoViewOnGithub")}
               <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -506,7 +506,7 @@ export function AppInstallSection({
           href={href}
           target="_blank"
           rel="noopener noreferrer"
-          className="inline-flex w-fit items-center gap-1.5 text-sm text-(--focus-ring) hover:underline"
+          className="inline-flex w-fit items-center gap-1.5 text-sm text-(--focus-ring) hover:underline mobile:min-h-11"
           aria-label={t(locale, "settings.installLinkAria", {
             link: t(locale, "settings.installLink"),
             name,
@@ -1045,7 +1045,8 @@ export function ChainsSection({
               <div
                 key={tab.id}
                 data-slot="model-chain-item"
-                className="rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) px-3 py-2.5"
+                data-expanded={editingId === tab.id}
+                className="orbit-card rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) px-3 py-2.5"
               >
               <SettingsRow
                 locale={locale}
@@ -1283,7 +1284,8 @@ export function DraftChainPanel({
   return (
     <div
       data-slot="chain-create-panel"
-      className="flex flex-col gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-4"
+      data-expanded="true"
+      className="orbit-card flex flex-col gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-4"
       onKeyDown={(event) => {
         if (event.key === "Escape" && !busy) {
           event.preventDefault();

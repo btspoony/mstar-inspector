@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { t, type Locale } from "../../i18n";
+import { tc } from "../../i18n/insights-config-copy";
 import { apiBase } from "../workspace-base";
 import { isReviewLevel, isReviewTriggerMode, type ReviewLevel } from "./data";
 import { ReviewRulesCard } from "./ReviewRulesCard";
@@ -72,6 +73,16 @@ export function WorkspaceDefaultsTab({
   };
   return (
     <div className="flex flex-col gap-(--spacing-4)">
+      {payload !== null ? (
+        <p
+          data-slot="workspace-defaults-scope"
+          className="orbit-capsule inline-flex w-fit items-center self-start border border-(--border-subtle) bg-(--surface-recessed) px-3 py-1 text-xs text-(--text-muted)"
+        >
+          {payload.target_count === 1
+            ? tc(locale, "workspace.defaultsScopeOne")
+            : tc(locale, "workspace.defaultsScope", { count: payload.target_count })}
+        </p>
+      ) : null}
       <ReviewSettingsCards
         locale={locale}
         presentation="shared"

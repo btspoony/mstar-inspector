@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, Download } from "lucide-react";
 import { t, type DictionaryKey } from "../../i18n";
-import { Skeleton, StatusBadge, ToggleGroup, ToggleGroupItem, cn, tabsListVariants, tabsTriggerClasses } from "@design-system";
+import { tc } from "../../i18n/insights-config-copy";
+import { Skeleton, StatusBadge, cn, tabsListVariants, tabsTriggerClasses } from "@design-system";
 import { fetchJson } from "../api";
 import { readBoot, type SpaBoot } from "../boot";
 import { apiBase } from "../workspace-base";
+import { usePathname } from "../router";
+import { workspaceRefOf } from "../routes";
 import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
 import { SearchableCombobox } from "../components/SearchableCombobox";
@@ -45,13 +48,13 @@ import {
 import { StackedBarChart, type StackedSeries } from "@/components/charts/StackedBarChart";
 import { CHART_FRAME_HEIGHT } from "@/components/charts/chartMetrics";
 import { downloadCsv } from "@/components/charts/csv-export";
-import type { ChartSlot } from "@/components/charts/chartSlots";
+import { chartClasses, type ChartSlot } from "@/components/charts/chartSlots";
 import { MUST_FIX_SEVERITY, type FindingSeverity } from "../../contracts/finding-severity";
 import { TrendChart } from "@/components/charts/TrendChart";
 import { FeedbackPromotionCandidatesCard } from "./FeedbackPromotionCandidatesCard";
 
-function canManageFromBoot(boot: SpaBoot): boolean {
-  const ref = boot.workspaceRef;
+function canManageFromBoot(boot: SpaBoot, workspaceRef?: string | null): boolean {
+  const ref = workspaceRef ?? boot.workspaceRef;
   const membership = (boot.memberships ?? []).find((row) => row.id === ref || row.slug === ref);
   return membership === undefined ? true : membership.role === "owner" || membership.role === "admin";
 }
@@ -67,14 +70,20 @@ export function AppInsightsTab({
   search,
   onSearch,
   canManage,
+  title,
+  subtitle,
 }: {
   locale: SpaBoot["locale"];
   scope: ReadScope;
   search: AppDetailSearch;
   onSearch: (next: AppDetailSearch) => void;
   canManage?: boolean;
+  title?: string;
+  subtitle?: string;
 }) {
-  const resolvedCanManage = canManage ?? canManageFromBoot(readBoot());
+  const pathname = usePathname();
+  const workspaceRef = workspaceRefOf(pathname);
+  const resolvedCanManage = canManage ?? canManageFromBoot(readBoot(), workspaceRef);
   const [data, setData] = useState<InsightsSummary | null>(null);
   const [quality, setQuality] = useState<QualityMetrics | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
@@ -87,7 +96,7 @@ export function AppInsightsTab({
   useEffect(() => {
     let cancelled = false;
     setState("loading");
-    fetchJson(scopedInsightsSummaryUrl(apiBase(), scope, search.window, repo))
+    fetchJson(scopedInsightsSummaryUrl(apiBase(pathname), scope, search.window, repo))
       .then((raw) => {
         if (cancelled) return;
         const parsed = parseInsights(raw);
@@ -105,7 +114,7 @@ export function AppInsightsTab({
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, search.window, repo, reloadNonce]);
+  }, [scopeKey, workspaceRef, search.window, repo, reloadNonce]);
 
   function onWindowChange(next: string): void {
     if (!(INSIGHTS_WINDOWS as readonly string[]).includes(next)) return;
@@ -127,27 +136,95 @@ export function AppInsightsTab({
     onSearch({ ...search, section });
   }
 
+  const filterControls = (
+    <>
+      <div
+        data-slot="insights-window-segment"
+        role="group"
+        aria-label={t(locale, "insights.windowSegment")}
+        className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-(--radius-pill) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
+      >
+        {INSIGHTS_WINDOWS.map((days) => {
+          const active = search.window === days;
+          return (
+            <button
+              key={days}
+              type="button"
+              aria-pressed={active}
+              onClick={() => onWindowChange(days)}
+              className={cn(
+                "orbit-segmented-item orbit-capsule inline-flex cursor-pointer items-center justify-center rounded-(--radius-pill) px-2.5 py-1 text-xs font-medium tabular-nums transition-colors",
+                active ? "text-(--text-primary)" : "text-(--text-muted) hover:text-(--text-primary)",
+              )}
+            >
+              {t(locale, "insights.daysShort", { count: Number(days) })}
+            </button>
+          );
+        })}
+      </div>
+      {!isTargetScope ? (
+        <SearchableCombobox
+          locale={locale}
+          options={repoChoices.map((choice) => ({ value: choice, label: choice }))}
+          value={repo}
+          onChange={onRepoChange}
+          allLabel={t(locale, "insights.filterRepoAll")}
+          ariaLabel={t(locale, "insights.filterRepo")}
+          placeholder={t(locale, "insights.filterRepoAll")}
+          disabled={repoSelectDisabled}
+          className="w-56 max-w-full mobile:w-auto mobile:min-w-0 mobile:flex-1 [&_[data-slot=searchable-combobox-trigger]]:rounded-(--radius-pill)"
+        />
+      ) : null}
+    </>
+  );
+
   return (
     <div className="flex flex-col gap-4" aria-busy={state === "loading"}>
       <div
         role="region"
         aria-label={t(locale, "insights.toolbarLabel")}
-        className={cn(
-          "flex flex-wrap items-center justify-between gap-3",
-          !isTargetScope && "border-b border-(--border-subtle)",
-        )}
+        className="flex flex-col gap-3"
       >
+        {title !== undefined ? (
+          <div
+            data-slot="insights-header"
+            className="flex flex-wrap items-start justify-between gap-3"
+          >
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <h1
+                data-slot="page-header-title"
+                className="font-display font-semibold text-(length:--typo-display-24-size) leading-(--typo-display-24-line) tracking-(--typo-display-24-tracking)"
+              >
+                {title}
+              </h1>
+              {subtitle !== undefined ? (
+                <p data-slot="page-header-subtitle" className={cn(KPI_META_CLASS, "font-medium")}>
+                  {subtitle}
+                </p>
+              ) : null}
+            </div>
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-2 mobile:ml-0 mobile:w-full mobile:flex-nowrap mobile:justify-start">
+              {filterControls}
+            </div>
+          </div>
+        ) : null}
         <div
-          role="tablist"
-          aria-label={t(locale, "insights.sectionLabel")}
-          data-variant={isTargetScope ? "segment" : "line"}
-          data-orientation="horizontal"
-          className={
-            isTargetScope
-              ? "flex max-w-full flex-wrap items-center gap-0.5 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
-              : cn(tabsListVariants({ variant: "line" }), "group/tabs max-w-full flex-wrap overflow-x-auto border-b-0")
-          }
+          className={cn(
+            "flex flex-wrap items-center justify-between gap-3",
+            !isTargetScope && "border-b border-(--border-subtle)",
+          )}
         >
+          <div
+            role="tablist"
+            aria-label={t(locale, "insights.sectionLabel")}
+            data-variant={isTargetScope ? "segment" : "line"}
+            data-orientation="horizontal"
+            className={
+              isTargetScope
+                ? "flex max-w-full flex-wrap items-center gap-0.5 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-0.5"
+                : cn(tabsListVariants({ variant: "line" }), "group/tabs max-w-full flex-nowrap overflow-x-auto border-b-0 mobile:gap-0.5")
+            }
+          >
           {INSIGHTS_SECTIONS.map((section, index) => {
             const selected = activeSection === section;
             return (
@@ -184,42 +261,18 @@ export function AppInsightsTab({
                           ? "bg-(--surface-raised) font-semibold text-(--text-primary)"
                           : "text-(--text-muted) hover:text-(--text-primary)",
                       )
-                    : cn(tabsTriggerClasses)
+                    : cn(tabsTriggerClasses, "shrink-0 whitespace-nowrap mobile:px-2! mobile:text-xs!")
                 }
               >
                 {t(locale, `insights.section.${section}`)}
               </button>
             );
           })}
-        </div>
-        <div className={cn("flex flex-wrap items-center gap-2", !isTargetScope && "pb-1.5")}>
-          <ToggleGroup
-            type="single"
-            variant="outline"
-            size="sm"
-            className="bg-(--surface-recessed)"
-            value={search.window}
-            onValueChange={onWindowChange}
-            aria-label={t(locale, "insights.windowSegment")}
-          >
-            {INSIGHTS_WINDOWS.map((days) => (
-              <ToggleGroupItem key={days} value={days}>
-                {t(locale, "insights.daysShort", { count: Number(days) })}
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
-          {!isTargetScope ? (
-            <SearchableCombobox
-              locale={locale}
-              options={repoChoices.map((choice) => ({ value: choice, label: choice }))}
-              value={repo}
-              onChange={onRepoChange}
-              allLabel={t(locale, "insights.filterRepoAll")}
-              ariaLabel={t(locale, "insights.filterRepo")}
-              placeholder={t(locale, "insights.filterRepoAll")}
-              disabled={repoSelectDisabled}
-              className="w-56 max-w-full"
-            />
+          </div>
+          {title === undefined ? (
+            <div className={cn("flex flex-wrap items-center gap-2", !isTargetScope && "pb-1.5")}>
+              {filterControls}
+            </div>
           ) : null}
         </div>
       </div>
@@ -251,7 +304,13 @@ export function AppInsightsTab({
         {activeSection === "quality" ? (
           <div className="flex flex-col gap-3.5">
             {quality !== null ? (
-              <QualityMetricsSection locale={locale} metrics={quality} scope={scope} repo={repo} />
+              <QualityMetricsSection
+                locale={locale}
+                metrics={quality}
+                scope={scope}
+                repo={repo}
+                queueBase={apiBase(pathname)}
+              />
             ) : null}
             <div className="rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card) p-3.5 [&_h2]:text-sm [&_section]:p-0 [&_section]:border-b-0">
               <FeedbackPromotionCandidatesCard locale={locale} scope={scope} canManage={resolvedCanManage} />
@@ -301,6 +360,8 @@ export function TokenUsageSection({
   windowDays: string;
   repo: string;
 }) {
+  const pathname = usePathname();
+  const workspaceRef = workspaceRefOf(pathname);
   const [data, setData] = useState<TokenUsagePayload | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const scopeKey = readScopeKey(scope);
@@ -309,7 +370,7 @@ export function TokenUsageSection({
   useEffect(() => {
     let cancelled = false;
     setState("loading");
-    fetchJson(scopedTokenUsageUrl(apiBase(), scope, windowDays, wireRepo))
+    fetchJson(scopedTokenUsageUrl(apiBase(pathname), scope, windowDays, wireRepo))
       .then((raw) => {
         if (cancelled) return;
         const parsed = parseTokenUsage(raw);
@@ -326,7 +387,7 @@ export function TokenUsageSection({
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, windowDays, wireRepo]);
+  }, [scopeKey, workspaceRef, windowDays, wireRepo]);
 
   const pending = state === "loading";
 
@@ -404,42 +465,74 @@ export function formatTokenAxisTick(value: number): string {
 }
 
 const PANEL_CLASS =
-  "rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)";
+  "rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card)";
 const PANEL_PAD_CLASS = `flex h-full min-w-0 flex-col ${PANEL_CLASS} p-3.5`;
 
-/** p1 `.kp` two-line centered card: label + value only, breakdown in hover `title`. */
+const KPI_STRIP_CLASS =
+  "grid auto-rows-fr gap-px border-y border-(--border-subtle) bg-(--border-subtle)";
+const KPI_CELL_CLASS =
+  "flex h-full flex-col items-start justify-center bg-(--surface-page) px-(--spacing-4) py-3 text-start";
+const KPI_META_CLASS =
+  "typo-meta-12 text-(length:--typo-meta-12-size) leading-(--typo-meta-12-line) tracking-(--typo-meta-12-tracking) text-(--text-muted)";
+
+/** Dawn Brass hairline KPI cell: monochrome, label + numeral value + neutral delta, breakdown in hover `title`. */
 function KpiCard({
+  locale,
   slot,
   label,
   value,
-  valueClassName,
   title,
   ariaLabel,
+  hideBaseline = false,
 }: {
+  locale: SpaBoot["locale"];
   slot: string;
   label: string;
   value: string | number;
-  valueClassName?: string;
   title?: string;
   ariaLabel?: string;
+  hideBaseline?: boolean;
 }) {
   return (
-    <div
-      data-slot={slot}
-      title={title}
-      aria-label={ariaLabel}
-      className="flex h-full flex-col items-center justify-center rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card) px-(--spacing-4) py-3 text-center"
-    >
-      <span className="text-xs leading-4 text-(--text-muted)">{label}</span>
+    <div data-slot={slot} title={title} aria-label={ariaLabel} className={KPI_CELL_CLASS}>
+      <span className={KPI_META_CLASS}>{label}</span>
       <span
         data-slot="metric-value"
-        className={cn(
-          "mt-1 text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) font-semibold tabular-nums",
-          valueClassName ?? "text-(--text-primary)",
-        )}
+        className="typo-numeral-28 mt-1 font-display font-semibold text-(length:--typo-numeral-28-size) leading-(--typo-numeral-28-line) tracking-(--typo-numeral-28-tracking) tabular-nums text-(--text-primary)"
       >
         {value}
       </span>
+      <div className="mt-0.5 flex flex-wrap items-center justify-start gap-1">
+        <span
+          data-slot="kpi-delta"
+          title={tc(locale, "insights.kpi.vsPrev")}
+          className={cn(KPI_META_CLASS, "tabular-nums")}
+        >
+          {tc(locale, "insights.kpi.zeroDelta")}
+        </span>
+        {hideBaseline ? null : (
+          <span
+            data-slot="kpi-delta-baseline"
+            className={cn(KPI_META_CLASS, "text-(--text-muted)")}
+          >
+            {tc(locale, "insights.kpi.vsPrev")}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ChartLegend({ items }: { items: readonly { label: string; swatch: string }[] }) {
+  if (items.length === 0) return null;
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+      {items.map((item) => (
+        <span key={item.label} className="chart-legend-item">
+          <span className={`chart-legend-swatch ${item.swatch}`} aria-hidden="true" />
+          <span className="chart-legend-label">{item.label}</span>
+        </span>
+      ))}
     </div>
   );
 }
@@ -454,6 +547,7 @@ function InsightsCardTable<T>({
   empty,
   footerCells,
   footnote,
+  warmRowHover = false,
 }: {
   dataSlot?: string;
   title?: string;
@@ -463,6 +557,7 @@ function InsightsCardTable<T>({
   empty: ReactNode;
   footerCells?: readonly ReactNode[];
   footnote?: ReactNode;
+  warmRowHover?: boolean;
 }) {
   return (
     <section data-slot={dataSlot} className={`overflow-hidden ${PANEL_CLASS}`}>
@@ -495,13 +590,15 @@ function InsightsCardTable<T>({
               {rows.map((row) => (
                 <tr
                   key={rowKey(row)}
-                  className="border-b border-(--border-subtle) last:border-b-0"
+                  className="group border-b border-(--border-subtle) transition-colors last:border-b-0 hover:bg-(--surface-inset)"
                 >
                   {columns.map((column, index) => (
                     <td
                       key={index}
                       className={cn(
-                        "whitespace-nowrap px-3 py-2 text-(--text-secondary)",
+                        "whitespace-nowrap px-3 text-(--text-secondary)",
+                        warmRowHover ? "py-3 mobile:py-2" : "py-2",
+                        warmRowHover && index === 0 && "group-hover:text-(--brand-mark-gold)",
                         column.align === "right" && "text-right tabular-nums",
                         column.className,
                       )}
@@ -542,6 +639,8 @@ function InsightsCardTable<T>({
 function ChartCard({
   locale,
   title,
+  subtitle,
+  legend,
   filename,
   csvRows,
   tooltip,
@@ -549,6 +648,8 @@ function ChartCard({
 }: {
   locale: SpaBoot["locale"];
   title: string;
+  subtitle?: string;
+  legend?: ReactNode;
   filename: string;
   csvRows: readonly (readonly (string | number | null | undefined)[])[];
   tooltip?: string;
@@ -557,18 +658,29 @@ function ChartCard({
   const csvLabel = t(locale, "insights.downloadCsv");
   return (
     <section className={PANEL_PAD_CLASS} title={tooltip}>
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <h3 className="text-xs font-semibold text-(--text-primary)">{title}</h3>
-        <button
-          type="button"
-          data-slot="chart-csv"
-          aria-label={csvLabel}
-          title={csvLabel}
-          onClick={() => downloadCsv(filename, csvRows)}
-          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-(--radius-control) text-(--text-muted) hover:bg-(--surface-inset) hover:text-(--text-primary)"
-        >
-          <Download className="size-4" aria-hidden="true" />
-        </button>
+      <div className="mb-2 flex flex-col gap-1">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <h3 className="text-xs font-semibold text-(--text-primary)">{title}</h3>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {legend !== undefined ? legend : null}
+            <button
+              type="button"
+              data-slot="chart-csv"
+              aria-label={csvLabel}
+              title={csvLabel}
+              onClick={() => downloadCsv(filename, csvRows)}
+              className="orbit-capsule inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-(--radius-pill) border border-(--border-subtle) px-2 text-xs font-medium text-(--text-muted) hover:bg-(--surface-inset) hover:text-(--text-primary)"
+            >
+              <Download className="size-3.5" aria-hidden="true" />
+              CSV
+            </button>
+          </div>
+        </div>
+        {subtitle !== undefined ? (
+          <p data-slot="chart-subtitle" className={KPI_META_CLASS}>
+            {subtitle}
+          </p>
+        ) : null}
       </div>
       {children}
     </section>
@@ -672,21 +784,28 @@ export function TokenUsageCharts({
     [dateHeader, t(locale, "insights.tokenUsage.cost")],
     ...usage.trend.buckets.map((point) => [point.bucket_start, point.cost_usd]),
   ];
+  const tokenLegendItems = tokenSeries.map((series) => ({
+    label: series.label,
+    swatch: chartClasses(series.slot).swatch,
+  }));
+  const costLegendItems = costSeries.map((series) => ({
+    label: series.label,
+    swatch: chartClasses(series.slot).swatch,
+  }));
 
   return (
     <div className="flex flex-col gap-3.5">
-      <div
-        data-slot="token-usage-kpis"
-        className="grid auto-rows-fr grid-cols-2 gap-3 lg:grid-cols-4"
-      >
+      <div data-slot="token-usage-kpis" className={cn(KPI_STRIP_CLASS, "grid-cols-2 lg:grid-cols-4")}>
         {kpis.map((cell) => (
           <KpiCard
             key={cell.label}
+            locale={locale}
             slot="token-usage-kpi"
             label={cell.label}
             value={cell.value}
             title={cell.title}
             ariaLabel={cell.ariaLabel}
+            hideBaseline={usage.total.total === 0}
           />
         ))}
       </div>
@@ -694,6 +813,7 @@ export function TokenUsageCharts({
         <ChartCard
           locale={locale}
           title={t(locale, "insights.tokenUsage.tokensHeading")}
+          legend={<ChartLegend items={tokenLegendItems} />}
           filename="token-usage.csv"
           csvRows={tokenCsvRows}
         >
@@ -705,11 +825,13 @@ export function TokenUsageCharts({
             formatValue={formatCount}
             allowDecimals={false}
             axisWidth={40}
+            hideLegend
           />
         </ChartCard>
         <ChartCard
           locale={locale}
           title={t(locale, "insights.tokenUsage.costHeading")}
+          legend={<ChartLegend items={costLegendItems} />}
           filename="token-cost.csv"
           csvRows={costCsvRows}
         >
@@ -721,6 +843,7 @@ export function TokenUsageCharts({
             formatValue={formatUsd}
             allowDecimals
             axisWidth={40}
+            hideLegend
           />
         </ChartCard>
       </div>
@@ -840,23 +963,34 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
   );
   const findingsTotal = data.findings_by_severity.reduce((sum, row) => sum + row.count, 0);
   const mustFixCount = data.findings_by_severity.find((row) => row.severity === MUST_FIX_SEVERITY)?.count ?? 0;
+  const peakSeverity = data.findings_by_severity.reduce<{ severity: string; count: number } | null>(
+    (peak, row) => (peak === null || row.count > peak.count ? row : peak),
+    null,
+  );
+  const peakLabelKey =
+    peakSeverity === null
+      ? undefined
+      : (SEVERITY_LABEL_KEYS as Record<string, DictionaryKey | undefined>)[peakSeverity.severity];
+  const peakLabel =
+    peakLabelKey === undefined ? (peakSeverity?.severity ?? "—") : t(locale, peakLabelKey);
+  const severitySummary = tc(locale, "insights.quality.severitySummary", {
+    pct: findingsTotal === 0 ? 0 : Math.round((mustFixCount / findingsTotal) * 100),
+    label: peakLabel,
+  });
   const kpis = [
     {
       label: t(locale, "insights.seriesReviews"),
       value: data.reviews_total,
-      danger: false,
       title: t(locale, "insights.window", { label: windowLabel }),
     },
     {
       label: t(locale, "insights.seriesFindings"),
       value: findingsTotal,
-      danger: false,
       title: verdictLine(data, locale),
     },
     {
       label: t(locale, "insights.severityMustFix"),
       value: mustFixCount,
-      danger: mustFixCount > 0,
       title: verdictLine(data, locale),
     },
   ];
@@ -895,17 +1029,25 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
     [dateHeader, trendSeriesLabels.reviews, trendSeriesLabels.findings],
     ...trendChartPoints.map((point) => [point.week, point.reviews, point.findings]),
   ];
+  const severityLegendItems = distributionSeries.map((series) => ({
+    label: series.label,
+    swatch: chartClasses(series.slot).swatch,
+  }));
+  const trendLegendItems = [
+    { label: trendSeriesLabels.reviews, swatch: chartClasses(5).swatch },
+    { label: trendSeriesLabels.findings, swatch: chartClasses(1).swatch },
+  ];
 
   return (
     <div className="flex flex-col gap-3.5">
-      <div data-slot="insights-kpi-strip" className="grid grid-cols-3 gap-3">
+      <div data-slot="insights-kpi-strip" className={cn(KPI_STRIP_CLASS, "grid-cols-3")}>
         {kpis.map((cell) => (
           <KpiCard
             key={cell.label}
+            locale={locale}
             slot="insights-kpi"
             label={cell.label}
             value={cell.value}
-            valueClassName={cell.danger ? "text-(--tone-danger-fg)" : "text-(--text-primary)"}
             title={cell.title}
           />
         ))}
@@ -917,6 +1059,10 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
         <ChartCard
           locale={locale}
           title={t(locale, "insights.findingsBySeverity")}
+          subtitle={severitySummary}
+          legend={
+            severityLegendItems.length > 0 ? <ChartLegend items={severityLegendItems} /> : undefined
+          }
           filename="severity-distribution.csv"
           csvRows={severityCsvRows}
         >
@@ -927,12 +1073,17 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
               ariaLabel={t(locale, "insights.findingsBySeverity")}
               buckets={distributionBuckets}
               series={distributionSeries}
+              hideLegend
             />
           )}
         </ChartCard>
         <ChartCard
           locale={locale}
           title={t(locale, "insights.trend")}
+          subtitle={trendSummary}
+          legend={
+            trendPoints.length > 0 ? <ChartLegend items={trendLegendItems} /> : undefined
+          }
           filename="insights-trend.csv"
           csvRows={trendCsvRows}
           tooltip={trendSummary}
@@ -944,6 +1095,7 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
               ariaLabel={t(locale, "insights.trend")}
               seriesLabels={trendSeriesLabels}
               points={trendChartPoints}
+              hideLegend
             />
           )}
         </ChartCard>
@@ -1093,16 +1245,7 @@ export function CalibrationSummary({
   );
 }
 
-const CATEGORY_BAR_CLASSES = [
-  "bg-(--chart-4)",
-  "bg-(--chart-3)",
-  "bg-(--chart-5)",
-  "bg-(--chart-6)",
-  "bg-(--chart-2)",
-  "bg-(--chart-1)",
-] as const;
-
-/** Category horizontal progress bars (p1 `.ctr` face). */
+/** Category horizontal progress bars (p2 monochrome `.hbf` face). */
 function CategoryBars({
   locale,
   rows,
@@ -1113,7 +1256,7 @@ function CategoryBars({
   const maxCount = Math.max(1, ...rows.map((row) => row.count));
   return (
     <ul className="flex flex-col gap-2.5">
-      {rows.map((row, index) => {
+      {rows.map((row) => {
         const label = formatCategoryLabel(locale, row.category);
         const pct = Math.round((row.count / maxCount) * 100);
         return (
@@ -1122,10 +1265,7 @@ function CategoryBars({
             <span className="h-2 flex-1 overflow-hidden rounded-(--radius-pill) bg-(--surface-recessed)">
               <span
                 data-slot="category-bar-fill"
-                className={cn(
-                  "block h-full rounded-(--radius-pill)",
-                  CATEGORY_BAR_CLASSES[index % CATEGORY_BAR_CLASSES.length],
-                )}
+                className="block h-full rounded-(--radius-pill) bg-(--chart-1)"
                 style={{ width: `${pct}%` }}
               />
             </span>
@@ -1143,15 +1283,18 @@ export function QualityMetricsSection({
   metrics,
   scope,
   repo = "",
+  queueBase,
 }: {
   locale: SpaBoot["locale"];
   metrics: QualityMetrics;
   scope?: ReadScope;
   repo?: string;
+  queueBase?: string;
 }) {
   const showRepo = scope?.kind === "workspace" && repo === "";
   const reasons = topUnverifiableReasons(metrics.unverifiable_by_reason, 20);
   const allReasons = topUnverifiableReasons(metrics.unverifiable_by_reason, Number.MAX_SAFE_INTEGER);
+  const reasonTotal = allReasons.reduce((sum, row) => sum + row.count, 0);
   const recheckTotal =
     metrics.verified_fix_count + metrics.non_fix_dismissal_count + metrics.unverifiable_count;
   const recheckRate = recheckTotal === 0 ? null : metrics.verified_fix_count / recheckTotal;
@@ -1173,20 +1316,17 @@ export function QualityMetricsSection({
       ? {
           label: t(locale, "insights.quality.medianFixCycle"),
           value: formatFixCycleMs(metrics.median_fix_cycle_ms),
-          valueClassName: undefined,
           title: `${formatFixCycleMs(metrics.median_fix_cycle_ms)} (${Math.round(metrics.median_fix_cycle_ms)} ms) · ${costBreakdown}`,
         }
       : {
           label: t(locale, "insights.quality.addressedRate"),
           value: formatRate(metrics.addressed_rate),
-          valueClassName: undefined,
           title: `${t(locale, "insights.quality.addressedContext", { addressed: metrics.addressed_count, total: metrics.total_findings })} · ${costBreakdown}`,
         },
     metrics.first_pass_rate != null
       ? {
           label: t(locale, "insights.quality.firstPassRate"),
           value: formatRate(metrics.first_pass_rate),
-          valueClassName: undefined,
           title:
             metrics.first_pass_reviews !== undefined
               ? t(locale, "insights.quality.firstPassContext", {
@@ -1198,26 +1338,22 @@ export function QualityMetricsSection({
       : {
           label: t(locale, "insights.quality.dismissalRate"),
           value: formatRate(metrics.dismissal_rate),
-          valueClassName: undefined,
           title: t(locale, "insights.quality.dismissalContext", { count: metrics.dismissed_count }),
         },
     {
       label: t(locale, legacyFallback ? "insights.quality.recheckTruthfulness" : "insights.quality.reverifyClosure"),
       value: formatRate(recheckRate),
-      valueClassName: !legacyFallback && recheckRate !== null ? "text-(--tone-success-fg)" : undefined,
       title: recheckContext,
     },
     legacyFallback
       ? {
           label: t(locale, "insights.quality.costPerAddressed"),
           value: formatMicrosAsCredits(metrics.cost_per_addressed_finding_micros),
-          valueClassName: undefined,
           title: costBreakdown,
         }
       : {
           label: t(locale, "insights.quality.unverifiable"),
           value: metrics.unverifiable_count,
-          valueClassName: metrics.unverifiable_count > 0 ? "text-(--tone-warn-fg)" : undefined,
           title:
             reasons.length === 0
               ? t(locale, "insights.quality.noUnverifiable")
@@ -1225,27 +1361,60 @@ export function QualityMetricsSection({
         },
   ];
 
+  const resolvedQueueBase = queueBase ?? apiBase();
+  const hotspotQueueHref = (row: QualityMetrics["hotspot_files"][number]): string => {
+    if (scope?.kind === "target") {
+      return `${resolvedQueueBase}/repos/${encodeURIComponent(scope.targetId)}?tab=pull-requests`;
+    }
+    const repoFilter = row.repo ?? repo;
+    return repoFilter === ""
+      ? `${resolvedQueueBase}/prs`
+      : `${resolvedQueueBase}/prs?repo=${encodeURIComponent(repoFilter)}`;
+  };
   const hotspotRepoColumn: DataTableColumn<QualityMetrics["hotspot_files"][number]> = {
     header: t(locale, "insights.quality.repo"),
     cell: (row) => (
-      <StatusBadge tone="neutral" strength="soft" className="font-mono">
+      <span className="text-(length:--typo-label-13-size) leading-(--typo-label-13-line) tracking-(--typo-label-13-tracking) font-(weight:--typo-label-13-weight)">
         {row.repo ?? "—"}
-      </StatusBadge>
+      </span>
     ),
   };
   const hotspotColumns: DataTableColumn<QualityMetrics["hotspot_files"][number]>[] = [
     ...(showRepo ? [hotspotRepoColumn] : []),
     {
       header: t(locale, "insights.quality.file"),
-      cell: (row) => <span className="font-mono text-(--text-primary)">{row.file_path}</span>,
+      cell: (row) => <code className="font-mono">{row.file_path}</code>,
     },
-    { header: t(locale, "insights.quality.findingsCount"), cell: (row) => row.total, align: "right" },
+    {
+      header: t(locale, "insights.quality.findingsCount"),
+      cell: (row) => <span className="font-mono">{row.total}</span>,
+      align: "right",
+    },
     {
       header: t(locale, "insights.severityMustFix"),
       cell: (row) => (
-        <span className="font-semibold text-(--tone-danger-fg)">{row.must_fix ?? row.open}</span>
+        <span className="font-mono">{row.must_fix ?? row.open}</span>
       ),
       align: "right",
+    },
+    {
+      header: tc(locale, "insights.quality.action"),
+      align: "right",
+      cell: (row) => {
+        const label = row.repo
+          ? tc(locale, "insights.hotspots.openQueue", { repo: row.repo })
+          : tc(locale, "insights.hotspots.openQueueAll");
+        return (
+          <a
+            href={hotspotQueueHref(row)}
+            aria-label={label}
+            title={label}
+            className="typo-meta-12 font-mono text-(length:--typo-meta-12-size) leading-(--typo-meta-12-line) tracking-(--typo-meta-12-tracking) text-(--text-muted) underline-offset-2 hover:text-(--text-primary) hover:underline mobile:inline-flex mobile:items-center mobile:min-h-11"
+          >
+            {`${tc(locale, "insights.hotspots.viewQueue")} →`}
+          </a>
+        );
+      },
     },
   ];
   const botColumns: DataTableColumn<QualityMetrics["by_bot"][number]>[] = [
@@ -1304,14 +1473,14 @@ export function QualityMetricsSection({
 
   return (
     <div data-slot="insights-quality" className="flex flex-col gap-3.5">
-      <div data-slot="insights-quality-kpis" className="grid auto-rows-fr grid-cols-2 gap-3 lg:grid-cols-4">
+      <div data-slot="insights-quality-kpis" className={cn(KPI_STRIP_CLASS, "grid-cols-2 lg:grid-cols-4")}>
         {kpis.map((cell) => (
           <KpiCard
             key={cell.label}
+            locale={locale}
             slot="insights-quality-kpi"
             label={cell.label}
             value={cell.value}
-            valueClassName={cell.valueClassName}
             title={cell.title}
           />
         ))}
@@ -1341,17 +1510,27 @@ export function QualityMetricsSection({
             <p className="text-xs text-(--text-muted)">{t(locale, "insights.quality.noUnverifiable")}</p>
           ) : (
             <>
-              <div>
-                {allReasons.map((row) => (
-                  <div
-                    key={row.reason}
-                    data-slot="unverifiable-reason-row"
-                    className="flex items-center justify-between gap-2 border-b border-(--border-subtle) py-2 text-xs last:border-b-0"
-                  >
-                    <span className="text-(--text-muted)">{formatUnverifiableReason(locale, row.reason)}</span>
-                    <span className="font-mono tabular-nums text-(--text-secondary)">{row.count}</span>
-                  </div>
-                ))}
+              <div className="flex flex-col gap-2.5">
+                {allReasons.map((row) => {
+                  const pct = reasonTotal === 0 ? 0 : Math.round((row.count / reasonTotal) * 100);
+                  return (
+                    <div key={row.reason} data-slot="unverifiable-reason-row">
+                      <div className="flex items-baseline justify-between gap-2 text-xs">
+                        <span className="text-(--text-secondary)">
+                          {formatUnverifiableReason(locale, row.reason)}
+                        </span>
+                        <span className="font-mono tabular-nums text-(--text-muted)">{pct}%</span>
+                      </div>
+                      <span className="mt-1 block h-2 overflow-hidden rounded-(--radius-pill) bg-(--surface-recessed)">
+                        <span
+                          data-slot="unverifiable-reason-bar"
+                          className="block h-full rounded-(--radius-pill) bg-(--tone-warn-fg) opacity-80"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
               <p className="mt-2 text-xs text-(--text-muted)">
                 {t(locale, "insights.quality.topReasons", { reasons: topReasonsLine })}
@@ -1367,6 +1546,7 @@ export function QualityMetricsSection({
         rows={metrics.hotspot_files}
         rowKey={(row) => `${row.repo ?? ""}:${row.file_path}`}
         empty={t(locale, "insights.quality.emptyHotspots")}
+        warmRowHover
       />
       <InsightsCardTable
         dataSlot="insights-quality-bots"

@@ -420,14 +420,18 @@ describe("AC-6 Scoring V2 live UI finishing", () => {
     });
   });
 
-  test("Quality KPI cards stay two-line with breakdowns in hover tooltips instead of multi-line context walls", async () => {
+  test("Quality KPI cards keep label, value and delta row with breakdowns in hover tooltips instead of multi-line context walls", async () => {
     for (const locale of ["zh_CN", "en"] as const) {
       const html = renderToStaticMarkup(createElement(QualityMetricsSection, { locale, metrics: METRICS }));
       await withMarkup(html, (container) => {
         const kpis = [...container.querySelectorAll('[data-slot="insights-quality-kpi"]')];
         expect(kpis).toHaveLength(4);
         expect(container.querySelectorAll('[data-slot="insights-quality-kpi-context"]')).toHaveLength(0);
-        for (const kpi of kpis) expect(kpi.children).toHaveLength(2);
+        for (const kpi of kpis) {
+          expect(kpi.children).toHaveLength(3);
+          expect(kpi.querySelector('[data-slot="metric-value"]')).not.toBeNull();
+          expect(kpi.querySelector('[data-slot="kpi-delta"]')).not.toBeNull();
+        }
 
         const recheckTip = kpis[2]?.getAttribute("title");
         expect(recheckTip).toBe(

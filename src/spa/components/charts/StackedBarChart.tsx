@@ -1,8 +1,7 @@
-import { memo } from "react";
 import { Bar as RBar, BarChart as RBarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
 import { CHART_FRAME_HEIGHT } from "./chartMetrics";
-import { chartClasses, type ChartSlot } from "./chartSlots";
+import { CROSSHAIR_CURSOR, chartClasses, type ChartSlot } from "./chartSlots";
 import { formatDateLabel } from "./dateLabel";
 import { useContainerWidth } from "./useContainerWidth";
 
@@ -28,7 +27,7 @@ export interface StackedBucket {
 const LEGEND_H = 24;
 const CHART_H = CHART_FRAME_HEIGHT - LEGEND_H;
 const PAD_TOP = 4;
-const PAD_R = 8;
+const PAD_R = 20;
 const AXIS_H = 20;
 const Y_AXIS_W = 28;
 const X_LABEL_MAX_VISIBLE = 8;
@@ -57,7 +56,7 @@ export function stackedXAxisInterval(
   return step - 1;
 }
 
-export const StackedBarChart = memo(function StackedBarChart({
+export function StackedBarChart({
   buckets,
   series,
   ariaLabel,
@@ -65,6 +64,7 @@ export const StackedBarChart = memo(function StackedBarChart({
   formatTick,
   allowDecimals,
   axisWidth = Y_AXIS_W,
+  hideLegend = false,
 }: {
   buckets: readonly StackedBucket[];
   series: readonly StackedSeries[];
@@ -77,6 +77,8 @@ export const StackedBarChart = memo(function StackedBarChart({
   allowDecimals?: boolean;
   /** Y-axis width in px. */
   axisWidth?: number;
+  /** Suppress the internal bottom legend when the host card renders it in its header. */
+  hideLegend?: boolean;
 }) {
   const [containerRef, width] = useContainerWidth();
 
@@ -121,7 +123,7 @@ export const StackedBarChart = memo(function StackedBarChart({
           tickLine={false}
         />
         <Tooltip
-          cursor={false}
+          cursor={CROSSHAIR_CURSOR}
           labelFormatter={(bucket) => formatDateLabel(String(bucket))}
           formatter={formatValue === undefined ? undefined : (value) => formatValue(Number(value))}
           contentStyle={{
@@ -144,17 +146,19 @@ export const StackedBarChart = memo(function StackedBarChart({
           />
         ))}
       </RBarChart>
-      <div className="chart-legend">
-        {series.map((s) => (
-          <span key={s.key} className="chart-legend-item">
-            <span
-              className={`chart-legend-swatch ${chartClasses(s.slot).swatch}`}
-              aria-hidden="true"
-            />
-            <span className="chart-legend-label">{s.label}</span>
-          </span>
-        ))}
-      </div>
+      {hideLegend ? null : (
+        <div className="chart-legend">
+          {series.map((s) => (
+            <span key={s.key} className="chart-legend-item">
+              <span
+                className={`chart-legend-swatch ${chartClasses(s.slot).swatch}`}
+                aria-hidden="true"
+              />
+              <span className="chart-legend-label">{s.label}</span>
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   );
-});
+}

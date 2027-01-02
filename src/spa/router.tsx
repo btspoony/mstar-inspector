@@ -26,7 +26,7 @@ export function navigate(href: string): void {
 }
 
 export function usePathname(): string {
-  const [path, setPath] = useState(() => window.location.pathname);
+  const [path, setPath] = useState(() => (typeof window === "undefined" ? "" : window.location.pathname));
   useEffect(() => {
     const onPop = () => setPath(window.location.pathname);
     window.addEventListener("popstate", onPop);

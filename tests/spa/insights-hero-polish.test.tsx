@@ -176,16 +176,35 @@ describe("AC-6 Quality Insights hero polish", () => {
 
       const grid = container.querySelector('[data-slot="charts-grid"]')!;
       const costChart = grid.children[1]!;
+      expect(costChart.className).toContain("rounded-(--radius-container)");
       expect(costChart.querySelector(".chart-legend-swatch")?.className).toContain("chart-swatch-1");
+      expect(costChart.querySelector(".chart-legend")).toBeNull();
+      expect(costChart.querySelector('[data-slot="chart-csv"]')?.parentElement?.firstElementChild?.textContent).toContain(
+        "Cost",
+      );
+      const csvHeader = costChart.querySelector('[data-slot="chart-csv"]')?.parentElement;
+      expect(csvHeader?.getAttribute("class") ?? "").toContain("flex min-w-0 flex-wrap items-center gap-2");
+      expect(csvHeader?.parentElement?.getAttribute("class") ?? "").toContain(
+        "flex-wrap items-start justify-between gap-2",
+      );
       const costBars = [...costChart.querySelectorAll("path.recharts-rectangle")];
       expect(costBars.length).toBeGreaterThan(0);
       for (const bar of costBars) expect(bar.getAttribute("class")).toContain("chart-fill-1");
       expect(costChart.querySelectorAll(".chart-fill-4")).toHaveLength(0);
 
       for (const cell of cells) {
-        expect(cell.className).toContain("bg-(--surface-card)");
-        expect(cell.className).toContain("border-(--border-subtle)");
-        expect(cell.children).toHaveLength(2);
+        expect(cell.className).not.toContain("bg-(--surface-card)");
+        expect(cell.className).not.toContain("rounded-(--radius-control)");
+        expect(cell.querySelector(".typo-numeral-28")?.textContent?.trim()).not.toBe("");
+        expect(cell.children).toHaveLength(3);
+        const delta = cell.querySelector('[data-slot="kpi-delta"]');
+        expect(delta?.textContent).toBe("+0");
+        expect(delta?.getAttribute("class") ?? "").toContain("text-(--text-muted)");
+        expect(delta?.getAttribute("class") ?? "").not.toMatch(/tone-(?:success|danger)-fg/);
+        const deltaBaseline = cell.querySelector('[data-slot="kpi-delta-baseline"]');
+        expect(deltaBaseline?.textContent).toBe("vs previous");
+        expect(deltaBaseline?.getAttribute("class") ?? "").toContain("text-(--text-muted)");
+        expect(deltaBaseline?.previousElementSibling).toBe(delta ?? undefined);
       }
       const text = container.textContent ?? "";
       expect(text).not.toContain("Window total:");
@@ -239,7 +258,12 @@ describe("AC-6 Quality Insights hero polish", () => {
           for (const bar of lower) expect(bar.getAttribute("d") ?? "").not.toMatch(/A 4,4/);
           for (const bar of top) expect(bar.getAttribute("d") ?? "").toMatch(/A 4,4/);
         } else {
-          for (const bar of top) expect(bar.getAttribute("d") ?? "").toMatch(/A 4,4/);
+          expect(container.querySelectorAll(".recharts-rectangle")).toHaveLength(0);
+          const lineClasses = [...container.querySelectorAll("g.recharts-line")].map(
+            (node) => node.getAttribute("class") ?? "",
+          );
+          expect(lineClasses.some((cls) => cls.includes("chart-stroke-5"))).toBe(true);
+          expect(lineClasses.some((cls) => cls.includes("chart-stroke-1"))).toBe(true);
         }
       } finally {
         await unmount();
@@ -252,13 +276,20 @@ describe("AC-6 Quality Insights hero polish", () => {
     await withMarkup(zhHtml, (container) => {
       const labels = [...container.querySelectorAll(".chart-legend-label")].map((el) => el.textContent);
       expect(labels).toEqual(["必须修复", "建议修复", "可选改进", "细微提示", "审查", "发现"]);
+      expect(container.querySelectorAll(".chart-legend")).toHaveLength(0);
       expect(container.textContent).not.toContain("must-fix");
       expect(container.textContent).not.toContain("should-fix");
+      expect(
+        [...container.querySelectorAll('[data-slot="chart-subtitle"]')].map((el) => el.textContent),
+      ).toEqual(["必须修复占 29%，峰值在 建议修复", "窗口内共 42 次审查 · 42 个发现"]);
     });
     const enHtml = renderToStaticMarkup(createElement(InsightsRecordsView, { locale: "en", data: SUMMARY }));
     await withMarkup(enHtml, (container) => {
       const labels = [...container.querySelectorAll(".chart-legend-label")].map((el) => el.textContent);
       expect(labels).toEqual(["Must fix", "Should fix", "May fix", "Nit", "Reviews", "Findings"]);
+      expect(
+        [...container.querySelectorAll('[data-slot="chart-subtitle"]')].map((el) => el.textContent),
+      ).toEqual(["Must-fix 29%; peak Should fix", "In this window: 42 reviews · 42 findings"]);
     });
   });
 
@@ -419,8 +450,10 @@ describe("AC-6 Quality Insights hero polish", () => {
       const trendCards = page.container.querySelectorAll('[data-slot="insights-kpi"]');
       expect(trendCards).toHaveLength(3);
       for (const card of trendCards) {
-        expect(card.children).toHaveLength(2);
-        expect(card.className).toContain("bg-(--surface-card)");
+        expect(card.children).toHaveLength(3);
+        expect(card.className).not.toContain("bg-(--surface-card)");
+        expect(card.querySelector(".typo-numeral-28")?.textContent?.trim()).not.toBe("");
+        expect(card.querySelector('[data-slot="kpi-delta"]')?.textContent).toBe("+0");
       }
 
       await page.clickTab("质量与热点");

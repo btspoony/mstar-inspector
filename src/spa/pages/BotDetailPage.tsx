@@ -166,7 +166,7 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
         <a
           href={botsHref}
           onClick={(event) => spaClick(botsHref, event)}
-          className="inline-flex w-fit items-center gap-1 text-xs text-(--text-muted) hover:text-(--text-primary)"
+          className="inline-flex w-fit items-center gap-1 text-xs text-(--text-muted) hover:text-(--text-primary) mobile:min-h-11"
         >
           <ArrowLeft aria-hidden="true" className="size-3.5" />
           {t(locale, "botDetail.backToBots")}
@@ -429,7 +429,7 @@ function BotMountsSection({ locale, overview }: { locale: SpaBoot["locale"]; ove
                 <a
                   href={href}
                   onClick={(event) => spaClick(href, event)}
-                  className="font-medium text-(--text-primary) hover:underline"
+                  className="font-medium text-(--text-primary) hover:underline mobile:inline-flex mobile:items-center mobile:min-h-11"
                 >
                   {mounted.name}
                 </a>
@@ -502,12 +502,14 @@ function BotProfileEditor({
             saveProfile(app.name ?? "", description.trim() === "" ? null : description)
           }
           editor={
-            <textarea
-              aria-label={t(locale, "botDetail.identity.description")}
-              className="min-h-20 w-full rounded-sm border border-input bg-transparent px-3 py-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
-              value={description}
-              onChange={(event) => setDescription(event.target.value)}
-            />
+            <div className="orbit-field rounded-(--radius-control)">
+              <textarea
+                aria-label={t(locale, "botDetail.identity.description")}
+                className="min-h-20 w-full rounded-(--radius-control) bg-transparent px-3 py-2 text-sm text-(--text-primary) outline-none placeholder:text-(--text-muted) disabled:cursor-not-allowed disabled:opacity-50"
+                value={description}
+                onChange={(event) => setDescription(event.target.value)}
+              />
+            </div>
           }
         />
       </div>
@@ -583,7 +585,7 @@ function BotArchiveSection({
           </DialogHeader>
           <DialogFooter>
             <DialogClose asChild>
-              <Button variant="outline" disabled={busy}>
+              <Button variant="outline" className="orbit-capsule mobile:min-h-11" disabled={busy}>
                 {t(locale, "common.cancel")}
               </Button>
             </DialogClose>

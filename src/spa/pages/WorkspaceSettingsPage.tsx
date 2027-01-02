@@ -364,16 +364,18 @@ function WorkspaceBotPrPolicyRow({
               <label htmlFor={allowlistId} className="text-xs font-medium text-(--text-secondary)">
                 {t(locale, "workspace.botPrPolicyAllowlistLabel")}
               </label>
-              <textarea
-                id={allowlistId}
-                value={allowlistText}
-                disabled={loading || saving || busy}
-                placeholder={t(locale, "workspace.botPrPolicyAllowlistPlaceholder")}
-                aria-invalid={validationError !== null ? true : undefined}
-                aria-describedby={validationError !== null ? allowlistErrorId : undefined}
-                onChange={(event) => setAllowlistText(event.target.value)}
-                className="min-h-24 w-full max-w-md rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
-              />
+              <div className="orbit-field max-w-md rounded-(--radius-control)">
+                <textarea
+                  id={allowlistId}
+                  value={allowlistText}
+                  disabled={loading || saving || busy}
+                  placeholder={t(locale, "workspace.botPrPolicyAllowlistPlaceholder")}
+                  aria-invalid={validationError !== null ? true : undefined}
+                  aria-describedby={validationError !== null ? allowlistErrorId : undefined}
+                  onChange={(event) => setAllowlistText(event.target.value)}
+                  className="min-h-24 w-full rounded-(--radius-control) bg-transparent px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) disabled:cursor-not-allowed disabled:opacity-50"
+                />
+              </div>
               <p className="text-xs text-(--text-muted)">
                 {t(locale, "workspace.botPrPolicyAllowlistHint", {
                   max: BOT_PR_ALLOWLIST_MAX_ENTRIES,
