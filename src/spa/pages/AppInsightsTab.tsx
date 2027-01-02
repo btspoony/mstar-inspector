@@ -1373,7 +1373,7 @@ export function QualityMetricsSection({
   };
   const hotspotRepoColumn: DataTableColumn<QualityMetrics["hotspot_files"][number]> = {
     header: t(locale, "insights.quality.repo"),
-    cell: (row) => <span>{row.repo ?? "—"}</span>,
+    cell: (row) => <span className="text-[13px] font-medium">{row.repo ?? "—"}</span>,
   };
   const hotspotColumns: DataTableColumn<QualityMetrics["hotspot_files"][number]>[] = [
     ...(showRepo ? [hotspotRepoColumn] : []),
@@ -1381,16 +1381,21 @@ export function QualityMetricsSection({
       header: t(locale, "insights.quality.file"),
       cell: (row) => <code className="font-mono">{row.file_path}</code>,
     },
-    { header: t(locale, "insights.quality.findingsCount"), cell: (row) => row.total, align: "right" },
+    {
+      header: t(locale, "insights.quality.findingsCount"),
+      cell: (row) => <span className="font-mono">{row.total}</span>,
+      align: "right",
+    },
     {
       header: t(locale, "insights.severityMustFix"),
       cell: (row) => (
-        <span className="font-semibold">{row.must_fix ?? row.open}</span>
+        <span className="font-mono font-semibold">{row.must_fix ?? row.open}</span>
       ),
       align: "right",
     },
     {
       header: tc(locale, "insights.quality.action"),
+      align: "right",
       cell: (row) => {
         const label = row.repo
           ? tc(locale, "insights.hotspots.openQueue", { repo: row.repo })
