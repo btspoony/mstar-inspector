@@ -20,6 +20,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  InsetWell,
   StatusBadge,
   Tabs,
   TabsContent,
@@ -880,8 +881,9 @@ export function AddRepositoryDialogBody({
                 </Button>
               </div>
             ) : visibleApps.length > 0 ? (
-              <div
-                className="flex max-h-52 flex-col divide-y divide-(--border-subtle) overflow-y-auto"
+              <InsetWell
+                variant="list"
+                className="max-h-52 overflow-y-auto"
                 role="group"
                 aria-label={t(locale, "targets.addDialog.appLabel")}
               >
@@ -1006,7 +1008,7 @@ export function AddRepositoryDialogBody({
                     </button>
                   );
                 })}
-              </div>
+              </InsetWell>
             ) : null}
           </section>
 

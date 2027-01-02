@@ -24,6 +24,8 @@ import {
   DialogTitle,
   Button,
   FlowSection,
+  InsetWell,
+  InsetWellRow,
   StatusBadge,
   Tabs,
   TabsContent,
@@ -1160,20 +1162,22 @@ export function InstalledAppFace({
           )}
           className="rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4 first:pt-4 last:pb-4"
         >
-          <ul data-slot="installed-roster" className="flex flex-col divide-y divide-(--border-subtle)">
+          <InsetWell as="ul" variant="list" data-slot="installed-roster">
             {installations.map((row) => (
-              <li
+              <InsetWellRow
+                as="li"
+                density="compact"
                 key={row.installation_id}
                 data-installation-id={String(row.installation_id)}
-                className="flex flex-wrap items-center justify-between gap-2 px-2 py-2 text-sm transition-colors hover:bg-(--surface-inset)"
+                className="flex flex-wrap items-center justify-between gap-2 text-sm"
               >
                 <span className="font-medium text-(--text-primary)">{row.account_login ?? t(locale, "common.time.unknown")}</span>
                 <span className="font-mono text-xs text-(--text-muted) tabular-nums">
                   {row.installation_id}
                 </span>
-              </li>
+              </InsetWellRow>
             ))}
-          </ul>
+          </InsetWell>
         </FlowSection>
       ) : null}
       <InstalledChainSection

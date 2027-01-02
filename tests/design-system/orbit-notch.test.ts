@@ -4,7 +4,8 @@ import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { StatusBadge } from "../../src/design-system";
+import { StatusBadge, buttonVariants } from "../../src/design-system";
+import { components } from "../../src/design-system/tokens/components";
 
 const REPO = join(import.meta.dir, "../..");
 
@@ -112,6 +113,27 @@ describe("orbit-notch CSS grammar in shadcn-theme.css", () => {
         selector !== undefined,
     );
     expect(ringRule).toBeDefined();
+  });
+
+  test("sidebar hover shares the active silhouette on desktop and pill fallback elsewhere", () => {
+    expect(THEME_CSS).toMatch(/\[data-slot="sidebar-menu-button"\],\s*\.orbit-nav-item\s*\{[^}]*border-radius:\s*999px/);
+    expect(FUSED_MEDIA).toMatch(/border-radius:\s*18px\s+0\s+0\s+18px/);
+    expect(FUSED_MEDIA).toMatch(/border-right:\s*0\b/);
+    expect(FUSED_MEDIA).toContain("var(--orbit-fill-nav-tab)");
+    expect(FUSED_MEDIA).toContain("var(--orbit-rim-nav-tab)");
+    const navFillLines = THEME_CSS.split("\n").filter((line) => line.includes("--orbit-fill-nav:"));
+    expect(navFillLines.length).toBeGreaterThan(0);
+    for (const line of navFillLines) {
+      expect(line).not.toContain("--surface-raised");
+    }
+  });
+
+  test("button-secondary stays legible inside surface-card panels through tokens and primitive", () => {
+    expect(components["button-secondary-bg"]).not.toBe(components["card-bg"]);
+    const secondaryClasses = buttonVariants({ variant: "secondary" });
+    expect(secondaryClasses).toContain("border-(--button-secondary-border)");
+    expect(THEME_CSS).toMatch(/--secondary:\s*var\(--button-secondary-bg\)/);
+    expect(THEME_CSS).toContain('[data-variant="secondary"]:not(:disabled):hover');
   });
 });
 

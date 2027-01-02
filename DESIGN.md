@@ -454,9 +454,9 @@ components:
     padding: "0 12px"
     height: 30px
   button-secondary:
-    backgroundColor: "{colors.surface-card}"
+    backgroundColor: "{colors.surface-raised}"
     textColor: "{colors.text-primary}"
-    borderColor: "{colors.border-strong}"
+    borderColor: "{colors.border-default}"
     typography: "{typography.button-13}"
     rounded: "{rounded.sm}"
     padding: "0 12px"
@@ -1192,7 +1192,12 @@ highlight bars.
 2. **Whisper orbital hover** — a `1px` `conic-gradient` rim (`42–54%` brass
    `brand-mark-gold` flowing into `34–46%` lavender `tone-accent-fg` across the
    border box) on nav items, buttons, inputs, pickers, palette items, checkboxes
-   and toggles; row hover suppresses the adjacent divider hairlines.
+   and toggles; row hover suppresses the adjacent divider hairlines. On the
+   desktop expanded sidebar (`@media (min-width: 851px)`), nav hover shares the
+   open-right `18px 0 0 18px` (`border-right: 0`) silhouette and arc angle
+   (`--orbit-rim-nav-tab` / `--orbit-fill-nav-tab`) fading seamlessly to opaque
+   `surface-shell` at calmer contrast than the active `surface-page` tab; the
+   collapsed rail and mobile drawer share the closed `999px` pill silhouette.
 3. **Active / focus** — the desktop expanded sidebar renders a fused
    concave-fillet tab that erases the shell seam (`margin-right: -1px` with
    radial fillets), scoped strictly inside `@media (min-width: 851px)`. The
@@ -1223,7 +1228,9 @@ Variants: `button-primary` (monochrome solid `tone-accent-solid` + `on-brand`
 label — ivory `#ede5d3` on `#0b1524` in dark, midnight `#13233a` on `#faf7f0`
 in light; hover is the `brand-600` step `#c9ced8` dark / `#34445a` light — and
 `border` duplicates the fill so the ops variant can change the edge alone),
-`button-secondary` (card surface + strong edge), `button-ghost`
+`button-secondary` (raised surface + default hairline edge, distinct from
+`surface-card` containers, rendered through `--button-secondary-bg` /
+`--button-secondary-border`), `button-ghost`
 (muted label, no fill), `button-danger` (the danger tone's soft faces),
 `button-disabled` (inset fill + faint label + `not-allowed`; a disabled
 placeholder must never look like a clickable primary). Sizes ride the height
@@ -1286,6 +1293,18 @@ own `px-5 py-3.5` inset and bottom hairline, and a `DataTable` inside a flush
 card drops its own border and radius (`bare`). A settings page never mixes
 `FlowSection`, `GroupCard`/`ListRow` and `SettingsCard`: each logical group is
 one `SettingsCard` stacked at `gap-4`.
+
+### InsetWell
+
+`InsetWell` and `InsetWellRow` (`src/design-system/patterns/inset-well.tsx`,
+exported from `@design-system`) are the canonical resting sub-panel sitting
+inside a `surface-card` container or dialog so nested lists, rosters, picker
+groups and empty/upgrade notices stay clearly bounded without hover. The well
+paints `surface-page` with a `1px` `border-default` hairline on the control
+radius (`6px`) in three variants: `list` (`divide-y` with `border-subtle` and
+`overflow-hidden`), `dashed` (`border-dashed`, centered notice slot) and
+`plain` (`p-4` block). `InsetWellRow` supplies `default` (`px-4 py-3.5`) or
+`compact` (`px-3.5 py-2.5`) padding with contained `surface-inset` hover.
 
 ### ReviewHistoryRow
 
@@ -1493,8 +1512,10 @@ instead of restating them — and the settings/commercial faces live in
   the footer `平台运营`. Active item: on the desktop expanded rail
   (`@media (min-width: 851px)`) the fused concave-fillet orbit-notch tab
   erases the seam; the collapsed rail and mobile drawer keep the closed
-  `999px` orbit pill. No vertical edge marker exists; hover wears the whisper
-  orbital rim, and muted meta uses `text-secondary`.
+  `999px` orbit pill. No vertical edge marker exists; expanded desktop hover
+  shares the open-right `18px` whisper arc (`--orbit-rim-nav-tab` /
+  `--orbit-fill-nav-tab`, fading to `surface-shell`), collapsed/mobile hover
+  shares the `999px` pill rim, and muted meta uses `text-secondary`.
 - **Tabs** — two faces, one component, chosen by `variant` at the
   consumption site: the **page-level line tab** (full-width list over a
   bottom hairline, `label-13` triggers, 36px `tab-h` bar, active =
