@@ -258,13 +258,6 @@ async function mountInsights(options: {
   };
 }
 
-function expectCrosshairTooltip(_fileName: string): void {
-  expect(CROSSHAIR_CURSOR.stroke).toMatch(/^var\(--border-(?:strong|default)\)$/);
-  expect(CROSSHAIR_CURSOR.fill).toBe("transparent");
-  expect(CROSSHAIR_CURSOR.strokeWidth).toBe(1);
-  expect(CROSSHAIR_CURSOR.strokeDasharray.length).toBeGreaterThan(0);
-}
-
 describe("insights hairline KPI contract", () => {
   test("trend, quality and token-usage KPI strips render hairline cells with numeral-28 values", async () => {
     const trendHtml = renderToStaticMarkup(
@@ -392,9 +385,13 @@ describe("insights honest empty states", () => {
 });
 
 describe("insights charts and hotspots", () => {
-  test("trend and stacked charts use a non-false crosshair tooltip and a pill CSV export trigger", async () => {
-    expectCrosshairTooltip("TrendChart.tsx");
-    expectCrosshairTooltip("StackedBarChart.tsx");
+  test("trend and stacked charts share the crosshair cursor config and render a pill CSV export trigger", async () => {
+    // Hover rendering of this shared cursor is proven in charts-recharts.test.tsx
+    // ("hovering either chart renders the shared crosshair cursor").
+    expect(CROSSHAIR_CURSOR.stroke).toMatch(/^var\(--border-(?:strong|default)\)$/);
+    expect(CROSSHAIR_CURSOR.fill).toBe("transparent");
+    expect(CROSSHAIR_CURSOR.strokeWidth).toBe(1);
+    expect(CROSSHAIR_CURSOR.strokeDasharray.length).toBeGreaterThan(0);
     expect(typeof TrendChart).toBe("function");
     expect(typeof StackedBarChart).toBe("function");
 

@@ -95,7 +95,8 @@ describe("unified tab and control grammar (AC-3)", () => {
     expect(active).toContain('data-section="quality"');
     expect(active).toContain('aria-selected="true"');
 
-    expect(html).toContain("border-b border-(--border-subtle)");
+    const [tabsRowTag = ""] = html.match(/<div[^>]*><div[^>]*role="tablist"/) ?? [];
+    expect(tabsRowTag).toContain("border-b border-(--border-subtle)");
     const [segmentTag = ""] = html.match(/<div[^>]*data-slot="insights-window-segment"[^>]*>/) ?? [];
     expect(segmentTag).toContain('role="group"');
     expect(segmentTag).toContain("rounded-(--radius-pill)");

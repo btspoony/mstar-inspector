@@ -12,6 +12,7 @@ afterAll(cleanup);
 
 const { BarChart, Bar, XAxis, YAxis } = await import("recharts");
 const { TrendChart } = await import("../../src/spa/components/charts/TrendChart");
+const { StackedBarChart } = await import("../../src/spa/components/charts/StackedBarChart");
 const { attachWidthObserver, DEFAULT_CHART_WIDTH } = await import(
   "../../src/spa/components/charts/useContainerWidth"
 );
@@ -197,7 +198,7 @@ describe("measured-width pin (v0.3.4 — true-size chart rendering)", () => {
       expect(wideTicks.length).toBe(7);
       expect(wideTicks.map((tick) => tick.text)).toEqual(["12/1", "12/3", "12/5", "12/7", "12/9", "12/11", "12/13"]);
 
-      // Fixed >8 -> interval 1 would keep 7 ticks here; measured 200 px must widen to interval 2 (5 ticks).
+      // Fixed >8 -> interval 1 would keep 7 ticks here; measured 200 px widens to interval 3 (4 ticks).
       const narrowWidth = 200;
       await act(async () => {
         for (const stub of StubResizeObserver.instances) {
@@ -309,6 +310,57 @@ describe("trend card client render (day and week window faces)", () => {
     expect(html).not.toContain("responsive-container");
     expect(lineCurves(html)).toHaveLength(2);
     expect(html).toContain("9/9");
+  });
+
+  test("hovering either chart renders the shared crosshair cursor from CROSSHAIR_CURSOR", async () => {
+    const hoverCursor = async (el: ReactElement) => {
+      const { container, cleanup: unmount } = await mountDom(el);
+      try {
+        const wrapper = container.querySelector(".recharts-wrapper") ?? container.querySelector("svg");
+        expect(wrapper).not.toBeNull();
+        await act(async () => {
+          wrapper!.dispatchEvent(
+            new win.MouseEvent("mousemove", { bubbles: true, clientX: 120, clientY: 60 }) as unknown as Event,
+          );
+        });
+        await act(async () => Bun.sleep(30));
+        return container.querySelector(".recharts-tooltip-cursor");
+      } finally {
+        await unmount();
+      }
+    };
+
+    const trendCursor = await hoverCursor(
+      createElement(TrendChart, {
+        points: insightsTrendPoints(DAY_WINDOW).map((row) => ({
+          week: row.bucket_start,
+          reviews: row.reviews,
+          findings: row.findings,
+        })),
+        seriesLabels: { reviews: "Reviews", findings: "Findings" },
+        ariaLabel: "Trend",
+      }),
+    );
+    expect(trendCursor).not.toBeNull();
+    expect(trendCursor?.getAttribute("stroke")).toBe("var(--border-strong)");
+    expect(trendCursor?.getAttribute("stroke-dasharray")).toBe("3 3");
+
+    const barCursor = await hoverCursor(
+      createElement(StackedBarChart, {
+        buckets: [
+          { bucket_start: "2026-09-07", granularity: "week", values: { "must-fix": 2, "should-fix": 1 } },
+          { bucket_start: "2026-09-14", granularity: "week", values: { "must-fix": 1, "should-fix": 0 } },
+        ],
+        series: [
+          { key: "must-fix", label: "Must fix", slot: 1 },
+          { key: "should-fix", label: "Should fix", slot: 2 },
+        ],
+        ariaLabel: "Findings by severity",
+      }),
+    );
+    expect(barCursor).not.toBeNull();
+    expect(barCursor?.getAttribute("stroke")).toBe("var(--border-strong)");
+    expect(barCursor?.getAttribute("stroke-dasharray")).toBe("3 3");
   });
 
   test("week-window face: the zero-filled empty week stays on the axis at fixed size", async () => {
