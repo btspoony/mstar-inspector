@@ -1389,7 +1389,7 @@ export function QualityMetricsSection({
     {
       header: t(locale, "insights.severityMustFix"),
       cell: (row) => (
-        <span className="font-mono font-semibold">{row.must_fix ?? row.open}</span>
+        <span className="font-mono">{row.must_fix ?? row.open}</span>
       ),
       align: "right",
     },
