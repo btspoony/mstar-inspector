@@ -596,7 +596,8 @@ function InsightsCardTable<T>({
                     <td
                       key={index}
                       className={cn(
-                        "whitespace-nowrap px-3 py-2 text-(--text-secondary)",
+                        "whitespace-nowrap px-3 text-(--text-secondary)",
+                        warmRowHover ? "py-3" : "py-2",
                         warmRowHover && index === 0 && "group-hover:text-(--brand-mark-gold)",
                         column.align === "right" && "text-right tabular-nums",
                         column.className,
