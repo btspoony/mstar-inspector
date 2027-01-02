@@ -1386,6 +1386,7 @@ export const en = {
     planUsageLowBalance:
       "Credits are running low. New reviews will pause once available Credits reach zero.",
     topUpCta: "Top up Credits",
+    topUpPillCreditsLabel: "Credits",
     topUpPillLowAction: "Low",
     topUpPillTopUpAction: "Top up",
     topUpAdminOnlyHint: "Only owners and admins can top up Credits.",
@@ -2207,6 +2208,11 @@ export const en = {
     heading: "Connect {client} to a workspace",
     lede:
       "Choose a workspace to grant this MCP client access. You can revoke it later in Workspace Settings.",
+    scopeSummary: "Requested scope: {scope}",
+    scopeReadOnly:
+      "Read-only access: this client can read workspace review data and cannot change anything.",
+    scopeWriteWarning:
+      "Write access requested (mcp:write): this client can record finding feedback and trigger review reruns in the chosen workspace.",
     noWorkspaces: "No workspaces where you are an owner or admin.",
     proRequired: "Pro required",
     upgradeToPro: "Upgrade to Pro",
@@ -2231,6 +2237,7 @@ export const en = {
       chooseWorkspace: "Choose a workspace to continue.",
       workspacePermission: "You do not have permission to manage this workspace.",
       proRequired: "Remote MCP requires a Pro workspace plan.",
+      rateLimited: "Too many authorization requests. Try again later.",
     },
   },
 };

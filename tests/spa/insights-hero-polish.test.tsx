@@ -196,15 +196,9 @@ describe("AC-6 Quality Insights hero polish", () => {
         expect(cell.className).not.toContain("bg-(--surface-card)");
         expect(cell.className).not.toContain("rounded-(--radius-control)");
         expect(cell.querySelector(".typo-numeral-28")?.textContent?.trim()).not.toBe("");
-        expect(cell.children).toHaveLength(3);
-        const delta = cell.querySelector('[data-slot="kpi-delta"]');
-        expect(delta?.textContent).toBe("+0");
-        expect(delta?.getAttribute("class") ?? "").toContain("text-(--text-muted)");
-        expect(delta?.getAttribute("class") ?? "").not.toMatch(/tone-(?:success|danger)-fg/);
-        const deltaBaseline = cell.querySelector('[data-slot="kpi-delta-baseline"]');
-        expect(deltaBaseline?.textContent).toBe("vs previous");
-        expect(deltaBaseline?.getAttribute("class") ?? "").toContain("text-(--text-muted)");
-        expect(deltaBaseline?.previousElementSibling).toBe(delta ?? undefined);
+        expect(cell.children).toHaveLength(2);
+        expect(cell.querySelector('[data-slot="kpi-delta"]')).toBeNull();
+        expect(cell.querySelector('[data-slot="kpi-delta-baseline"]')).toBeNull();
       }
       const text = container.textContent ?? "";
       expect(text).not.toContain("Window total:");
@@ -450,10 +444,10 @@ describe("AC-6 Quality Insights hero polish", () => {
       const trendCards = page.container.querySelectorAll('[data-slot="insights-kpi"]');
       expect(trendCards).toHaveLength(3);
       for (const card of trendCards) {
-        expect(card.children).toHaveLength(3);
+        expect(card.children).toHaveLength(2);
         expect(card.className).not.toContain("bg-(--surface-card)");
         expect(card.querySelector(".typo-numeral-28")?.textContent?.trim()).not.toBe("");
-        expect(card.querySelector('[data-slot="kpi-delta"]')?.textContent).toBe("+0");
+        expect(card.querySelector('[data-slot="kpi-delta"]')).toBeNull();
       }
 
       await page.clickTab("质量与热点");

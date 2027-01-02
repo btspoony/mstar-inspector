@@ -57,6 +57,8 @@ export function prQueueGroupOf(row: PullRequestRow): PrQueueGroupId {
     verdict.includes("blocked") ||
     verdict.includes("needs fixes") ||
     verdict.includes("needs-fixes") ||
+    verdict.includes("request_changes") ||
+    verdict.includes("fix prompt") ||
     verdict.includes("incomplete") ||
     row.failure_count > 0 ||
     row.reviewing.state === "unknown"
@@ -440,7 +442,7 @@ export function PrQueueStream({
                 </span>
               </div>
               <div
-                role="table"
+                role="grid"
                 aria-label={groupLabel}
                 className="flex min-w-0 flex-col overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card) mobile:border-t-0"
               >
@@ -549,6 +551,7 @@ export function PrQueueStream({
                         )}
                       >
                         <div
+                          role="gridcell"
                           data-slot="queue-zone-pr"
                           className="flex min-w-0 flex-col mobile:col-start-1 mobile:row-start-1"
                         >
@@ -628,6 +631,7 @@ export function PrQueueStream({
                           </div>
                         </div>
                         <div
+                          role="gridcell"
                           data-slot="queue-zone-summary"
                           className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs mobile:col-span-2 mobile:row-start-2"
                         >
@@ -675,6 +679,7 @@ export function PrQueueStream({
                           </span>
                         </div>
                         <div
+                          role="gridcell"
                           data-slot="queue-zone-round"
                           className="flex min-w-0 items-center justify-end mobile:col-start-1 mobile:row-start-3 mobile:justify-start"
                         >
@@ -685,6 +690,7 @@ export function PrQueueStream({
                           ) : null}
                         </div>
                         <div
+                          role="gridcell"
                           data-slot="queue-zone-score"
                           className="flex min-w-0 items-center justify-end mobile:col-start-2 mobile:row-start-3 mobile:justify-self-end"
                         >
@@ -700,6 +706,7 @@ export function PrQueueStream({
                           ) : null}
                         </div>
                         <div
+                          role="gridcell"
                           data-slot="queue-zone-time"
                           title={row.last_seen_at}
                           className="flex min-w-0 items-center justify-end text-xs whitespace-nowrap tabular-nums text-(--text-faint) mobile:col-start-2 mobile:row-start-1 mobile:justify-self-end"

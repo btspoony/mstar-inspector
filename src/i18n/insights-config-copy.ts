@@ -8,7 +8,6 @@ const enCopy = {
       viewQueue: "View queue",
     },
     kpi: {
-      zeroDelta: "+0",
       vsPrev: "vs previous",
     },
     quality: {
@@ -70,7 +69,6 @@ const zhCopy: CopyShape<typeof enCopy> = {
       viewQueue: "在队列查看",
     },
     kpi: {
-      zeroDelta: "+0",
       vsPrev: "较上一期",
     },
     quality: {

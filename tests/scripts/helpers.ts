@@ -11,6 +11,17 @@ export function disposeTempRoot(root: string): void {
   rmSync(root, { recursive: true, force: true });
 }
 
+export type WorkflowStepLike = { "continue-on-error"?: boolean };
+export type WorkflowJobLike = WorkflowStepLike & { steps?: readonly WorkflowStepLike[] };
+
+/** True when a guard job or any of its steps masks failure with continue-on-error. */
+export function guardMasksFailure(job: WorkflowJobLike): boolean {
+  return (
+    job["continue-on-error"] === true ||
+    (job.steps ?? []).some((step) => step["continue-on-error"] === true)
+  );
+}
+
 /** Write `content` at `root/<rel>`, creating parent directories. */
 export function writeAt(root: string, rel: string, content: string): string {
   const path = join(root, rel);

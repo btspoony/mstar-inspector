@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode, type SubmitEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type SubmitEvent } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { t, type Locale } from "../../i18n";
 import {
@@ -33,6 +33,7 @@ import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
+import { usePathname } from "../router";
 import { effectiveMembership } from "../workspace-memberships";
 import {
   canInviteMembers,
@@ -315,7 +316,8 @@ export function MembersList({
 
 export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedded?: boolean }) {
   const locale = boot.locale;
-  const base = apiBase();
+  const pathname = usePathname();
+  const base = apiBase(pathname);
   const addressedRef = base === "/dashboard" ? null : base.slice("/dashboard/".length);
   const knownRole = effectiveMembership(boot, addressedRef)?.role ?? null;
   const [members, setMembers] = useState<MemberRow[] | null>(null);
@@ -330,14 +332,17 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
   const [inviteError, setInviteError] = useState<{ kind: NoticeKind; message: string } | null>(null);
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [busy, setBusy] = useState(false);
+  const loadSeq = useRef(0);
 
   const roleLabel = (role: WorkspaceRole): string => t(locale, `members.role.${role}`);
 
   const load = useCallback(
     async ({ background = false }: { background?: boolean } = {}): Promise<boolean> => {
+      const seq = ++loadSeq.current;
       if (!background) setState("loading");
       try {
         const payload = await loadMembersPage(base, knownRole);
+        if (seq !== loadSeq.current) return false;
         if (!payload) {
           if (background) setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
           else setState("error");
@@ -350,6 +355,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
         setState("ok");
         return true;
       } catch {
+        if (seq !== loadSeq.current) return false;
         if (background) setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
         else setState("error");
         return false;

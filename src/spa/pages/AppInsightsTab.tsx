@@ -56,7 +56,7 @@ import { FeedbackPromotionCandidatesCard } from "./FeedbackPromotionCandidatesCa
 function canManageFromBoot(boot: SpaBoot, workspaceRef?: string | null): boolean {
   const ref = workspaceRef ?? boot.workspaceRef;
   const membership = (boot.memberships ?? []).find((row) => row.id === ref || row.slug === ref);
-  return membership === undefined ? true : membership.role === "owner" || membership.role === "admin";
+  return membership === undefined ? false : membership.role === "owner" || membership.role === "admin";
 }
 
 /**
@@ -89,9 +89,20 @@ export function AppInsightsTab({
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [reloadNonce, setReloadNonce] = useState(0);
   const scopeKey = readScopeKey(scope);
+  const scopeIdentity = `${workspaceRef ?? ""}|${scopeKey}`;
+  const [boundScope, setBoundScope] = useState(scopeIdentity);
   const isTargetScope = scope.kind === "target";
   // Target id is authoritative: the target face has no repo filter (QC1-001).
   const repo = isTargetScope ? "" : search.repo;
+
+  // Clear synchronously before paint on workspace/scope switch; same-scope
+  // window/repo refetches keep the settled content mounted.
+  if (boundScope !== scopeIdentity) {
+    setBoundScope(scopeIdentity);
+    setData(null);
+    setQuality(null);
+    setState("loading");
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -365,7 +376,17 @@ export function TokenUsageSection({
   const [data, setData] = useState<TokenUsagePayload | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const scopeKey = readScopeKey(scope);
+  const scopeIdentity = `${workspaceRef ?? ""}|${scopeKey}`;
+  const [boundScope, setBoundScope] = useState(scopeIdentity);
   const wireRepo = scope.kind === "workspace" ? repo : "";
+
+  // Clear synchronously before paint on workspace/scope switch; same-scope
+  // window/repo refetches keep the settled content mounted.
+  if (boundScope !== scopeIdentity) {
+    setBoundScope(scopeIdentity);
+    setData(null);
+    setState("loading");
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -475,7 +496,7 @@ const KPI_CELL_CLASS =
 const KPI_META_CLASS =
   "typo-meta-12 text-(length:--typo-meta-12-size) leading-(--typo-meta-12-line) tracking-(--typo-meta-12-tracking) text-(--text-muted)";
 
-/** Dawn Brass hairline KPI cell: monochrome, label + numeral value + neutral delta, breakdown in hover `title`. */
+/** Dawn Brass hairline KPI cell: monochrome, label + numeral value + real delta when supplied, breakdown in hover `title`. */
 function KpiCard({
   locale,
   slot,
@@ -483,6 +504,7 @@ function KpiCard({
   value,
   title,
   ariaLabel,
+  delta,
   hideBaseline = false,
 }: {
   locale: SpaBoot["locale"];
@@ -491,6 +513,7 @@ function KpiCard({
   value: string | number;
   title?: string;
   ariaLabel?: string;
+  delta?: string;
   hideBaseline?: boolean;
 }) {
   return (
@@ -502,23 +525,25 @@ function KpiCard({
       >
         {value}
       </span>
-      <div className="mt-0.5 flex flex-wrap items-center justify-start gap-1">
-        <span
-          data-slot="kpi-delta"
-          title={tc(locale, "insights.kpi.vsPrev")}
-          className={cn(KPI_META_CLASS, "tabular-nums")}
-        >
-          {tc(locale, "insights.kpi.zeroDelta")}
-        </span>
-        {hideBaseline ? null : (
+      {delta === undefined ? null : (
+        <div className="mt-0.5 flex flex-wrap items-center justify-start gap-1">
           <span
-            data-slot="kpi-delta-baseline"
-            className={cn(KPI_META_CLASS, "text-(--text-muted)")}
+            data-slot="kpi-delta"
+            title={tc(locale, "insights.kpi.vsPrev")}
+            className={cn(KPI_META_CLASS, "tabular-nums")}
           >
-            {tc(locale, "insights.kpi.vsPrev")}
+            {delta}
           </span>
-        )}
-      </div>
+          {hideBaseline ? null : (
+            <span
+              data-slot="kpi-delta-baseline"
+              className={cn(KPI_META_CLASS, "text-(--text-muted)")}
+            >
+              {tc(locale, "insights.kpi.vsPrev")}
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 }

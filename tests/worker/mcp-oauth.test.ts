@@ -440,7 +440,7 @@ describe("MCP OAuth authorize GET", () => {
     expect(defaulted.status).toBe(302);
     const returnTo2 = new URL(defaulted.headers.get("location")!, ORIGIN).searchParams.get("return_to")!;
     const reqId2 = new URL(returnTo2, ORIGIN).searchParams.get("req")!;
-    expect((await getMcpOAuthAuthRequest(db, reqId2))!.scope).toBe("mcp:read mcp:write");
+    expect((await getMcpOAuthAuthRequest(db, reqId2))!.scope).toBe("mcp:read");
   });
 
   test("authenticated request renders CSP-safe picker with hashed CSRF cookie and Pro/Free states", async () => {
@@ -1085,8 +1085,8 @@ describe("MCP OAuth token exchange", () => {
     const defaultRes = await postToken(env, tokenFields(defaultCode.code, client.clientId));
     expect(defaultRes.status).toBe(200);
     const defaultBody = (await defaultRes.json()) as Record<string, unknown>;
-    expect(defaultBody.scope).toBe("mcp:read mcp:write");
-    expect(storedScopes()).toEqual([JSON.stringify(["mcp:read", "mcp:write"])]);
+    expect(defaultBody.scope).toBe("mcp:read");
+    expect(storedScopes()).toEqual([JSON.stringify(["mcp:read"])]);
 
     const readCode = await issueCode(env, db, client, { scope: "mcp:read" });
     const readRes = await postToken(env, tokenFields(readCode.code, client.clientId));
@@ -1094,7 +1094,7 @@ describe("MCP OAuth token exchange", () => {
     const readBody = (await readRes.json()) as Record<string, unknown>;
     expect(readBody.scope).toBe("mcp:read");
     expect(storedScopes()).toEqual([
-      JSON.stringify(["mcp:read", "mcp:write"]),
+      JSON.stringify(["mcp:read"]),
       JSON.stringify(["mcp:read"]),
     ]);
   });

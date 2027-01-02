@@ -12,6 +12,8 @@ import {
 import { t, type Locale } from "../../i18n";
 import { fetchJson, postJson } from "../api";
 import { apiBase } from "../workspace-base";
+import { usePathname } from "../router";
+import { workspaceRefOf } from "../routes";
 import {
   parseFeedbackCandidates,
   parsePromoteFeedbackResult,
@@ -58,9 +60,13 @@ export function FeedbackPromotionCandidatesCard({
   const [promoteScopes, setPromoteScopes] = useState<Record<string, PromotionScope>>({});
   const [submittingKey, setSubmittingKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: "success" | "error"; message: string } | null>(null);
+  const pathname = usePathname();
+  const workspaceRef = workspaceRefOf(pathname);
   const scopeKey = readScopeKey(scope);
-  const scopeKeyRef = useRef(scopeKey);
-  scopeKeyRef.current = scopeKey;
+  // Workspace + scope identity; a switch invalidates in-flight promote responses.
+  const scopeIdentity = `${workspaceRef ?? ""}|${scopeKey}`;
+  const scopeKeyRef = useRef(scopeIdentity);
+  scopeKeyRef.current = scopeIdentity;
 
   useEffect(() => {
     let cancelled = false;
@@ -68,7 +74,7 @@ export function FeedbackPromotionCandidatesCard({
     setLoadFailed(false);
     setNotice(null);
     setSubmittingKey(null);
-    fetchJson(scopedFeedbackCandidatesUrl(apiBase(), scope))
+    fetchJson(scopedFeedbackCandidatesUrl(apiBase(pathname), scope))
       .then((raw) => {
         if (cancelled) return;
         const parsed = parseFeedbackCandidates(raw);
@@ -86,18 +92,18 @@ export function FeedbackPromotionCandidatesCard({
     return () => {
       cancelled = true;
     };
-  }, [scopeKey]);
+  }, [scopeKey, workspaceRef]);
 
   async function promote(item: CandidateItem): Promise<void> {
     const id = itemKey(item);
     const value = drafts[id] ?? defaultDraft(item);
     const targetScope = promoteScopes[id] ?? "workspace";
     if (submittingKey !== null || value.trim() === "") return;
-    const promotingScopeKey = scopeKey;
+    const promotingScopeKey = scopeIdentity;
     setSubmittingKey(id);
     setNotice(null);
     try {
-      const { status, body } = await postJson(scopedFeedbackPromoteUrl(apiBase()), {
+      const { status, body } = await postJson(scopedFeedbackPromoteUrl(apiBase(pathname)), {
         scope: targetScope,
         ...(targetScope === "target" && scope.kind === "target" ? { target_id: scope.targetId } : {}),
         kind: item.kind,

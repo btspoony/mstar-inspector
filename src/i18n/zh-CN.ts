@@ -1312,6 +1312,7 @@ export const zhCN: WorkspaceDictionary = {
     planUsageExhausted: "可用额度已用尽。需要额度的新审查已暂停。",
     planUsageLowBalance: "额度即将用尽。可用额度归零后，需要额度的新审查将暂停。",
     topUpCta: "补充 Credits",
+    topUpPillCreditsLabel: "额度",
     topUpPillLowAction: "偏低",
     topUpPillTopUpAction: "补充",
     topUpAdminOnlyHint: "仅所有者或管理员可补充 Credits",
@@ -2058,6 +2059,10 @@ export const zhCN: WorkspaceDictionary = {
     title: "授权远程 MCP 客户端",
     heading: "将 {client} 连接到工作区",
     lede: "选择要授予此 MCP 客户端访问权限的工作区。之后可在工作区设置中撤销。",
+    scopeSummary: "请求的权限范围：{scope}",
+    scopeReadOnly: "只读访问：此客户端可以读取工作区审查数据，但不能进行任何更改。",
+    scopeWriteWarning:
+      "请求了写入权限（mcp:write）：此客户端可以在所选工作区中记录发现反馈并触发审查重新运行。",
     noWorkspaces: "你作为所有者或管理员没有可用的工作区。",
     proRequired: "需要 Pro 方案",
     upgradeToPro: "升级到 Pro",
@@ -2082,6 +2087,7 @@ export const zhCN: WorkspaceDictionary = {
       chooseWorkspace: "请选择工作区以继续。",
       workspacePermission: "你无权管理此工作区。",
       proRequired: "Remote MCP 需要 Pro 工作区方案。",
+      rateLimited: "授权请求过于频繁，请稍后再试。",
     },
   },
 };

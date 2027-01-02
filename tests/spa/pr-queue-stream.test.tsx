@@ -640,7 +640,7 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       expect(sections).toHaveLength(5);
       for (const section of sections) {
         const header = section.firstElementChild as HTMLElement;
-        const card = section.querySelector('[role="table"]') as HTMLElement;
+        const card = section.querySelector('[role="grid"]') as HTMLElement;
         expect(header.className).toContain("uppercase");
         expect(header.className).not.toContain("border-b");
         expect(card.className).toContain("rounded-(--radius-control)");

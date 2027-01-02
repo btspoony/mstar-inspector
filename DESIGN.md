@@ -914,12 +914,12 @@ names are kept even though their values are now opaque solids.
 
 `text-primary` → `text-secondary` → `text-muted` → `text-faint`. Faint is the
 quietest step of the ladder (timestamps, placeholders, disabled labels) and
-meets WCAG AA ≥4.5:1 in both themes on `surface-card` (7.55 dark, 7.54 light),
-`surface-page` (8.17 / 6.92) and `surface-inset` (6.12 / 5.67) — see Appendix A.
-In Dawn Brass `text-muted` and `text-faint` resolve to the same role in both
-themes, so the last two steps are equal by value and distinguished by hierarchy
-alone. Body copy remains primary or secondary by hierarchy, not by contrast
-rescue.
+meets WCAG AA ≥4.5:1 in both themes on `surface-card` (6.18 dark, 6.19 light),
+`surface-page` (6.60 / 5.88) and `surface-inset` (5.45 / 4.79) — see Appendix A.
+In Dawn Brass `text-muted` resolves to `gray-700` and `text-faint` to
+`gray-600` in both themes, so the last two steps stay distinct by value as well
+as hierarchy. Body copy remains primary or secondary by hierarchy, not by
+contrast rescue.
 
 ### Tone × strength
 
@@ -1862,15 +1862,16 @@ fill clears 3:1 on every plane in both themes, and every 2-dp-rounded ratio is
 
 | Token | Dark | Light | Disposition |
 |-------|------|-------|-------------|
-| `text-primary` | 15.02 (16.24) | 15.54 (14.26) | passes |
-| `text-secondary` | 10.72 (11.60) | 9.74 (8.94) | passes |
-| `text-muted` | 7.55 (8.17) | 7.54 (6.92) | passes |
-| `text-faint` | 7.55 (8.17) | 7.54 (6.92) | passes AA in both themes — also 6.12 on dark inset and 5.67 on light inset; tertiary marks by hierarchy, no longer a contrast exception |
+| `text-primary` | 15.04 (16.06) | 16.74 (15.90) | passes |
+| `text-secondary` | 11.91 (12.71) | 10.69 (10.15) | passes |
+| `text-muted` | 7.67 (8.19) | 7.81 (7.42) | passes |
+| `text-faint` | 6.18 (6.60) | 6.19 (5.88) | passes AA in both themes — also 5.45 on dark inset and 4.79 on light inset; tertiary marks by hierarchy, no longer a contrast exception |
 
-In Dawn Brass `text-muted` and `text-faint` resolve to the same role in both
-themes, so their ratios match. Light `surface-card` is `#fffdf8` and
-`surface-page` is `#f6f3ec`, so the light card ratio is slightly higher than the
-page ratio for every ladder step; in dark the card plane is lighter than the
+In Dawn Brass `text-muted` resolves to `gray-700` (`#a0aec2` dark, `#465366`
+light) and `text-faint` to `gray-600` (`#8c9cb3` dark, `#556275` light), so
+faint stays the quieter step in both themes. Light `surface-card` is `#ffffff`
+and `surface-page` is `#faf9f6`, so the light card ratio is slightly higher than
+the page ratio for every ladder step; in dark the card plane is lighter than the
 page, so the page ratio is higher.
 
 ## Appendix B — Historical Signal Cyan palette candidates (superseded in v0.6)

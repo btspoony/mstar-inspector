@@ -7,6 +7,7 @@ import {
 import type { DashboardD1, DashboardD1Statement } from "./users";
 import type { DeploymentMode } from "../worker/env";
 import { SWEEP_FIELDS, type SweepField, type SweepLimits, type SweepValues } from "../contracts/sweep-settings";
+import { ATTEMPT_LOG_RETENTION_DAYS } from "../contracts/log-event";
 import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
 import { RECONCILE_FIELDS, RECONCILE_RULES, RECONCILE_DEFAULTS, invalidReconcileRelations, type ReconcileField, type ReconcileValues } from "../contracts/reconcile-settings";
 import { CHECK_UPDATE_MIN } from "../contracts/check-budgets";
@@ -2345,6 +2346,14 @@ export async function setReconcileSettings(db: DashboardD1, input: unknown, acto
   return values;
 }
 
+/** Shared rule for the attempt-log retention setting (consumed by the cron prune). */
+export const ATTEMPT_LOG_RETENTION_RULE = {
+  key: "platform.sweep.attempt_log_retention_days",
+  fallback: ATTEMPT_LOG_RETENTION_DAYS,
+  min: 1,
+  max: 365,
+};
+
 const SWEEP_RULES = {
   failureThreshold: { key: "platform.sweep.failure_threshold", fallback: QUEUE_MAX_ATTEMPTS + 1, min: 1, max: 10_000 },
   windowHours: { key: "platform.sweep.window_hours", fallback: 24, min: 1, max: 168 },
@@ -2355,7 +2364,7 @@ const SWEEP_RULES = {
   pullRequestRetentionDays: { key: "platform.sweep.pull_request_retention_days", fallback: 90, min: 1, max: 365 },
   pullRequestRetentionCap: { key: "platform.sweep.pull_request_retention_cap", fallback: 500, min: 1, max: 500 },
   inflightPruneCap: { key: "platform.sweep.inflight_prune_cap", fallback: 100, min: 1, max: 500 },
-  attemptLogRetentionDays: { key: "platform.sweep.attempt_log_retention_days", fallback: 30, min: 1, max: 365 },
+  attemptLogRetentionDays: ATTEMPT_LOG_RETENTION_RULE,
   gateSecretsRetentionCap: { key: "platform.sweep.gate_secrets_retention_cap", fallback: 500, min: 1, max: 500 },
 } satisfies Record<SweepField, { key: string; fallback: number; min: number; max: number }>;
 

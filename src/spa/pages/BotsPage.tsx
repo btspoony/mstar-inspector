@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Infinity as InfinityIcon } from "lucide-react";
 import {
   Button,
@@ -29,6 +29,7 @@ import { PageSkeleton } from "../components/state/PageSkeleton";
 import { PageNotice } from "./PageNotice";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
+import { usePathname } from "../router";
 import { cachedUsableBots, canManageWorkspaceFor, loadUsableBots } from "./AppsPage";
 import { effectiveMembership } from "../workspace-memberships";
 import { effectiveMultiplier, usageCeilingDisplay } from "./credits";
@@ -40,25 +41,31 @@ export type BotsReadState =
   | { kind: "error"; message: string };
 export function BotsPage({ boot }: { boot: SpaBoot }) {
   const { locale } = boot;
-  const base = apiBase();
+  const pathname = usePathname();
+  const base = apiBase(pathname);
   const [state, setState] = useState<BotsReadState>(() => {
     const snapshot = cachedUsableBots(base);
     return snapshot === null ? { kind: "loading" } : { kind: "ok", payload: snapshot };
   });
   const [notice, setNotice] = useState<string | null>(null);
+  const loadSeq = useRef(0);
   // Bot creation is role-gated: Free managers may create one to mount.
   const workspaceRef = base === "/dashboard" ? null : base.slice("/dashboard/".length);
   const canCreate = canManageWorkspaceFor(boot, workspaceRef);
   const planId = effectiveMembership(boot, workspaceRef)?.planId ?? null;
   const load = useCallback(
     async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<void> => {
+      const seq = ++loadSeq.current;
       const snapshot = cachedUsableBots(base);
       if (snapshot !== null) setState({ kind: "ok", payload: snapshot });
       else if (!background) setState({ kind: "loading" });
       try {
-        setState({ kind: "ok", payload: await loadUsableBots(base, { force }) });
+        const payload = await loadUsableBots(base, { force });
+        if (seq !== loadSeq.current) return;
+        setState({ kind: "ok", payload });
         setNotice(null);
       } catch (err) {
+        if (seq !== loadSeq.current) return;
         const message =
           err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed");
         // A warm snapshot or background read keeps the loaded table.
