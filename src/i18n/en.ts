@@ -1386,6 +1386,7 @@ export const en = {
     planUsageLowBalance:
       "Credits are running low. New reviews will pause once available Credits reach zero.",
     topUpCta: "Top up Credits",
+    topUpPillCreditsLabel: "Credits",
     topUpPillLowAction: "Low",
     topUpPillTopUpAction: "Top up",
     topUpAdminOnlyHint: "Only owners and admins can top up Credits.",

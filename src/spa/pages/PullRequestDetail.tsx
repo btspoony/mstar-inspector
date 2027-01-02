@@ -1360,19 +1360,21 @@ export function PullRequestDetailView({
       >
         <div data-slot="finding-header" className="flex items-start gap-2.5 px-3.5 py-3">
           {resolved ? null : (
-            <input
-              type="checkbox"
-              data-slot="finding-select"
-              checked={selected}
-              aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
-              className="mt-0.5 size-3.5 shrink-0 accent-(--tone-accent-fg) mobile:min-h-11 mobile:min-w-11"
-              onChange={() =>
-                setSelectionOverrides((previous) => ({
-                  ...previous,
-                  [selectKey]: !(previous[selectKey] === true),
-                }))
-              }
-            />
+            <label className="mt-0.5 inline-flex shrink-0 items-center justify-center mobile:min-h-11 mobile:min-w-11">
+              <input
+                type="checkbox"
+                data-slot="finding-select"
+                checked={selected}
+                aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
+                className="size-3.5 shrink-0 accent-(--tone-accent-fg)"
+                onChange={() =>
+                  setSelectionOverrides((previous) => ({
+                    ...previous,
+                    [selectKey]: !(previous[selectKey] === true),
+                  }))
+                }
+              />
+            </label>
           )}
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <span

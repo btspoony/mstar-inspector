@@ -421,23 +421,26 @@ body {
 
 /* Step 1 — Rest: transparent 1px border reserve on borderless interactive
    elements so the hover rim never shifts layout. Elements that already carry
-   a hairline border keep it; only borderless faces opt into the reserve. */
-[data-slot="button"]:not([data-variant="link"]):not(.border),
-[data-slot="sidebar-menu-button"],
-[data-slot="command-palette-option"],
-[data-slot="toggle"]:not(.border),
-[data-slot="toggle-group-item"]:not(.border),
-[role="checkbox"],
-[role="switch"],
-.orbit-nav-item,
-.orbit-field,
-.orbit-picker,
-.orbit-palette-item,
-.orbit-checkbox,
-.orbit-toggle,
-.orbit-feedback,
-.orbit-capsule:not(.border) {
-  border: 1px solid transparent;
+   a hairline border keep it; only borderless faces opt into the reserve.
+   Lives in @layer base so utilities (disabled:/aria-invalid: borders) win. */
+@layer base {
+  [data-slot="button"]:not([data-variant="link"]):not(.border),
+  [data-slot="sidebar-menu-button"],
+  [data-slot="command-palette-option"],
+  [data-slot="toggle"]:not(.border),
+  [data-slot="toggle-group-item"]:not(.border),
+  [role="checkbox"],
+  [role="switch"],
+  .orbit-nav-item,
+  .orbit-field,
+  .orbit-picker,
+  .orbit-palette-item,
+  .orbit-checkbox,
+  .orbit-toggle,
+  .orbit-feedback,
+  .orbit-capsule:not(.border) {
+    border: 1px solid transparent;
+  }
 }
 
 /* Step 2 — Whisper orbital hover: 1px conic rim on nav items, buttons, inputs,
@@ -455,17 +458,19 @@ body {
     var(--orbit-rim-nav) border-box;
 }
 
-[data-slot="button"]:not([data-variant="link"]):not(:disabled):hover,
-[data-variant="secondary"]:not(:disabled):hover,
-[data-slot="input"]:hover:not(:focus),
-[data-slot="select-trigger"]:hover,
-[data-slot="command-palette-trigger"]:hover,
-[data-slot="toggle-group-item"]:hover:not([data-state="on"]),
-.orbit-btn:hover:not(:disabled),
-.orbit-capsule:hover,
-.orbit-field:hover:not(:focus-within),
-.orbit-picker:hover,
-.orbit-feedback:hover:not([aria-pressed="true"]) {
+/* Neutral variants only: primary (default), destructive, and the D15 ops
+   surface keep their own utility hover tokens. */
+:root:not([data-surface="ops"]) [data-slot="button"]:not([data-variant="link"]):not([data-variant="default"]):not([data-variant="destructive"]):not(:disabled):hover,
+:root:not([data-surface="ops"]) [data-variant="secondary"]:not(:disabled):hover,
+:root:not([data-surface="ops"]) [data-slot="input"]:hover:not(:focus),
+:root:not([data-surface="ops"]) [data-slot="select-trigger"]:hover,
+:root:not([data-surface="ops"]) [data-slot="command-palette-trigger"]:hover,
+:root:not([data-surface="ops"]) [data-slot="toggle-group-item"]:hover:not([data-state="on"]),
+:root:not([data-surface="ops"]) .orbit-btn:hover:not(:disabled),
+:root:not([data-surface="ops"]) .orbit-capsule:hover,
+:root:not([data-surface="ops"]) .orbit-field:hover:not(:focus-within),
+:root:not([data-surface="ops"]) .orbit-picker:hover,
+:root:not([data-surface="ops"]) .orbit-feedback:hover:not([aria-pressed="true"]) {
   color: var(--text-primary);
   border-color: transparent;
   background: linear-gradient(var(--orbit-fill-hover), var(--orbit-fill-hover)) padding-box,

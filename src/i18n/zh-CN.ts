@@ -1312,6 +1312,7 @@ export const zhCN: WorkspaceDictionary = {
     planUsageExhausted: "可用额度已用尽。需要额度的新审查已暂停。",
     planUsageLowBalance: "额度即将用尽。可用额度归零后，需要额度的新审查将暂停。",
     topUpCta: "补充 Credits",
+    topUpPillCreditsLabel: "额度",
     topUpPillLowAction: "偏低",
     topUpPillTopUpAction: "补充",
     topUpAdminOnlyHint: "仅所有者或管理员可补充 Credits",

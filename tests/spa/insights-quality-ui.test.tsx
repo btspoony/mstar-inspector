@@ -164,17 +164,12 @@ describe("QualityMetricsSection static render", () => {
         expect(kpis).toHaveLength(4);
         // Fallback mode (additive metrics absent): addressed_rate / dismissal_rate / closure / unverifiable.
         for (const card of kpis) {
-          expect(card.children).toHaveLength(3);
+          expect(card.children).toHaveLength(2);
           expect(card.className).not.toContain("bg-(--surface-card)");
           expect(card.className).not.toContain("rounded-(--radius-control)");
           expect(card.querySelector(".typo-numeral-28")?.textContent?.trim()).not.toBe("");
-          const delta = card.querySelector('[data-slot="kpi-delta"]');
-          expect(delta?.textContent).toBe("+0");
-          expect(delta?.getAttribute("class") ?? "").toContain("text-(--text-muted)");
-          const deltaBaseline = card.querySelector('[data-slot="kpi-delta-baseline"]');
-          expect(deltaBaseline?.textContent).toBe(locale === "zh_CN" ? "较上一期" : "vs previous");
-          expect(deltaBaseline?.getAttribute("class") ?? "").toContain("text-(--text-muted)");
-          expect(deltaBaseline?.previousElementSibling).toBe(delta ?? undefined);
+          expect(card.querySelector('[data-slot="kpi-delta"]')).toBeNull();
+          expect(card.querySelector('[data-slot="kpi-delta-baseline"]')).toBeNull();
         }
         expect(kpis[0]?.textContent).toContain(t(locale, "insights.quality.addressedRate"));
         expect(kpis[0]?.textContent).toContain("60.0%");

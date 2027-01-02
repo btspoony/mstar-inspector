@@ -87,6 +87,7 @@ type BalanceTier = "healthy" | "low" | "exhausted";
 type TopUpPillModel = {
   tier: BalanceTier;
   label: string;
+  creditsLabel: string;
   remainingPercent: number;
   actionLabel: string | null;
   onActivate: () => void;
@@ -131,6 +132,7 @@ function useTopUpPillModel(onAfter?: () => void): TopUpPillModel | null {
   return {
     tier,
     label: formatCreditMicros(allowance.availableMicros),
+    creditsLabel: t(billing.locale, "workspace.topUpPillCreditsLabel"),
     remainingPercent:
       allowance.totalMicros > 0
         ? Math.max(0, Math.min(100, (allowance.availableMicros / allowance.totalMicros) * 100))
@@ -314,7 +316,7 @@ function SidebarNavBody({
               ) : (
                 <span className="w-full min-w-0">
                   <span className="flex items-center justify-between gap-2">
-                    <span className="shrink-0 text-xs text-(--text-muted)">Credits</span>
+                    <span className="shrink-0 text-xs text-(--text-muted)">{pillModel.creditsLabel}</span>
                     <span className="truncate font-semibold text-(--text-primary) tabular-nums">{pillModel.label}</span>
                     {pillModel.actionLabel !== null ? (
                       <span className="shrink-0 font-semibold text-(--text-muted)">{pillModel.actionLabel}</span>
