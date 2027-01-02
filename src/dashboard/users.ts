@@ -218,6 +218,15 @@ async function removeUser(db: DashboardD1, id: string, removedBy: string | null)
       )
       .bind(crypto.randomUUID(), removedBy, nowIso, id, id),
     db
+      .prepare(
+        `UPDATE workspace_mcp_tokens
+            SET revoked_at = ?, revoked_by = 'system:user-removed'
+          WHERE revoked_at IS NULL
+            AND lower(created_by) = lower((SELECT github_login FROM users WHERE id = ?))
+            AND ${SOLE_OWNER_GUARD}`,
+      )
+      .bind(nowIso, id, id),
+    db
       .prepare(`DELETE FROM workspace_members WHERE user_id = ? AND ${SOLE_OWNER_GUARD}`)
       .bind(id, id),
     // Rollback-only artifact (migration 0131, runtime-unused since 0168) whose
@@ -227,7 +236,7 @@ async function removeUser(db: DashboardD1, id: string, removedBy: string | null)
       .bind(id, id),
     db.prepare(`DELETE FROM users WHERE id = ? AND ${SOLE_OWNER_GUARD}`).bind(id, id),
   ]);
-  return results[4]!.meta.changes > 0;
+  return results[results.length - 1]!.meta.changes > 0;
 }
 
 /**
@@ -283,14 +292,26 @@ export async function deleteWorkspaceMember(
   userId: string,
 ): Promise<boolean> {
   const guard = notSoleOwner(workspaceId, userId);
-  const result = await db
-    .prepare(
-      `DELETE FROM workspace_members
-        WHERE workspace_id = ? AND user_id = ? AND ${guard.sql}`,
-    )
-    .bind(workspaceId, userId, ...guard.params)
-    .run();
-  return result.meta.changes > 0;
+  const nowIso = new Date().toISOString();
+  const results = await db.batch([
+    db
+      .prepare(
+        `UPDATE workspace_mcp_tokens
+            SET revoked_at = ?, revoked_by = 'system:member-removed'
+          WHERE workspace_id = ? AND revoked_at IS NULL
+            AND lower(created_by) = lower((SELECT github_login FROM users WHERE id = ?))
+            AND EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ?)
+            AND ${guard.sql}`,
+      )
+      .bind(nowIso, workspaceId, userId, workspaceId, userId, ...guard.params),
+    db
+      .prepare(
+        `DELETE FROM workspace_members
+          WHERE workspace_id = ? AND user_id = ? AND ${guard.sql}`,
+      )
+      .bind(workspaceId, userId, ...guard.params),
+  ]);
+  return results[1]!.meta.changes > 0;
 }
 
 /**
@@ -312,14 +333,34 @@ export async function updateWorkspaceMemberRole(
   role: WorkspaceMemberRole,
 ): Promise<boolean> {
   const guard = notSoleOwner(workspaceId, userId);
-  const result = await db
+  const updateStmt = db
     .prepare(
       `UPDATE workspace_members SET role = ?
         WHERE workspace_id = ? AND user_id = ? AND role <> ? AND ${guard.sql}`,
     )
-    .bind(role, workspaceId, userId, role, ...guard.params)
-    .run();
-  return result.meta.changes > 0;
+    .bind(role, workspaceId, userId, role, ...guard.params);
+  if (role !== "member") {
+    const result = await updateStmt.run();
+    return result.meta.changes > 0;
+  }
+  const nowIso = new Date().toISOString();
+  const results = await db.batch([
+    db
+      .prepare(
+        `UPDATE workspace_mcp_tokens
+            SET revoked_at = ?, revoked_by = 'system:role-demoted'
+          WHERE workspace_id = ? AND revoked_at IS NULL
+            AND lower(created_by) = lower((SELECT github_login FROM users WHERE id = ?))
+            AND EXISTS (
+              SELECT 1 FROM workspace_members
+               WHERE workspace_id = ? AND user_id = ? AND role <> 'member'
+            )
+            AND ${guard.sql}`,
+      )
+      .bind(nowIso, workspaceId, userId, workspaceId, userId, ...guard.params),
+    updateStmt,
+  ]);
+  return results[1]!.meta.changes > 0;
 }
 
 /**

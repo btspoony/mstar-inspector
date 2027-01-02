@@ -12,7 +12,6 @@
  * capacity.
  */
 import {
-  ATTEMPT_LOG_RETENTION_DAYS,
   ATTEMPT_MAX_CHUNKS,
   ATTEMPT_MAX_EVENTS,
   EVENT_WRITE_WAIT_MS,
@@ -31,6 +30,7 @@ import { writeWorkerLog } from "../observability/workers-log";
 import type { FailureCode } from "../contracts/failure-codes";
 import type { FailureStage } from "./failure-store";
 import { readAttemptHandoffByAttempt } from "./review-route-store";
+import { ATTEMPT_LOG_RETENTION_RULE } from "../dashboard/runtime-config-store";
 import type { D1Like, D1StatementLike } from "./types";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -848,26 +848,19 @@ export async function readDeliveryEvents(
   return readBoundedEvents(db, "delivery_key = ?", [deliveryKey]);
 }
 
-const ATTEMPT_LOG_RETENTION_KEY = "platform.sweep.attempt_log_retention_days";
-const ATTEMPT_LOG_RETENTION_MIN_DAYS = 1;
-const ATTEMPT_LOG_RETENTION_MAX_DAYS = 365;
-
 async function readAttemptLogRetentionDays(db: D1Like): Promise<number> {
+  const { key, fallback, min, max } = ATTEMPT_LOG_RETENTION_RULE;
   try {
     const row = await db
       .prepare("SELECT value FROM review_runtime_settings WHERE key = ?1")
-      .bind(ATTEMPT_LOG_RETENTION_KEY)
+      .bind(key)
       .first<{ value?: unknown }>();
-    if (row === null) return ATTEMPT_LOG_RETENTION_DAYS;
+    if (row === null) return fallback;
     const stored = row.value;
     const parsed = typeof stored === "number" ? stored : typeof stored === "string" ? Number(stored) : Number.NaN;
-    return Number.isInteger(parsed) &&
-      parsed >= ATTEMPT_LOG_RETENTION_MIN_DAYS &&
-      parsed <= ATTEMPT_LOG_RETENTION_MAX_DAYS
-      ? parsed
-      : ATTEMPT_LOG_RETENTION_DAYS;
+    return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
   } catch {
-    return ATTEMPT_LOG_RETENTION_DAYS;
+    return fallback;
   }
 }
 

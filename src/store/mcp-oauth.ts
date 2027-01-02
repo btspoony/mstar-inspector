@@ -5,7 +5,10 @@ import type { D1Like } from "./types";
 export const MCP_OAUTH_SCOPES = ["mcp:read", "mcp:write"] as const;
 
 /** Default scope granted when an authorization request omits `scope`. */
-export const MCP_OAUTH_DEFAULT_SCOPE = "mcp:read mcp:write";
+export const MCP_OAUTH_DEFAULT_SCOPE = "mcp:read";
+
+/** Never-used clients older than this are pruned by the cron sweep. */
+export const MCP_OAUTH_CLIENT_RETENTION_DAYS = 30;
 
 /** Lifetime of a pending authorization request (10 minutes). */
 export const MCP_OAUTH_AUTH_REQUEST_TTL_MS = 10 * 60 * 1000;
@@ -492,4 +495,32 @@ export async function touchMcpOAuthClient(
   } catch {
     // last_used_at is advisory; a failing write must not break token exchange.
   }
+}
+
+/**
+ * Delete stale never-used OAuth clients: older than the retention window, no
+ * `last_used_at`, and no active (unexpired) authorization request or code.
+ */
+export async function pruneStaleMcpOAuthClients(db: D1Like, now?: string): Promise<number> {
+  const nowIso = resolveNow(now);
+  const cutoff = new Date(
+    Date.parse(nowIso) - MCP_OAUTH_CLIENT_RETENTION_DAYS * 24 * 60 * 60 * 1000,
+  ).toISOString();
+  const result = await db
+    .prepare(
+      `DELETE FROM mcp_oauth_clients
+        WHERE last_used_at IS NULL
+          AND created_at < ?
+          AND NOT EXISTS (
+            SELECT 1 FROM mcp_oauth_auth_requests r
+             WHERE r.client_id = mcp_oauth_clients.client_id AND r.expires_at > ?
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM mcp_oauth_codes c
+             WHERE c.client_id = mcp_oauth_clients.client_id AND c.expires_at > ?
+          )`,
+    )
+    .bind(cutoff, nowIso, nowIso)
+    .run();
+  return result.meta.changes;
 }

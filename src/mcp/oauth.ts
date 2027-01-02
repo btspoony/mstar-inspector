@@ -49,6 +49,8 @@ const CSRF_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32}$/;
 const AUTH_REQUEST_ID_PATTERN = /^mor_[A-Za-z0-9_-]{24}$/;
 const OAUTH_LABEL_PREFIX = "OAuth: ";
 const MAX_TOKEN_LABEL_LENGTH = 64;
+const OAUTH_RATE_LIMIT_MAX = 60;
+const OAUTH_RATE_LIMIT_WINDOW_MS = 60_000;
 const enc = new TextEncoder();
 
 function csrfCookieName(reqId: string): string {
@@ -99,6 +101,20 @@ function errorHtmlResponse(message: string, status: number, locale: Locale): Res
   return htmlResponse(oauthErrorPage(message, locale), status);
 }
 
+function rateLimitedResponse(locale: Locale | null, retryAfterSec: number): Response {
+  const retryAfter = String(retryAfterSec);
+  if (locale === null) {
+    return jsonResponse(
+      { error: "rate_limited", error_description: "Too many requests. Retry later." },
+      429,
+      { "retry-after": retryAfter, "cache-control": "no-store" },
+    );
+  }
+  return htmlResponse(oauthErrorPage(t(locale, "mcpOAuth.error.rateLimited"), locale), 429, {
+    "retry-after": retryAfter,
+  });
+}
+
 function redirectResponse(location: string, setCookie?: string): Response {
   const headers = new Headers({ location, "cache-control": "no-store" });
   if (setCookie !== undefined) headers.set("set-cookie", setCookie);
@@ -143,6 +159,37 @@ function oauthDbOf(c: McpOAuthContext): OAuthDb | null {
   return (c.env.DB as unknown as OAuthDb | undefined) ?? null;
 }
 
+/** Fixed-window per-IP cap on unauthenticated OAuth D1 writes; null when allowed. */
+async function oauthRateLimitRetryAfter(
+  c: McpOAuthContext,
+  endpoint: "register" | "authorize",
+): Promise<number | null> {
+  const kv = c.env.IDEMPOTENCY_KV as Env["IDEMPOTENCY_KV"] | undefined;
+  if (kv === undefined || kv === null) return null;
+  const ip = c.req.header("cf-connecting-ip") ?? "unknown";
+  const now = Date.now();
+  const windowStart = Math.floor(now / OAUTH_RATE_LIMIT_WINDOW_MS) * OAUTH_RATE_LIMIT_WINDOW_MS;
+  const key = `mcp-oauth-rate:${endpoint}:${ip}:${windowStart}`;
+  let count = 0;
+  try {
+    const current = await kv.get(key);
+    count = current === null ? 0 : Number.parseInt(current, 10) || 0;
+  } catch {
+    return null;
+  }
+  if (count >= OAUTH_RATE_LIMIT_MAX) {
+    return Math.max(1, Math.ceil((windowStart + OAUTH_RATE_LIMIT_WINDOW_MS - now) / 1000));
+  }
+  try {
+    await kv.put(key, String(count + 1), {
+      expirationTtl: Math.ceil(OAUTH_RATE_LIMIT_WINDOW_MS / 1000) + 60,
+    });
+  } catch {
+    // Rate-limit storage is best effort; a KV fault must not block a valid request.
+  }
+  return null;
+}
+
 export function handleOAuthProtectedResourceMetadata(c: McpOAuthContext): Response {
   const origin = new URL(c.req.url).origin;
   return jsonResponse(
@@ -185,6 +232,8 @@ export async function handleOAuthRegister(c: McpOAuthContext): Promise<Response>
       { "cache-control": "no-store" },
     );
   }
+  const limited = await oauthRateLimitRetryAfter(c, "register");
+  if (limited !== null) return rateLimitedResponse(null, limited);
   let body: unknown;
   try {
     body = JSON.parse(await c.req.text());
@@ -224,6 +273,7 @@ function renderWorkspacePicker(input: {
   reqId: string;
   csrf: string;
   locale: Locale;
+  scope: string;
   rows: Array<{
     id: string;
     slug: string;
@@ -255,10 +305,14 @@ function renderWorkspacePicker(input: {
   const approveButton = hasAllowed
     ? `            <button type="submit" name="decision" value="approve" class="btn btn-primary">${escapeHtml(t(input.locale, "mcpOAuth.approve"))}</button>\n`
     : "";
+  const hasWriteScope = input.scope.split(/\s+/).includes("mcp:write");
+  const scopeBlock = `        <p class="task-note">${escapeHtml(t(input.locale, "mcpOAuth.scopeSummary", { scope: input.scope }))}</p>
+        <p class="task-note">${escapeHtml(t(input.locale, hasWriteScope ? "mcpOAuth.scopeWriteWarning" : "mcpOAuth.scopeReadOnly"))}</p>
+`;
   const content = `      <form method="post" action="/mcp/oauth/authorize">
         <input type="hidden" name="req" value="${escapeHtml(input.reqId)}">
         <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
-${rowsBlock}        <div class="task-actions">
+${scopeBlock}${rowsBlock}        <div class="task-actions">
 ${approveButton}            <button type="submit" name="decision" value="deny" class="btn btn-secondary">${escapeHtml(t(input.locale, "mcpOAuth.deny"))}</button>
         </div>
       </form>
@@ -279,6 +333,8 @@ export async function handleOAuthAuthorizeGet(c: McpOAuthContext): Promise<Respo
   if (db === null) {
     return errorHtmlResponse(t(locale, "mcpOAuth.error.storageNotConfigured"), 503, locale);
   }
+  const limited = await oauthRateLimitRetryAfter(c, "authorize");
+  if (limited !== null) return rateLimitedResponse(locale, limited);
   const now = new Date().toISOString();
   let authRequest: McpOAuthAuthRequest;
   let clientName: string;
@@ -366,6 +422,7 @@ export async function handleOAuthAuthorizeGet(c: McpOAuthContext): Promise<Respo
     csrf,
     rows,
     locale,
+    scope: authRequest.scope,
   });
   const headers = new Headers({
     ...HTML_HEADERS,

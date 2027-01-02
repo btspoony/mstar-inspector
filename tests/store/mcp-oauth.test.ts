@@ -67,7 +67,7 @@ function codeRows(db: TestD1): Array<Record<string, unknown>> {
 describe("constants", () => {
   test("exposes scopes, default scope and TTLs", () => {
     expect([...MCP_OAUTH_SCOPES]).toEqual(["mcp:read", "mcp:write"]);
-    expect(MCP_OAUTH_DEFAULT_SCOPE).toBe("mcp:read mcp:write");
+    expect(MCP_OAUTH_DEFAULT_SCOPE).toBe("mcp:read");
     expect(MCP_OAUTH_AUTH_REQUEST_TTL_MS).toBe(10 * 60 * 1000);
     expect(MCP_OAUTH_CODE_TTL_MS).toBe(5 * 60 * 1000);
   });

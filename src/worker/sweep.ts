@@ -26,6 +26,7 @@ import {
 } from "../dashboard/runtime-config-store";
 import { retryMaintenanceReplay } from "../admin/maintenance-replay";
 import { pruneExpiredInflight } from "../store/inflight-store";
+import { pruneStaleMcpOAuthClients } from "../store/mcp-oauth";
 import { settlementOpenSql } from "../store/review-route-store";
 import { expireCreditLots, releaseExpiredCreditHolds } from "../store/billing-credits";
 import {
@@ -480,6 +481,17 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
         "review_launches gate secrets retention sweep failed — continuing",
       );
     }
+  }
+  try {
+    await pruneStaleMcpOAuthClients(db);
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        event: "mcp_oauth_clients_prune_failed",
+        detail: redactSecrets(error instanceof Error ? error.message : String(error)),
+        msg: "stale MCP OAuth client prune failed — retrying on the next pass",
+      }),
+    );
   }
   let invitesExpired: number | null = null;
   try {
